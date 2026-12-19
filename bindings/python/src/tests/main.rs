@@ -622,6 +622,8 @@ fn train_bridge_categorical_path_matches_engine_predictions() {
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         },
     };
 
@@ -708,6 +710,8 @@ fn train_bridge_pre_target_categorical_encoding_matches_engine_residualized_targ
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         },
     };
     let params = TrainParams {
@@ -781,7 +785,7 @@ fn train_bridge_pre_target_categorical_encoding_matches_engine_residualized_targ
 fn train_bridge_rejects_partial_categorical_arguments() {
     let rows = fixture_rows(&quality_fixture_dataset());
 
-    let missing_values = resolve_categorical_spec(Some(1), None, 20.0, 1, false, 8);
+    let missing_values = resolve_categorical_spec(Some(1), None, 20.0, 1, false, 0, 0, 8);
     assert!(matches!(
         missing_values,
         Err(alloygbm_engine::EngineError::ContractViolation(_))
@@ -793,6 +797,8 @@ fn train_bridge_rejects_partial_categorical_arguments() {
         20.0,
         1,
         false,
+        0,
+        0,
         rows.len(),
     );
     assert!(matches!(

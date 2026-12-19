@@ -372,6 +372,7 @@ class GBMRegressorContractTests(unittest.TestCase):
                         "categorical_smoothing": 20.0,
                         "categorical_min_samples_leaf": 1,
                         "categorical_time_aware": False,
+                        "categorical_encoding_folds": 5,
                         "time_index": None,
                         "continuous_binning_strategy": "quantile",
                         "continuous_binning_max_bins": 256,
