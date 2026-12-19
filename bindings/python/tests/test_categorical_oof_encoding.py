@@ -486,3 +486,20 @@ def test_sparse_fold_cells_match_a_dense_reference():
             (onehot[same].sum(axis=0) + 2.0 * prior) / (count + 2.0) if count else prior
         )
     np.testing.assert_allclose(train, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_multiclass_importances_accept_row_iterators(monkeypatch):
+    X, y = _nominal_multiclass(n=500)
+    arr = np.column_stack([X["x0"], X["c"].cat.codes, X["x1"]]).astype(np.float64)
+    values = [str(v) for v in X["c"]]
+    model = GBMClassifier(n_estimators=10, seed=0, categorical_feature_indices=[1]).fit(
+        arr, y, categorical_feature_values_list=[values]
+    )
+    monkeypatch.setattr(GBMClassifier, "_IMPORTANCE_BATCH_ROWS", 64)
+    from_array = dict(model.feature_importances(arr))
+    rows = [list(row) for row in arr]
+    from_list = dict(model.feature_importances(rows))
+    from_iter = dict(model.feature_importances(iter(rows)))
+    for name, score in from_array.items():
+        assert from_list[name] == pytest.approx(score, rel=1e-9)
+        assert from_iter[name] == pytest.approx(score, rel=1e-9)

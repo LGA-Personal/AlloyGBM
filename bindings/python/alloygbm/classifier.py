@@ -473,12 +473,13 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         # does for multi-output models), and sort by score like it. Rows go
         # through in batches so the per-row attributions never all sit in
         # memory at once.
-        n_rows = int(np.shape(X)[0]) if hasattr(X, "shape") else len(X)  # type: ignore[arg-type]
+        if not (hasattr(X, "iloc") or hasattr(X, "shape")):
+            X = list(X)  # type: ignore[call-overload]  # row iterators, read once
+        n_rows = len(X)  # type: ignore[arg-type]
         totals = None
         for start in range(0, n_rows, self._IMPORTANCE_BATCH_ROWS):
-            batch = self._take_rows(
-                X, np.arange(start, min(start + self._IMPORTANCE_BATCH_ROWS, n_rows))
-            )
+            stop = start + self._IMPORTANCE_BATCH_ROWS
+            batch = X.iloc[start:stop] if hasattr(X, "iloc") else X[start:stop]  # type: ignore[index]
             raw = super().shap_values(batch)
             sums = np.stack(
                 [
