@@ -3092,6 +3092,8 @@ fn pre_target_neutralization_fit_iterations_uses_residualized_targets_for_target
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         },
     };
 
@@ -7254,6 +7256,8 @@ fn fit_iterations_with_single_target_encoded_feature_attaches_categorical_state(
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         },
     };
     let model = trainer

@@ -18,6 +18,8 @@ pub(crate) fn resolve_categorical_spec(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
+    categorical_encoding_seed: u64,
     row_count: usize,
 ) -> Result<Option<CategoricalTargetEncodingSpec>, EngineError> {
     match (categorical_feature_index, categorical_feature_values) {
@@ -44,6 +46,8 @@ pub(crate) fn resolve_categorical_spec(
                     smoothing: categorical_smoothing,
                     min_samples_leaf: categorical_min_samples_leaf,
                     time_aware: categorical_time_aware,
+                    oof_folds: categorical_encoding_folds,
+                    oof_seed: categorical_encoding_seed,
                 },
             }))
         }
@@ -69,6 +73,8 @@ pub(crate) fn resolve_categorical_specs_from_params(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
+    categorical_encoding_seed: u64,
     row_count: usize,
 ) -> Result<(Vec<CategoricalTargetEncodingSpec>, Vec<Vec<String>>), EngineError> {
     // Plural form takes precedence
@@ -79,6 +85,8 @@ pub(crate) fn resolve_categorical_specs_from_params(
             categorical_smoothing,
             categorical_min_samples_leaf,
             categorical_time_aware,
+            categorical_encoding_folds,
+            categorical_encoding_seed,
             row_count,
         )?;
         let val_list = validation_categorical_feature_values_list.unwrap_or_default();
@@ -91,6 +99,8 @@ pub(crate) fn resolve_categorical_specs_from_params(
         categorical_smoothing,
         categorical_min_samples_leaf,
         categorical_time_aware,
+        categorical_encoding_folds,
+        categorical_encoding_seed,
         row_count,
     )?;
     let val_list = validation_categorical_feature_values
@@ -110,6 +120,8 @@ fn resolve_categorical_specs(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
+    categorical_encoding_seed: u64,
     row_count: usize,
 ) -> Result<Vec<CategoricalTargetEncodingSpec>, EngineError> {
     match (categorical_feature_indices, categorical_feature_values_list) {
@@ -143,6 +155,8 @@ fn resolve_categorical_specs(
                 smoothing: categorical_smoothing,
                 min_samples_leaf: categorical_min_samples_leaf,
                 time_aware: categorical_time_aware,
+                oof_folds: categorical_encoding_folds,
+                oof_seed: categorical_encoding_seed,
             };
             let mut specs = Vec::with_capacity(indices.len());
             for (feature_index, values) in indices.into_iter().zip(values_list) {
@@ -485,7 +499,7 @@ pub(crate) fn apply_categorical_encoding_to_training_matrices_multi(
                 row_count
             )));
         }
-        if spec.config.time_aware {
+        if spec.config.is_leakage_safe() {
             any_time_aware = true;
         }
 

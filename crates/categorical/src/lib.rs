@@ -8,6 +8,14 @@ pub struct TargetEncoderConfig {
     pub smoothing: f64,
     pub min_samples_leaf: u32,
     pub time_aware: bool,
+    /// Out-of-fold folds for non-time-aware training encodings. `0` keeps
+    /// the in-sample encoding (each row's own target feeds its encoded
+    /// value). `k >= 2` encodes each training row from the other `k - 1`
+    /// folds, so a row never sees its own target. Inference always uses the
+    /// statistics of every training row. Ignored when `time_aware` is set.
+    pub oof_folds: u32,
+    /// Seed for the out-of-fold row-to-fold assignment.
+    pub oof_seed: u64,
 }
 
 impl Default for TargetEncoderConfig {
@@ -16,7 +24,16 @@ impl Default for TargetEncoderConfig {
             smoothing: 20.0,
             min_samples_leaf: 1,
             time_aware: true,
+            oof_folds: 0,
+            oof_seed: 0,
         }
+    }
+}
+
+impl TargetEncoderConfig {
+    /// Whether training rows are encoded without seeing their own targets.
+    pub fn is_leakage_safe(&self) -> bool {
+        self.time_aware || self.oof_folds >= 2
     }
 }
 
@@ -136,7 +153,11 @@ pub fn fit_transform_target_encoder(
 ) -> CategoricalResult<(TargetEncoderState, Vec<f32>)> {
     let state = fit_target_encoder(config, values, targets, time_index)?;
     if !config.time_aware {
-        let encoded = transform_target_encoder(&state, values)?;
+        let encoded = if config.oof_folds >= 2 {
+            fit_transform_target_encoder_out_of_fold(config, values, targets)?
+        } else {
+            transform_target_encoder(&state, values)?
+        };
         return Ok((state, encoded));
     }
 
@@ -253,7 +274,89 @@ fn fit_transform_target_encoder_time_aware(
     Ok(encoded)
 }
 
+/// Deterministic, balanced fold assignment: rows are ordered by a seeded
+/// hash of their index and dealt round-robin, so every fold gets
+/// `n / k` or `n / k + 1` rows independent of thread count.
+pub fn out_of_fold_assignment(row_count: usize, folds: u32, seed: u64) -> Vec<u32> {
+    let mut keyed = (0..row_count)
+        .map(|row| {
+            (
+                splitmix64(seed ^ (row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                row,
+            )
+        })
+        .collect::<Vec<_>>();
+    keyed.sort_unstable();
+    let mut assignment = vec![0_u32; row_count];
+    for (position, &(_, row)) in keyed.iter().enumerate() {
+        assignment[row] = (position % folds as usize) as u32;
+    }
+    assignment
+}
+
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Encode each training row from the targets of the other folds: both the
+/// category statistics and the smoothing prior exclude the row's fold.
+fn fit_transform_target_encoder_out_of_fold(
+    config: &TargetEncoderConfig,
+    values: &[String],
+    targets: &[f32],
+) -> CategoricalResult<Vec<f32>> {
+    let folds = config.oof_folds as usize;
+    let assignment = out_of_fold_assignment(values.len(), config.oof_folds, config.oof_seed);
+
+    let mut fold_sums = vec![(0.0_f64, 0_u32); folds];
+    // Per category: totals plus per-fold (sum, count).
+    let mut categories = BTreeMap::<&str, ((f64, u32), Vec<(f64, u32)>)>::new();
+    for ((value, &target), &fold) in values.iter().zip(targets).zip(&assignment) {
+        let target = target as f64;
+        let fold = fold as usize;
+        fold_sums[fold].0 += target;
+        fold_sums[fold].1 += 1;
+        let entry = categories
+            .entry(value.as_str())
+            .or_insert_with(|| ((0.0, 0), vec![(0.0, 0); folds]));
+        entry.0.0 += target;
+        entry.0.1 += 1;
+        entry.1[fold].0 += target;
+        entry.1[fold].1 += 1;
+    }
+    let total_sum: f64 = fold_sums.iter().map(|(sum, _)| sum).sum();
+    let total_count: u32 = fold_sums.iter().map(|(_, count)| count).sum();
+
+    let mut encoded = Vec::with_capacity(values.len());
+    for (value, &fold) in values.iter().zip(&assignment) {
+        let fold = fold as usize;
+        let out_count = total_count - fold_sums[fold].1;
+        let prior = if out_count == 0 {
+            0.0
+        } else {
+            (total_sum - fold_sums[fold].0) / out_count as f64
+        };
+        let ((category_sum, category_count), per_fold) = &categories[value.as_str()];
+        let (fold_sum, fold_count) = per_fold[fold];
+        encoded.push(smoothed_target_encoding(
+            prior,
+            category_sum - fold_sum,
+            category_count - fold_count,
+            config,
+        ));
+    }
+    Ok(encoded)
+}
+
 fn validate_target_encoder_config(config: &TargetEncoderConfig) -> CategoricalResult<()> {
+    if config.oof_folds == 1 {
+        return Err(CategoricalError::InvalidInput(
+            "oof_folds must be 0 (in-sample) or at least 2".to_string(),
+        ));
+    }
     if !config.smoothing.is_finite() || config.smoothing < 0.0 {
         return Err(CategoricalError::InvalidInput(
             "smoothing must be finite and >= 0".to_string(),
@@ -337,7 +440,7 @@ fn smoothed_target_encoding(
     category_count: u32,
     config: &TargetEncoderConfig,
 ) -> f32 {
-    if category_count < config.min_samples_leaf {
+    if category_count == 0 || category_count < config.min_samples_leaf {
         return global_mean as f32;
     }
     let category_mean = category_sum / category_count as f64;
@@ -389,6 +492,8 @@ mod tests {
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         };
         let values = vec![
             "b".to_string(),
@@ -412,6 +517,8 @@ mod tests {
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: true,
+            oof_folds: 0,
+            oof_seed: 0,
         };
         let values = vec!["A".to_string(), "A".to_string(), "A".to_string()];
         let targets = vec![0.0, 10.0, 10.0];
@@ -429,6 +536,8 @@ mod tests {
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         };
         let values = vec!["A".to_string(), "A".to_string(), "B".to_string()];
         let targets = vec![1.0, 3.0, 5.0];
@@ -439,12 +548,85 @@ mod tests {
         assert!(approx_eq(encoded[2], 5.0));
     }
 
+    fn oof_config(folds: u32, seed: u64) -> TargetEncoderConfig {
+        TargetEncoderConfig {
+            smoothing: 0.0,
+            min_samples_leaf: 1,
+            time_aware: false,
+            oof_folds: folds,
+            oof_seed: seed,
+        }
+    }
+
+    #[test]
+    fn out_of_fold_encoding_never_uses_a_rows_own_target() {
+        // Every category appears once, so an out-of-fold row has no
+        // same-category rows to learn from and must get its fold's prior.
+        let values = (0..40).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        let targets = (0..40).map(|i| (i % 2) as f32).collect::<Vec<_>>();
+        let cfg = oof_config(5, 7);
+        let (state, encoded) =
+            fit_transform_target_encoder(&cfg, &values, &targets, None).expect("encodes");
+        let folds = out_of_fold_assignment(values.len(), 5, 7);
+        for row in 0..values.len() {
+            let (sum, count) = targets
+                .iter()
+                .zip(&folds)
+                .filter(|(_, fold)| **fold != folds[row])
+                .fold((0.0_f64, 0_u32), |(s, c), (t, _)| (s + *t as f64, c + 1));
+            assert!(approx_eq(encoded[row], (sum / count as f64) as f32));
+        }
+        // The inference state still uses every row.
+        assert_eq!(state.category_stats.len(), 40);
+        assert!(approx_eq(state.category_stats[0].encoded, targets[0]));
+    }
+
+    #[test]
+    fn out_of_fold_encoding_uses_other_folds_of_the_same_category() {
+        let values = vec!["A".to_string(); 10];
+        let targets = (0..10).map(|i| i as f32).collect::<Vec<_>>();
+        let cfg = oof_config(2, 3);
+        let (_, encoded) =
+            fit_transform_target_encoder(&cfg, &values, &targets, None).expect("encodes");
+        let folds = out_of_fold_assignment(10, 2, 3);
+        for row in 0..10 {
+            let others = targets
+                .iter()
+                .zip(&folds)
+                .filter(|(_, fold)| **fold != folds[row])
+                .map(|(t, _)| *t as f64)
+                .collect::<Vec<_>>();
+            let mean = others.iter().sum::<f64>() / others.len() as f64;
+            assert!(approx_eq(encoded[row], mean as f32));
+        }
+    }
+
+    #[test]
+    fn out_of_fold_assignment_is_balanced_and_deterministic() {
+        let a = out_of_fold_assignment(103, 5, 11);
+        assert_eq!(a, out_of_fold_assignment(103, 5, 11));
+        assert_ne!(a, out_of_fold_assignment(103, 5, 12));
+        for fold in 0..5 {
+            let size = a.iter().filter(|&&f| f == fold).count();
+            assert!(size == 20 || size == 21, "fold {fold} has {size} rows");
+        }
+    }
+
+    #[test]
+    fn out_of_fold_rejects_a_single_fold() {
+        let values = vec!["A".to_string()];
+        let result = fit_target_encoder(&oof_config(1, 0), &values, &[1.0], None);
+        assert!(matches!(result, Err(CategoricalError::InvalidInput(_))));
+    }
+
     #[test]
     fn transform_target_encoder_uses_global_mean_for_unknown_categories() {
         let cfg = TargetEncoderConfig {
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         };
         let values = vec!["A".to_string(), "B".to_string()];
         let targets = vec![2.0, 4.0];

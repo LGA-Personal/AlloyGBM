@@ -756,7 +756,7 @@ impl Trainer {
             apply_single_categorical_target_encoding(active_dataset, binned_matrix, spec)?;
         let categorical_state = CategoricalStatePayloadV1 {
             format_version: alloygbm_core::CATEGORICAL_STATE_FORMAT_V1,
-            leakage_safe_target_encoding: spec.config.time_aware,
+            leakage_safe_target_encoding: spec.config.is_leakage_safe(),
             categorical_feature_indices: vec![spec.feature_index as u32],
         };
         let model = self.fit_iterations_with_policy_request_active(
