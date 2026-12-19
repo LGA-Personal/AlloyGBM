@@ -25,15 +25,19 @@ from .evaluation import (
 from .multi_label_ranker import MultiLabelGBMRanker
 from .ranker import GBMRanker
 from .regressor import GBMRegressor
+from . import unsupervised
+from .unsupervised import ColumnResidualStage, UnsupervisedStageModel
 from .validation import purged_panel_splits, purged_time_series_splits
 
 __all__ = [
+    "ColumnResidualStage",
     "GBMClassifier",
     "GBMRanker",
     "GBMRegressor",
     "LoBoost",
     "MultiLabelGBMRanker",
     "SplitConformal",
+    "UnsupervisedStageModel",
     "__version__",
     "accuracy",
     "conformal",
@@ -53,4 +57,5 @@ __all__ = [
     "rank_ic",
     "rmse",
     "tweedie_deviance",
+    "unsupervised",
 ]
