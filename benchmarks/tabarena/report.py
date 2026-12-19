@@ -248,6 +248,7 @@ def _write_report(run_dir, *, published_context=False):
         "ledger_sha256": file_hash(run_dir / "jobs.jsonl"),
         "profile": manifest["spec"]["profile"],
         "sampled_candidates_per_booster": COUNTS[manifest["spec"]["profile"]],
+        "alloygbm_search_space": manifest["spec"].get("search_space", "v1"),
         "expected_jobs": manifest["expected_jobs"],
         "outcomes": coverage.status.value_counts().to_dict(),
         "partial": not coverage.status.eq("completed").all(),

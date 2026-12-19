@@ -1,7 +1,12 @@
 import json
 
 import pytest
-from tabarena.models.alloygbm.hpo import gen_alloygbm, sample_alloy_configs
+from tabarena.models.alloygbm.hpo import (
+    gen_alloygbm,
+    gen_alloygbm_auto,
+    sample_alloy_auto_configs,
+    sample_alloy_configs,
+)
 
 from benchmarks.tabarena.protocol import RunSpec, resolve_run
 
@@ -16,6 +21,29 @@ def test_search_space_stability_and_public_default():
     )
     assert all(c["training_policy"] == "manual" for c in a)
     json.dumps(a)
+
+
+def test_auto_search_space_keeps_the_policy_and_a_stable_prefix():
+    assert gen_alloygbm_auto.manual_configs == [{}]
+    a = sample_alloy_auto_configs(5)
+    assert a == sample_alloy_auto_configs(25)[:5]
+    assert all(c["training_policy"] == "auto" for c in a)
+    assert all(
+        c["n_estimators"] == 10000 and c["early_stopping_rounds"] == 50 for c in a
+    )
+    configs = sample_alloy_auto_configs(25)
+    assert {c["tree_growth"] for c in configs} == {"level", "leaf"}
+    assert all(c["max_leaves"] >= 8 for c in configs if c["tree_growth"] == "leaf")
+    for c in configs:
+        if 0.0 < c["lambda_l2"] < 1.0:
+            assert c["leaf_newton_steps"] in (None, 0)
+    json.dumps(configs)
+
+
+def test_search_space_selection():
+    with pytest.raises(ValueError):
+        RunSpec(search_space="v9")
+    assert RunSpec().search_space == "v1"
 
 
 def test_official_smoke_grid_and_default_passthrough():

@@ -296,6 +296,12 @@ def main():
     )
     parser.add_argument("--datasets", nargs="+")
     parser.add_argument(
+        "--search-space",
+        choices=["v1", "auto-v3"],
+        default="v1",
+        help="AlloyGBM author search space for tuned profiles (v1 = recorded Lite runs)",
+    )
+    parser.add_argument(
         "--models",
         nargs="+",
         default=["AlloyGBM", "LightGBM", "XGBoost", "CatBoost", "RandomForest"],
@@ -342,6 +348,7 @@ def main():
         tuple(args.datasets) if args.datasets else None,
         tuple(args.models),
         args.execution,
+        args.search_space,
     )
     directory = run_experiments(
         resolve_run(spec),
