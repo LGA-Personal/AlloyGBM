@@ -46,6 +46,16 @@ The `[benchmark]` dependency union includes upstream's full fitting/preprocessin
 | lite-hpo | All 51 Lite datasets, first official split | 25 |
 | full | Full official task collection | Upstream `all` (currently 200) |
 
+### Search spaces
+
+`--search-space v1` (default) samples AlloyGBM candidates from the space of the recorded Lite runs. `--search-space auto-v3` samples from `sample_alloy_auto_configs`, which keeps the auto training policy instead of forcing `training_policy="manual"`, grows half of its candidates leaf-wise with `max_leaves`, and also searches `random_strength`, `leaf_newton_steps`, `max_cat_threshold` and `categorical_smoothing`. The run manifest and report record which space a run used.
+
+`space_proxy.py` compares the spaces offline on sixteen bundled or synthetic tasks (no downloads, no AutoGluon) with the same train/validation/test roles: every fit early-stops on the validation split, a tuned arm keeps its best validation candidate, and LightGBM, XGBoost and CatBoost run with AutoGluon-like defaults. It is a proxy for choosing a space, not TabArena Elo:
+
+```bash
+python benchmarks/tabarena/space_proxy.py --seeds 0 1 2 3 4 --configs 25 --out /tmp/space_proxy.csv
+```
+
 Every profile retains 8×1 inner bagging. The default candidate is additional to sampled candidates. Lite HPO with four methods entails **5,355 outer jobs / 42,840 child fits**, including 51 default RandomForest calibration jobs; large runs can take days or longer. `--datasets NAME ...` and `--models AlloyGBM LightGBM XGBoost CatBoost RandomForest` narrow development scope; such runs are explicitly subsets, not full Lite acceptance. `--threads` applies consistently to all entrants and numerical thread environment variables. Omitting it inherits upstream CPU allocation and records the resolved fit resources. Keep the machine otherwise idle for meaningful timing comparisons.
 
 The default is `--execution upstream`. Acceptance requires Linux x86_64, at least 16 available CPUs, at least 60 GiB usable RAM (nominal 64 GB), no numerical thread caps below 16, and upstream Ray execution. This is the project’s compute policy based on the upstream CPU partition, not a claim that TabArena forbids other hardware.

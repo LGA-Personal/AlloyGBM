@@ -4,6 +4,23 @@
 
 ### Added
 
+- **`leaf_newton_steps` is public.** Extra Newton steps per binary
+  log-loss leaf (CatBoost's `leaf_estimation_iterations` minus one) were an
+  auto-policy-only setting (2 steps). `None` (default) keeps the policy's
+  choice; `0` to `16` sets it under either policy, so a manual-policy fit or
+  a tuner can now use or search it. Pair it with leaf L2: under the manual
+  policy with no L2, two extra steps raised test log loss from 0.18 to 0.27
+  on a 2,000-row synthetic task, while next to the auto policy's L2 they
+  lower it. Ignored for other objectives. Training is unchanged unless set.
+- **TabArena: an auto-policy search space (`--search-space auto-v3`).** The
+  recorded v1 space forced `training_policy="manual"` and level-wise trees.
+  auto-v3 keeps the auto policy, grows half of its candidates leaf-wise and
+  searches split noise, leaf Newton steps and the categorical settings. On
+  the offline proxy (`benchmarks/tabarena/space_proxy.py`, 16 tasks x 5
+  splits, 25 candidates) its candidates are better on average than v1's,
+  but the selected best is a tie overall: better on categorical and
+  multiclass tasks, worse on numeric regression. v1 stays the default.
+
 - Optional fit-time `time_limit` for regression and classification. A monotonic budget includes Python/native preparation and automatic-round phases; native training stops at complete-round boundaries and reports `TimeBudgetReached`. `None` preserves unrestricted model bytes.
 
 - **Prediction intervals: `alloygbm.conformal.LoBoost` and `SplitConformal`.**
