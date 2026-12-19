@@ -1,0 +1,227 @@
+"""Out-of-fold target encoding (default) and one-vs-rest multiclass encoding."""
+
+from __future__ import annotations
+
+import pickle
+
+import numpy as np
+import pandas as pd
+import pytest
+from alloygbm import GBMClassifier, GBMRegressor, _multiclass_encoding
+
+
+def _softmax(x: np.ndarray) -> np.ndarray:
+    e = np.exp(x - x.max(axis=1, keepdims=True))
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def _rare_category_regression(n: int = 3000, seed: int = 0):
+    """Target depends on x0 only; the category is pure noise with many rare levels."""
+    rng = np.random.default_rng(seed)
+    levels = rng.integers(0, n // 2, n)
+    X = pd.DataFrame({"x0": rng.normal(size=n), "c": pd.Categorical(levels)})
+    y = 2.0 * X["x0"].to_numpy() + rng.normal(0, 1.0, n)
+    return X, y
+
+
+def _nominal_multiclass(n: int = 2400, seed: int = 0, levels: int = 30, k: int = 4):
+    rng = np.random.default_rng(seed)
+    cat = rng.integers(0, levels, n)
+    class_logits = rng.normal(0, 2.5, (levels, k))
+    x = rng.normal(size=(n, 2))
+    logits = class_logits[cat] + np.outer(x[:, 0], np.linspace(-1, 1, k))
+    p = _softmax(logits)
+    y = (p.cumsum(axis=1) > rng.random(n)[:, None]).argmax(axis=1)
+    X = pd.DataFrame(
+        {"x0": x[:, 0], "c": pd.Categorical([f"L{v}" for v in cat]), "x1": x[:, 1]}
+    )
+    return X, y
+
+
+# ── Parameter surface ────────────────────────────────────────────────────
+
+
+def test_categorical_encoding_folds_parameter_surface():
+    model = GBMRegressor()
+    assert model.get_params()["categorical_encoding_folds"] == 5
+    assert "categorical_encoding_folds=5" in repr(model)
+    model.set_params(categorical_encoding_folds=0)
+    assert model.categorical_encoding_folds == 0
+    assert "categorical_encoding_folds=5" in repr(GBMClassifier())
+    for bad in (1, -2, 2.5, True):
+        with pytest.raises(ValueError, match="categorical_encoding_folds"):
+            GBMRegressor(categorical_encoding_folds=bad).fit([[0.0], [1.0]], [0.0, 1.0])
+
+
+# ── Single-output out-of-fold encoding ───────────────────────────────────
+
+
+def test_out_of_fold_encoding_does_not_memorize_rare_categories():
+    X, y = _rare_category_regression()
+    fit = {"n_estimators": 60, "learning_rate": 0.1, "max_depth": 4, "seed": 0}
+    in_sample = GBMRegressor(categorical_encoding_folds=0, **fit).fit(X, y)
+    oof = GBMRegressor(**fit).fit(X, y)
+
+    def train_rmse(model):
+        return float(np.sqrt(np.mean((model.predict(X) - y) ** 2)))
+
+    # In-sample encoding hands each singleton category its own label, so the
+    # model fits training noise through the category column.
+    assert train_rmse(in_sample) < train_rmse(oof) - 0.05
+    X_test, y_test = _rare_category_regression(seed=1)
+    test_rmse = lambda m: float(np.sqrt(np.mean((m.predict(X_test) - y_test) ** 2)))
+    assert test_rmse(oof) < test_rmse(in_sample)
+
+
+def test_out_of_fold_encoding_is_deterministic_across_n_jobs():
+    X, y = _rare_category_regression(n=1200)
+    a = GBMRegressor(n_estimators=20, seed=3, n_jobs=1).fit(X, y).predict(X)
+    b = GBMRegressor(n_estimators=20, seed=3, n_jobs=4).fit(X, y).predict(X)
+    np.testing.assert_array_equal(a, b)
+
+
+# ── Multiclass one-vs-rest encoding ──────────────────────────────────────
+
+
+def test_multiclass_target_encoding_uses_one_column_per_class():
+    X, y = _nominal_multiclass()
+    model = GBMClassifier(n_estimators=40, learning_rate=0.1, seed=0).fit(X, y)
+    state = model._ovr_target_encoding_
+    assert state is not None and state["n_classes"] == 4
+    assert [f["index"] for f in state["features"]] == [1]
+    assert model.n_features_in_ == 3
+    assert list(model.feature_names_in_) == ["x0", "c", "x1"]
+    assert model._n_features_in == 3 + 3  # three appended class columns
+    proba = model.predict_proba(X)
+    assert proba.shape == (len(X), 4)
+    np.testing.assert_allclose(proba.sum(axis=1), 1.0, atol=1e-6)
+
+
+def test_multiclass_one_vs_rest_beats_class_index_encoding():
+    X_all, y_all = _nominal_multiclass(seed=0, n=6000)
+    X, y = X_all.iloc[:2400], y_all[:2400]
+    X_test, y_test = X_all.iloc[2400:], y_all[2400:]
+
+    def test_loss(model):
+        p = np.clip(model.predict_proba(X_test), 1e-12, 1.0)
+        return float(-np.mean(np.log(p[np.arange(len(y_test)), y_test])))
+
+    fit = {"n_estimators": 80, "learning_rate": 0.1, "max_depth": 4, "seed": 0}
+    legacy = GBMClassifier(categorical_encoding_folds=0, **fit).fit(X, y)
+    assert legacy._ovr_target_encoding_ is None
+    ovr = GBMClassifier(**fit).fit(X, y)
+    assert test_loss(ovr) < test_loss(legacy) - 0.02
+
+
+def test_multiclass_encoding_with_eval_set_and_unseen_categories():
+    X_all, y_all = _nominal_multiclass(n=3000)
+    X, y = X_all.iloc[:2400], y_all[:2400]
+    X_val, y_val = X_all.iloc[2400:], y_all[2400:]
+    model = GBMClassifier(n_estimators=300, early_stopping_rounds=10, seed=0)
+    model.fit(X, y, eval_set=(X_val, y_val))
+    assert (
+        model.n_estimators_ < 300
+    )  # validation (encoded with full statistics) stopped it
+    unseen = X_val.copy()
+    unseen["c"] = pd.Categorical(["never-seen"] * len(unseen))
+    assert np.all(np.isfinite(model.predict_proba(unseen)))
+    with_nan = X_val.copy()
+    with_nan.loc[::3, "c"] = np.nan
+    assert np.all(np.isfinite(model.predict_proba(with_nan)))
+
+
+def test_multiclass_encoding_survives_pickle_and_save_load(tmp_path):
+    X, y = _nominal_multiclass()
+    model = GBMClassifier(n_estimators=20, seed=0).fit(X, y)
+    expected = model.predict_proba(X)
+    restored = pickle.loads(pickle.dumps(model))
+    assert restored.n_features_in_ == 3
+    np.testing.assert_allclose(
+        restored.predict_proba(X), expected, rtol=1e-6, atol=1e-7
+    )
+    path = tmp_path / "model.alloy"
+    model.save_model(str(path))
+    loaded = GBMClassifier.load_model(str(path))
+    assert loaded.n_features_in_ == 3
+    np.testing.assert_allclose(loaded.predict_proba(X), expected, rtol=1e-6, atol=1e-7)
+
+
+def test_multiclass_encoding_shap_is_folded_and_additive():
+    X, y = _nominal_multiclass(n=600)
+    model = GBMClassifier(n_estimators=15, max_depth=3, seed=0).fit(X, y)
+    expected, values = model.shap_values(X, include_expected_value=True)
+    values = [np.asarray(v) for v in values]
+    assert len(values) == 4 and values[0].shape == (len(X), 3)
+    logits = np.stack([values[c].sum(axis=1) + expected[c] for c in range(4)], axis=1)
+    np.testing.assert_allclose(
+        _softmax(logits), model.predict_proba(X), atol=1e-5, rtol=1e-4
+    )
+
+    interactions = [np.asarray(v) for v in model.shap_interaction_values(X.iloc[:50])]
+    assert interactions[0].shape == (50, 3, 3)
+    np.testing.assert_allclose(interactions[0].sum(axis=2), values[0][:50], atol=1e-4)
+
+    importances = model.feature_importances(X)
+    assert [name for name, _ in importances] == ["x0", "c", "x1"]
+
+
+def test_multiclass_encoding_with_ndarray_and_explicit_indices():
+    X, y = _nominal_multiclass(n=1500)
+    codes = X["c"].cat.codes.to_numpy().astype(np.float64)
+    arr = np.column_stack([X["x0"].to_numpy(), codes, X["x1"].to_numpy()])
+    model = GBMClassifier(n_estimators=30, seed=0, categorical_feature_indices=[1]).fit(
+        arr, y, categorical_feature_values_list=[[str(int(v)) for v in codes]]
+    )
+    assert model.categorical_feature_indices == [1]  # constructor param restored
+    assert model._ovr_target_encoding_ is not None
+    proba = model.predict_proba(arr)
+    assert proba.shape == (1500, 4)
+    accuracy = float(np.mean(proba.argmax(axis=1) == y))
+    assert accuracy > 0.5
+
+
+def test_multiclass_native_and_encoded_columns_together():
+    X, y = _nominal_multiclass(n=1800)
+    rng = np.random.default_rng(1)
+    X["small"] = pd.Categorical(rng.choice(["a", "b", "c"], len(X)))
+    model = GBMClassifier(n_estimators=20, seed=0, max_cat_threshold=8).fit(X, y)
+    # "c" has 30 levels (target-encoded per class); "small" has 3 (native splits).
+    assert [f["index"] for f in model._ovr_target_encoding_["features"]] == [1]
+    assert model._native_cat_mappings_ and 3 in model._native_cat_mappings_
+    assert np.all(np.isfinite(model.predict_proba(X)))
+
+
+def test_multiclass_encoding_extends_feature_level_constraints():
+    X, y = _nominal_multiclass(n=900)
+    model = GBMClassifier(
+        n_estimators=10,
+        seed=0,
+        feature_weights=[1.0, 0.5, 1.0],
+        interaction_constraints=[[0, 1], [2]],
+    ).fit(X, y)
+    assert model.feature_weights == [1.0, 0.5, 1.0]
+    assert model.interaction_constraints == [[0, 1], [2]]
+    with pytest.raises(ValueError, match="target-encoded categorical"):
+        GBMClassifier(n_estimators=5, monotone_constraints=[0, 1, 0]).fit(X, y)
+
+
+def test_fold_assignment_is_balanced():
+    folds = _multiclass_encoding.out_of_fold_assignment(103, 5, 11)
+    np.testing.assert_array_equal(
+        folds, _multiclass_encoding.out_of_fold_assignment(103, 5, 11)
+    )
+    counts = np.bincount(folds, minlength=5)
+    assert set(counts.tolist()) <= {20, 21}
+
+
+def test_one_vs_rest_training_values_exclude_own_label():
+    # Singleton categories: out of fold there is nothing to learn from, so
+    # every training value is a class prior, never the row's own one-hot.
+    labels = np.arange(60) % 3
+    values = [f"c{i}" for i in range(60)]
+    train, state = _multiclass_encoding.fit_feature(
+        values, labels, 3, folds=5, seed=0, smoothing=0.0, min_samples_leaf=1
+    )
+    assert not np.any(np.isclose(train, 1.0))
+    assert np.allclose(state["unknown"], [1 / 3] * 3)
+    assert state["categories"]["c0"] == [1.0, 0.0, 0.0]
