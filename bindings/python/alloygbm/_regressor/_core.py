@@ -91,6 +91,17 @@ def _validate_multiclass_sketch(value: object) -> str:
     return value
 
 
+def _validate_categorical_encoding_folds(value: object) -> int:
+    """Folds for out-of-fold categorical target encoding (0 = in-sample)."""
+    message = "categorical_encoding_folds must be 0 (in-sample encoding) or an integer >= 2"
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(message)
+    folds = int(value)
+    if folds == 1 or folds < 0:
+        raise ValueError(message)
+    return folds
+
+
 def _validate_multiclass_sketch_dim(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
         raise ValueError("multiclass_sketch_dim must be an integer >= 1")
@@ -260,6 +271,7 @@ class _GBMEstimatorCore(
         quantized_grad_bits: int = 4,
         multiclass_sketch: str = "none",
         multiclass_sketch_dim: int = 5,
+        categorical_encoding_folds: int = 5,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
         if max_depth <= 0:
@@ -659,6 +671,9 @@ class _GBMEstimatorCore(
         self.quantized_grad_bits = _validate_quantized_grad_bits(quantized_grad_bits)
         self.multiclass_sketch = _validate_multiclass_sketch(multiclass_sketch)
         self.multiclass_sketch_dim = _validate_multiclass_sketch_dim(multiclass_sketch_dim)
+        self.categorical_encoding_folds = _validate_categorical_encoding_folds(
+            categorical_encoding_folds
+        )
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -753,6 +768,7 @@ class _GBMEstimatorCore(
         quantized_grad_bits: int = 4,
         multiclass_sketch: str = "none",
         multiclass_sketch_dim: int = 5,
+        categorical_encoding_folds: int = 5,
     ) -> None:
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -828,6 +844,7 @@ class _GBMEstimatorCore(
         self.quantized_grad_bits = quantized_grad_bits
         self.multiclass_sketch = multiclass_sketch
         self.multiclass_sketch_dim = multiclass_sketch_dim
+        self.categorical_encoding_folds = categorical_encoding_folds
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -920,7 +937,8 @@ class _GBMEstimatorCore(
             f"quantized_grad={self.quantized_grad}, "
             f"quantized_grad_bits={self.quantized_grad_bits}, "
             f"multiclass_sketch='{self.multiclass_sketch}', "
-            f"multiclass_sketch_dim={self.multiclass_sketch_dim}"
+            f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
+            f"categorical_encoding_folds={self.categorical_encoding_folds}"
             ")"
         )
 
@@ -1002,6 +1020,7 @@ class _GBMEstimatorCore(
             "quantized_grad_bits": self.quantized_grad_bits,
             "multiclass_sketch": self.multiclass_sketch,
             "multiclass_sketch_dim": self.multiclass_sketch_dim,
+            "categorical_encoding_folds": self.categorical_encoding_folds,
         }
 
     def _validate_parameter_updates(self, **params: object) -> "_GBMEstimatorCore":
@@ -1081,6 +1100,7 @@ class _GBMEstimatorCore(
             "quantized_grad_bits",
             "multiclass_sketch",
             "multiclass_sketch_dim",
+            "categorical_encoding_folds",
         }
         unknown = sorted(set(params) - allowed)
         if unknown:
@@ -1200,6 +1220,10 @@ class _GBMEstimatorCore(
         if "multiclass_sketch_dim" in params:
             self.multiclass_sketch_dim = _validate_multiclass_sketch_dim(
                 params["multiclass_sketch_dim"]
+            )
+        if "categorical_encoding_folds" in params:
+            self.categorical_encoding_folds = _validate_categorical_encoding_folds(
+                params["categorical_encoding_folds"]
             )
 
         if "row_subsample" in params:
@@ -2186,9 +2210,18 @@ class _GBMEstimatorCore(
             holdout_kwargs["categorical_feature_values"] = take(
                 fit_kwargs["categorical_feature_values"], train_idx
             )
+            holdout_kwargs["eval_categorical_feature_values_list"] = [
+                take(fit_kwargs["categorical_feature_values"], valid_idx)
+            ]
         if fit_kwargs["categorical_feature_values_list"] is not None:
             holdout_kwargs["categorical_feature_values_list"] = [
                 take(values, train_idx)
+                for values in fit_kwargs["categorical_feature_values_list"]
+            ]
+            # Validation rows keep their explicit category values; the pass
+            # maps them with the training subset's statistics only.
+            holdout_kwargs["eval_categorical_feature_values_list"] = [
+                take(values, valid_idx)
                 for values in fit_kwargs["categorical_feature_values_list"]
             ]
 
@@ -2259,8 +2292,16 @@ class _GBMEstimatorCore(
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
+        eval_categorical_feature_values_list: object | None = None,
     ) -> "GBMRegressor":
-        """One native fit with concrete ``n_estimators`` and ``learning_rate``."""
+        """One native fit with concrete ``n_estimators`` and ``learning_rate``.
+
+        ``eval_categorical_feature_values_list`` is internal: the automatic
+        rounds holdout passes the validation slice of explicit
+        ``categorical_feature_values(_list)`` here, so validation rows are
+        mapped by the same category values as training rows instead of being
+        re-read from the raw ``X`` column.
+        """
         self._validate_hyperparameters()
         fit_start = time.perf_counter()
         self._fit_start_time = fit_start
@@ -2593,7 +2634,17 @@ class _GBMEstimatorCore(
                 validated_eval_time_index = self._validate_time_index(
                     eval_time_index, validation_row_count
                 )
-            if has_categorical:
+            if has_categorical and eval_categorical_feature_values_list is not None:
+                validation_categorical_values_list = self._validate_categorical_values_list(
+                    eval_categorical_feature_values_list, validation_row_count
+                )
+                if len(validation_categorical_values_list) != len(
+                    effective_categorical_indices  # type: ignore[arg-type]
+                ):
+                    raise ValueError(
+                        "validation categorical values must cover every categorical feature"
+                    )
+            elif has_categorical:
                 validation_categorical_values_list = (
                     self._extract_categorical_values_for_indices(
                         validation_X,
@@ -2746,6 +2797,7 @@ class _GBMEstimatorCore(
                     categorical_smoothing=self.categorical_smoothing,
                     categorical_min_samples_leaf=self.categorical_min_samples_leaf,
                     categorical_time_aware=self.categorical_time_aware,
+                    categorical_encoding_folds=int(self.categorical_encoding_folds),
                     time_index=validated_time_index,
                     continuous_binning_strategy=self.continuous_binning_strategy,
                     continuous_binning_max_bins=self.continuous_binning_max_bins,
@@ -2917,6 +2969,7 @@ class _GBMEstimatorCore(
                 categorical_smoothing=self.categorical_smoothing,
                 categorical_min_samples_leaf=self.categorical_min_samples_leaf,
                 categorical_time_aware=self.categorical_time_aware,
+                categorical_encoding_folds=int(self.categorical_encoding_folds),
                 time_index=validated_time_index,
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
@@ -3036,6 +3089,7 @@ class _GBMEstimatorCore(
                 categorical_smoothing=self.categorical_smoothing,
                 categorical_min_samples_leaf=self.categorical_min_samples_leaf,
                 categorical_time_aware=self.categorical_time_aware,
+                categorical_encoding_folds=int(self.categorical_encoding_folds),
                 time_index=validated_time_index,
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
@@ -3593,6 +3647,7 @@ class _GBMEstimatorCore(
                 categorical_smoothing=self.categorical_smoothing,
                 categorical_min_samples_leaf=self.categorical_min_samples_leaf,
                 categorical_time_aware=self.categorical_time_aware,
+                categorical_encoding_folds=int(self.categorical_encoding_folds),
                 time_index=time_index,
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
@@ -3677,6 +3732,7 @@ class _GBMEstimatorCore(
                 categorical_smoothing=self.categorical_smoothing,
                 categorical_min_samples_leaf=self.categorical_min_samples_leaf,
                 categorical_time_aware=self.categorical_time_aware,
+                categorical_encoding_folds=int(self.categorical_encoding_folds),
                 time_index=time_index,
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,

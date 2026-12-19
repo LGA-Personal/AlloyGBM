@@ -3092,6 +3092,8 @@ fn pre_target_neutralization_fit_iterations_uses_residualized_targets_for_target
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         },
     };
 
@@ -7254,6 +7256,8 @@ fn fit_iterations_with_single_target_encoded_feature_attaches_categorical_state(
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         },
     };
     let model = trainer
@@ -9420,6 +9424,56 @@ fn multiclass_dart_artifact_roundtrip_preserves_class_major_stump_weights() {
         .map(|stump| stump.tree_weight)
         .collect::<Vec<_>>();
     assert_eq!(restored_weights, vec![0.25, 0.25, 0.75]);
+}
+
+#[test]
+fn multiclass_artifact_roundtrip_preserves_native_categorical_bitsets() {
+    // Class 0: numeric root, categorical child. Class 1: categorical root.
+    let class_0_root = multiclass_dart_bookkeeping_stump(0);
+    let mut class_0_child = multiclass_dart_bookkeeping_stump(0);
+    class_0_child.split.node_id += 1;
+    class_0_child.split.feature_index = 1;
+    class_0_child.split.is_categorical = true;
+    class_0_child.split.categorical_bitset = Some(vec![0b0000_0101]);
+    let mut class_1_root = multiclass_dart_bookkeeping_stump(0);
+    class_1_root.split.feature_index = 1;
+    class_1_root.split.is_categorical = true;
+    class_1_root.split.categorical_bitset = Some(vec![0b0000_0010]);
+    let model = MultiClassTrainedModel {
+        num_classes: 2,
+        baseline_predictions: vec![0.0, 0.0],
+        feature_count: 2,
+        class_stumps: vec![vec![class_0_root, class_0_child], vec![class_1_root]],
+        categorical_state: None,
+        objective: "multiclass_softmax".to_string(),
+        morph_metadata: None,
+        dro_metadata: None,
+    };
+
+    let bytes = model
+        .to_artifact_bytes()
+        .expect("serialize categorical model");
+    let parsed = alloygbm_core::deserialize_model_artifact_v1(&bytes).expect("artifact parses");
+    let payload =
+        alloygbm_core::decode_optional_native_categorical_splits_section(&parsed.sections)
+            .expect("categorical section decodes")
+            .expect("categorical splits must emit the NativeCategoricalSplits section");
+    assert_eq!(payload.native_categorical_feature_indices, vec![1]);
+    assert_eq!(
+        payload.stump_bitsets,
+        vec![(1, vec![0b0000_0101]), (2, vec![0b0000_0010])]
+    );
+
+    let restored = MultiClassTrainedModel::from_artifact_bytes(&bytes).expect("deserialize");
+    assert_eq!(restored.class_stumps[0][0].split.categorical_bitset, None);
+    assert_eq!(
+        restored.class_stumps[0][1].split.categorical_bitset,
+        Some(vec![0b0000_0101])
+    );
+    assert_eq!(
+        restored.class_stumps[1][0].split.categorical_bitset,
+        Some(vec![0b0000_0010])
+    );
 }
 
 #[test]

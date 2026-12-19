@@ -772,6 +772,11 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
             // Build multiclass warm-start state from init_artifact_bytes if available
             let mc_warm_start = if let Some(init_bytes) = init_artifact_bytes {
                 let init_mc_model = MultiClassTrainedModel::from_artifact_bytes(init_bytes)?;
+                if init_mc_model.has_categorical_splits_without_bitsets() {
+                    return Err(EngineError::ContractViolation(
+                        alloygbm_engine::LEGACY_MULTICLASS_CATEGORICAL_MESSAGE.to_string(),
+                    ));
+                }
                 if init_mc_model.feature_count != feature_count {
                     return Err(EngineError::ContractViolation(format!(
                         "init_model feature_count {} does not match training data feature_count {}",
@@ -973,6 +978,7 @@ fn target_encoding_unknown_bins_for_python(
     categorical_smoothing=20.0,
     categorical_min_samples_leaf=1,
     categorical_time_aware=false,
+    categorical_encoding_folds=0,
     time_index=None,
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
@@ -1028,6 +1034,7 @@ pub(crate) fn train_regression_artifact(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
     time_index: Option<Vec<i64>>,
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
@@ -1133,6 +1140,8 @@ pub(crate) fn train_regression_artifact(
         categorical_smoothing,
         categorical_min_samples_leaf,
         categorical_time_aware,
+        categorical_encoding_folds,
+        params.seed,
         rows.len(),
     )
     .map_err(engine_error_to_pyerr)?;
@@ -1207,6 +1216,7 @@ pub(crate) fn train_regression_artifact(
     categorical_smoothing=20.0,
     categorical_min_samples_leaf=1,
     categorical_time_aware=false,
+    categorical_encoding_folds=0,
     time_index=None,
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
@@ -1264,6 +1274,7 @@ pub(crate) fn train_regression_artifact_dense(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
     time_index: Option<Vec<i64>>,
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
@@ -1368,6 +1379,8 @@ pub(crate) fn train_regression_artifact_dense(
         categorical_smoothing,
         categorical_min_samples_leaf,
         categorical_time_aware,
+        categorical_encoding_folds,
+        params.seed,
         row_count,
     )
     .map_err(engine_error_to_pyerr)?;
@@ -1450,6 +1463,7 @@ pub(crate) fn train_regression_artifact_dense(
     categorical_smoothing=20.0,
     categorical_min_samples_leaf=1,
     categorical_time_aware=false,
+    categorical_encoding_folds=0,
     time_index=None,
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
@@ -1545,6 +1559,7 @@ pub(crate) fn train_regression_artifact_with_summary(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
     time_index: Option<Vec<i64>>,
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
@@ -1699,6 +1714,8 @@ pub(crate) fn train_regression_artifact_with_summary(
             categorical_smoothing,
             categorical_min_samples_leaf,
             categorical_time_aware,
+            categorical_encoding_folds,
+            params.seed,
             rows.len(),
         )
         .map_err(engine_error_to_pyerr)?;
@@ -1870,6 +1887,7 @@ mod tests {
     categorical_smoothing=20.0,
     categorical_min_samples_leaf=1,
     categorical_time_aware=false,
+    categorical_encoding_folds=0,
     time_index=None,
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
@@ -1968,6 +1986,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
     time_index: Option<Vec<i64>>,
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
@@ -2122,6 +2141,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
             categorical_smoothing,
             categorical_min_samples_leaf,
             categorical_time_aware,
+            categorical_encoding_folds,
+            params.seed,
             row_count,
         )
         .map_err(engine_error_to_pyerr)?;
@@ -2235,6 +2256,7 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     categorical_smoothing=20.0,
     categorical_min_samples_leaf=1,
     categorical_time_aware=false,
+    categorical_encoding_folds=0,
     time_index=None,
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
@@ -2333,6 +2355,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
     time_index: Option<Vec<i64>>,
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
@@ -2493,6 +2516,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
             categorical_smoothing,
             categorical_min_samples_leaf,
             categorical_time_aware,
+            categorical_encoding_folds,
+            params.seed,
             row_count,
         )
         .map_err(engine_error_to_pyerr)?;

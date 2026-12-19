@@ -63,7 +63,9 @@ pub use objectives::{
 };
 pub use profiling::{TrainingProfileSnapshot, TreeStage, time_tree_stage};
 mod multiclass_model;
-pub use multiclass_model::{MultiClassIterationRunSummary, MultiClassTrainedModel};
+pub use multiclass_model::{
+    LEGACY_MULTICLASS_CATEGORICAL_MESSAGE, MultiClassIterationRunSummary, MultiClassTrainedModel,
+};
 
 mod types;
 mod warm_start;

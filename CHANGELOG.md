@@ -60,6 +60,18 @@
 
 ### Changed
 
+- **Categorical target encoding is out of fold by default
+  (`categorical_encoding_folds=5`).** Each training row is encoded from the
+  other four folds, so rare categories no longer hand a row its own label;
+  prediction still uses every training row's statistics. Multiclass
+  classifiers now encode each target-encoded column as one column per class
+  instead of the mean class index, which ordered nominal labels arbitrarily.
+  On synthetic categorical tasks (3 seeds) test loss fell from 0.601 to 0.572
+  (binary, 2,000 Zipf levels), 1.015 to 0.952 (5-class, 40 nominal levels) and
+  1.123 to 1.104 (regression RMSE). On a well-populated 40-level binary task it
+  rose about 0.7% (0.573 to 0.577). `categorical_encoding_folds=0` restores the
+  previous encoding; time-aware encoding is unchanged.
+
 - **`n_estimators="auto"` picks the round count on the newest periods when
   `fit` gets `time_index`.** Before, a fit given `time_index` (without
   `eval_set`) fell back to the fixed 100 rounds at `0.1`. It now holds out
@@ -161,6 +173,33 @@
   for new fits. See `docs/benchmarks/greedy_borders_v1.md`.
 
 ### Fixed
+
+- **`feature_importances()` paired names with the wrong scores.** The native
+  importances come back sorted by score, but names were assigned by that
+  sorted position, so a column could be reported with another column's
+  value. Names are now mapped by feature index. For multiclass models with
+  one-vs-rest encoded columns, signed per-class SHAP is folded back to the
+  input column before taking mean |SHAP|.
+- **Multiclass models saved before this release** that use native
+  categorical splits still load and predict as saved, and Python
+  `save_model()` / pickling still work because they copy the original
+  artifact bytes. Rebuilding the native artifact from such a model, or
+  continuing training from it (`init_model` / `warm_start`), now raises a
+  clear "retrain" error, because their category sets were never stored.
+- **Automatic rounds ignored explicit category values on its validation
+  rows.** With `n_estimators="auto"` and `categorical_feature_values(_list)`,
+  the internal holdout passed the explicit values for its training rows only
+  and re-read validation categories from the raw `X` column, so early
+  stopping could pick the round count from wrongly encoded features. The
+  validation rows now keep their explicit values and are mapped with the
+  training rows' statistics only.
+
+- **Multiclass native categorical splits predicted near chance.** The
+  multiclass artifact never wrote the `NativeCategoricalSplits` section, so
+  prediction routed categorical splits by a bare bin index. Multiclass fits
+  with `max_cat_threshold > 0` now save and reload the category sets; on a
+  5-class task with a 40-level category, test log loss fell from 1.575 to
+  0.947.
 
 - **Quantile leaf refinement now counts NaN and categorical rows in the
   right leaf.** The pass that resets quantile leaves to the empirical

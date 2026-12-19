@@ -5,11 +5,13 @@ from __future__ import annotations
 import time
 from ._fit_budget import remaining_seconds, validate_time_limit
 
+import contextlib
 import inspect as _inspect
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from . import _multiclass_encoding
 from ._regressor._core import _GBMEstimatorCore
 from ._sklearn_compat import _ClassifierMixin, _column_or_1d, _type_of_target
 from .regressor import GBMRegressor
@@ -205,7 +207,10 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             self._reset_fitted_state()
             raise
 
-        # Delegate to GBMRegressor.fit which calls self._objective_name()
+        # Delegate to GBMRegressor.fit which calls self._objective_name().
+        # Multiclass target encoding happens per native fit pass in
+        # ``_fit_once``, so an automatic-rounds holdout is encoded from its
+        # training rows only, and the time budget covers the encoding.
         super().fit(
             X,
             float_targets,
@@ -226,6 +231,276 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         self.classes_ = np.asarray(sorted_classes)
         self.n_classes_ = n_classes
         return self
+
+    # -- multiclass target encoding --------------------------------------------
+
+    def _fit_once(self, X: object, y: object, **fit_kwargs: object) -> GBMClassifier:
+        """One native fit pass, with multiclass one-vs-rest target encoding.
+
+        The encoding is fitted here, on the rows of this pass only: an
+        automatic-rounds holdout pass encodes its training subset out of fold
+        and maps its validation rows with that subset's statistics, and the
+        refit encodes every row. Held-out labels never reach training features.
+        """
+        plan = None
+        if self._is_multiclass:
+            plan = self._plan_multiclass_target_encoding(
+                X,
+                np.asarray(y, dtype=np.float64).astype(np.int64),
+                int(self._num_classes_for_training),
+                fit_kwargs.get("categorical_feature_values"),
+                fit_kwargs.get("categorical_feature_values_list"),
+            )
+        if plan is None:
+            super()._fit_once(X, y, **fit_kwargs)
+            self._ovr_target_encoding_ = None
+            return self
+        state, train_encodings, overrides, values_kwargs, (encoded, kept) = plan
+        fit_kwargs = dict(fit_kwargs)
+        fit_kwargs.update(values_kwargs)
+        eval_values = fit_kwargs.pop("eval_categorical_feature_values_list", None)
+        eval_set = fit_kwargs.get("eval_set")
+        if eval_set is not None:
+            eval_encodings = None
+            if eval_values is not None:
+                # Explicit validation category values (the automatic-rounds
+                # holdout): map them by value with this pass's statistics.
+                eval_values = list(eval_values)
+                eval_encodings = [
+                    _multiclass_encoding.encode_values(eval_values[pos], feature)
+                    for pos, feature in zip(encoded, state["features"])
+                ]
+                if kept and values_kwargs["categorical_feature_values_list"] is not None:
+                    fit_kwargs["eval_categorical_feature_values_list"] = [
+                        eval_values[pos] for pos in kept
+                    ]
+            fit_kwargs["eval_set"] = (
+                _multiclass_encoding.expand(eval_set[0], state, eval_encodings),
+                eval_set[1],
+            )
+        fit_X = _multiclass_encoding.expand(X, state, train_encodings)
+        with self._temporary_params(overrides):
+            super()._fit_once(fit_X, y, **fit_kwargs)
+        self._ovr_target_encoding_ = state
+        self._publish_fitted_schema(X, int(state["n_input_features"]))
+        return self
+
+    @contextlib.contextmanager
+    def _temporary_params(self, overrides: dict):
+        """Set constructor params for one native fit, then restore them."""
+        saved = {name: getattr(self, name) for name in overrides}
+        try:
+            for name, value in overrides.items():
+                setattr(self, name, value)
+            yield
+        finally:
+            for name, value in saved.items():
+                setattr(self, name, value)
+
+    def _plan_multiclass_target_encoding(
+        self,
+        X: object,
+        labels: np.ndarray,
+        n_classes: int,
+        categorical_feature_values: object | None,
+        categorical_feature_values_list: object | None,
+    ):
+        """Decide which categorical columns get one-vs-rest encoding.
+
+        Returns ``None`` (fit as before) or ``(state, train_encodings,
+        param_overrides, values_kwargs, (encoded_positions, kept_positions))``. A column is encoded here exactly
+        when the native bridge would target-encode it: it is categorical and
+        does not qualify for native splits (``2 <= categories <=
+        max_cat_threshold``). Time-aware encoding and
+        ``categorical_encoding_folds=0`` keep the previous behaviour.
+        """
+        folds = int(getattr(self, "categorical_encoding_folds", 0))
+        if folds < 2 or self.categorical_time_aware:
+            return None
+
+        explicit_indices: list[int] | None = None
+        if self.categorical_feature_indices is not None:
+            explicit_indices = [int(i) for i in self.categorical_feature_indices]
+        elif self.categorical_feature_index is not None:
+            explicit_indices = [int(self.categorical_feature_index)]
+
+        values_list: list[list[str]] | None = None
+        if categorical_feature_values_list is not None:
+            values_list = [[str(v) for v in values] for values in categorical_feature_values_list]
+        elif categorical_feature_values is not None:
+            values_list = [[str(v) for v in categorical_feature_values]]
+
+        if explicit_indices is None:
+            if values_list is not None:
+                return None  # the base fit reports the missing indices
+            inferred = self._infer_explicit_categorical_features(X)
+            if inferred is None:
+                return None
+            indices, values_list = inferred
+        else:
+            indices = explicit_indices
+            if values_list is None or len(values_list) != len(indices):
+                return None  # the base fit reports the mismatch
+
+        threshold = int(self.max_cat_threshold)
+        encoded = [
+            pos
+            for pos, values in enumerate(values_list)
+            if not (threshold > 0 and 2 <= len(set(values)) <= threshold)
+        ]
+        if not encoded:
+            return None
+
+        shape = np.shape(X)
+        n_input = int(shape[1]) if len(shape) > 1 else len(list(X)[0])  # type: ignore[arg-type]
+        features = []
+        train_encodings = []
+        for pos in encoded:
+            column_values = values_list[pos]
+            if len(column_values) != len(labels):
+                return None  # the base fit reports the length mismatch
+            train, feature_state = _multiclass_encoding.fit_feature(
+                column_values,
+                labels,
+                n_classes,
+                folds=folds,
+                seed=int(self.seed) + 7919 * int(indices[pos]),
+                smoothing=float(self.categorical_smoothing),
+                min_samples_leaf=int(self.categorical_min_samples_leaf),
+            )
+            feature_state["index"] = int(indices[pos])
+            features.append(feature_state)
+            train_encodings.append(train)
+        state = {
+            "format_version": 1,
+            "n_classes": int(n_classes),
+            "n_input_features": n_input,
+            "features": features,
+        }
+
+        kept = [pos for pos in range(len(indices)) if pos not in set(encoded)]
+        overrides: dict = {}
+        values_kwargs = {
+            "categorical_feature_values": categorical_feature_values,
+            "categorical_feature_values_list": categorical_feature_values_list,
+        }
+        if explicit_indices is not None:
+            kept_indices = [indices[pos] for pos in kept]
+            overrides["categorical_feature_indices"] = kept_indices or None
+            overrides["categorical_feature_index"] = None
+            values_kwargs["categorical_feature_values"] = None
+            values_kwargs["categorical_feature_values_list"] = (
+                [values_list[pos] for pos in kept] if kept else None
+            )
+
+        sources = _multiclass_encoding.extra_column_sources(state)
+        if self.monotone_constraints is not None:
+            constraints = self.monotone_constraints
+            if isinstance(constraints, dict):
+                constraints = [int(constraints.get(i, 0)) for i in range(n_input)]
+            if any(int(constraints[f["index"]]) != 0 for f in features):
+                raise ValueError(
+                    "monotone_constraints cannot be set on a target-encoded categorical feature"
+                )
+            overrides["monotone_constraints"] = list(constraints) + [0] * len(sources)
+        if self.feature_weights is not None:
+            weights = self.feature_weights
+            if isinstance(weights, dict):
+                weights = [float(weights.get(i, 1.0)) for i in range(n_input)]
+            weights = list(weights)
+            overrides["feature_weights"] = weights + [weights[s] for s in sources]
+        if self.interaction_constraints is not None:
+            groups = []
+            for group in self.interaction_constraints:
+                group = list(group)
+                extra = [n_input + j for j, s in enumerate(sources) if s in group]
+                groups.append(group + extra)
+            overrides["interaction_constraints"] = groups
+        return state, train_encodings, overrides, values_kwargs, (encoded, kept)
+
+    def _apply_native_cat_mappings_for_predict(self, X: object) -> object:
+        state = getattr(self, "_ovr_target_encoding_", None)
+        if state:
+            X = _multiclass_encoding.expand(X, state)
+        return super()._apply_native_cat_mappings_for_predict(X)
+
+    def _check_prediction_feature_count(self, feature_count: int) -> None:
+        if getattr(self, "_ovr_target_encoding_", None):
+            if feature_count != self._n_features_in:
+                raise ValueError(
+                    f"X has {feature_count} encoded features, but {type(self).__name__} is "
+                    f"expecting {self._n_features_in}"
+                )
+            return
+        super()._check_prediction_feature_count(feature_count)
+
+    def shap_values(self, X: object, *, include_expected_value: bool = False):
+        result = super().shap_values(X, include_expected_value=include_expected_value)
+        state = getattr(self, "_ovr_target_encoding_", None)
+        if not state:
+            return result
+        expected, values = result if include_expected_value else (None, result)
+        folded = [
+            _multiclass_encoding.fold_attributions(np.asarray(v), state, (1,)).tolist()
+            for v in values
+        ]
+        return (expected, folded) if include_expected_value else folded
+
+    _IMPORTANCE_BATCH_ROWS = 4096
+
+    def shap_interaction_values(self, X: object, *, include_expected_value: bool = False):
+        result = super().shap_interaction_values(
+            X, include_expected_value=include_expected_value
+        )
+        state = getattr(self, "_ovr_target_encoding_", None)
+        if not state:
+            return result
+        expected, values = result if include_expected_value else (None, result)
+        folded = [
+            _multiclass_encoding.fold_attributions(np.asarray(v), state, (1, 2)).tolist()
+            for v in values
+        ]
+        return (expected, folded) if include_expected_value else folded
+
+    def feature_importances(self, X: object, *, method: str = "shap"):
+        state = getattr(self, "_ovr_target_encoding_", None)
+        if not state:
+            return super().feature_importances(X, method=method)
+        if method != "shap":
+            raise ValueError("unsupported feature importance method; expected 'shap'")
+        # Fold signed per-row, per-class attributions first, then take mean
+        # absolute values (averaged over classes, as the native importance
+        # does for multi-output models), and sort by score like it. Rows go
+        # through in batches so the per-row attributions never all sit in
+        # memory at once.
+        if not (hasattr(X, "iloc") or hasattr(X, "shape")):
+            X = list(X)  # type: ignore[call-overload]  # row iterators, read once
+        n_rows = len(X)  # type: ignore[arg-type]
+        totals = None
+        for start in range(0, n_rows, self._IMPORTANCE_BATCH_ROWS):
+            stop = start + self._IMPORTANCE_BATCH_ROWS
+            batch = X.iloc[start:stop] if hasattr(X, "iloc") else X[start:stop]  # type: ignore[index]
+            raw = super().shap_values(batch)
+            sums = np.stack(
+                [
+                    np.abs(
+                        _multiclass_encoding.fold_attributions(np.asarray(v), state, (1,))
+                    ).sum(axis=0)
+                    for v in raw
+                ]
+            )
+            totals = sums if totals is None else totals + sums
+        if totals is None:
+            raise ValueError("feature_importances requires at least one row")
+        scores = (totals / n_rows).mean(axis=0)
+        names = getattr(self, "feature_names_in_", None)
+        if names is None or len(names) != len(scores):
+            names = [f"f{i}" for i in range(len(scores))]
+        ranked = sorted(
+            ((str(names[i]), float(score)) for i, score in enumerate(scores)),
+            key=lambda item: (-item[1], item[0]),
+        )
+        return ranked
 
     # -- predict (class labels) -----------------------------------------------
 
@@ -429,7 +704,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             f"quantized_grad={self.quantized_grad}, "
             f"quantized_grad_bits={self.quantized_grad_bits}, "
             f"multiclass_sketch='{self.multiclass_sketch}', "
-            f"multiclass_sketch_dim={self.multiclass_sketch_dim}"
+            f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
+            f"categorical_encoding_folds={self.categorical_encoding_folds}"
             ")"
         )
 
@@ -483,6 +759,10 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         self._label_encoder = label_encoder
         self._label_decoder = label_decoder
         self._num_classes_for_training = num_classes_for_training
+        ovr_state = getattr(self, "_ovr_target_encoding_", None)
+        if self._is_fitted and ovr_state:
+            # The base restore publishes the encoded width; users see the input width.
+            self.n_features_in_ = int(ovr_state["n_input_features"])
 
     # -- internal helpers ------------------------------------------------------
 

@@ -29,6 +29,7 @@ class _PersistenceMixin:
         self._continuous_feature_linear_rank_flags = None
         self._native_cat_mappings_ = None
         self._target_encoding_bins_ = None
+        self._ovr_target_encoding_ = None
         for attribute in (
             "n_features_in_",
             "feature_names_in_",
@@ -100,6 +101,11 @@ class _PersistenceMixin:
             self.multiclass_sketch = "none"
         if not hasattr(self, "multiclass_sketch_dim"):
             self.multiclass_sketch_dim = 5
+        if not hasattr(self, "categorical_encoding_folds"):
+            # Models saved before out-of-fold encoding refit as they trained.
+            self.categorical_encoding_folds = 0
+        if not hasattr(self, "_ovr_target_encoding_"):
+            self._ovr_target_encoding_ = None
         if not hasattr(self, "feature_bundling"):
             self.feature_bundling = "off"
         if self._is_fitted and not hasattr(self, "feature_bundling_diagnostics_"):
@@ -185,6 +191,7 @@ class _PersistenceMixin:
                 if getattr(self, "_target_encoding_bins_", None)
                 else None
             ),
+            "ovr_target_encoding": getattr(self, "_ovr_target_encoding_", None),
         }
         # Classifier-specific metadata
         from alloygbm.classifier import GBMClassifier
@@ -246,6 +253,9 @@ class _PersistenceMixin:
             # Fallback: accept all saved params.
             known = set(params.keys())
         model = cls(**{k: v for k, v in params.items() if k in known})
+        if "categorical_encoding_folds" not in params and "categorical_encoding_folds" in known:
+            # Saved before out-of-fold encoding: refit as the model trained.
+            model.categorical_encoding_folds = 0
         model._artifact_bytes = artifact_bytes
         model._n_features_in = metadata["n_features_in"]
         model.n_features_in_ = int(model._n_features_in)
@@ -303,6 +313,9 @@ class _PersistenceMixin:
         model._target_encoding_bins_ = (
             {int(k): v for k, v in saved_te_bins.items()} if saved_te_bins else None
         )
+        model._ovr_target_encoding_ = metadata.get("ovr_target_encoding")
+        if model._ovr_target_encoding_:
+            model.n_features_in_ = int(model._ovr_target_encoding_["n_input_features"])
         model._fit_neutralization = metadata.get("fit_neutralization", model.neutralization)
         model._fit_factor_neutralization_lambda = metadata.get(
             "fit_factor_neutralization_lambda",
