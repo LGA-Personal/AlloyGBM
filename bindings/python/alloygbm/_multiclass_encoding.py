@@ -95,10 +95,15 @@ def fit_feature(
     fold_sum = np.zeros((folds, n_classes))
     np.add.at(fold_sum, fold, onehot)
     fold_count = np.bincount(fold, minlength=folds).astype(np.float64)
-    cell = fold * n_categories + codes
-    cell_sum = np.zeros((folds * n_categories, n_classes))
+    # Only the (fold, category) pairs that occur are kept, so memory stays
+    # linear in the row count however many folds or categories there are.
+    _, cell = np.unique(
+        fold.astype(np.int64) * n_categories + codes, return_inverse=True
+    )
+    n_cells = int(cell.max()) + 1 if n_rows else 0
+    cell_sum = np.zeros((n_cells, n_classes))
     np.add.at(cell_sum, cell, onehot)
-    cell_count = np.bincount(cell, minlength=folds * n_categories).astype(np.float64)
+    cell_count = np.bincount(cell, minlength=n_cells).astype(np.float64)
 
     out_count = fold_count.sum() - fold_count[fold]
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -189,6 +194,11 @@ def _encode_column(column: object, feature: dict, is_string: bool) -> np.ndarray
         )
         rows[valid] = codes[valid].astype(np.int64)
     return table[rows]
+
+
+def encode_values(values: Sequence[object], feature: dict) -> np.ndarray:
+    """``(n_rows, K)`` encodings for explicit category values (looked up by string)."""
+    return _encode_column(list(values), feature, is_string=True)
 
 
 def _is_string_column(column: object) -> bool:

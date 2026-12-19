@@ -181,9 +181,18 @@
   one-vs-rest encoded columns, signed per-class SHAP is folded back to the
   input column before taking mean |SHAP|.
 - **Multiclass models saved before this release** that use native
-  categorical splits still load and predict as saved, but re-saving them or
-  continuing training (`init_model` / `warm_start`) now raises a clear
-  "retrain" error, because their category sets were never stored.
+  categorical splits still load and predict as saved, and Python
+  `save_model()` / pickling still work because they copy the original
+  artifact bytes. Rebuilding the native artifact from such a model, or
+  continuing training from it (`init_model` / `warm_start`), now raises a
+  clear "retrain" error, because their category sets were never stored.
+- **Automatic rounds ignored explicit category values on its validation
+  rows.** With `n_estimators="auto"` and `categorical_feature_values(_list)`,
+  the internal holdout passed the explicit values for its training rows only
+  and re-read validation categories from the raw `X` column, so early
+  stopping could pick the round count from wrongly encoded features. The
+  validation rows now keep their explicit values and are mapped with the
+  training rows' statistics only.
 
 - **Multiclass native categorical splits predicted near chance.** The
   multiclass artifact never wrote the `NativeCategoricalSplits` section, so

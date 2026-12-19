@@ -255,12 +255,29 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             super()._fit_once(X, y, **fit_kwargs)
             self._ovr_target_encoding_ = None
             return self
-        state, train_encodings, overrides, values_kwargs = plan
+        state, train_encodings, overrides, values_kwargs, (encoded, kept) = plan
         fit_kwargs = dict(fit_kwargs)
         fit_kwargs.update(values_kwargs)
+        eval_values = fit_kwargs.pop("eval_categorical_feature_values_list", None)
         eval_set = fit_kwargs.get("eval_set")
         if eval_set is not None:
-            fit_kwargs["eval_set"] = (_multiclass_encoding.expand(eval_set[0], state), eval_set[1])
+            eval_encodings = None
+            if eval_values is not None:
+                # Explicit validation category values (the automatic-rounds
+                # holdout): map them by value with this pass's statistics.
+                eval_values = list(eval_values)
+                eval_encodings = [
+                    _multiclass_encoding.encode_values(eval_values[pos], feature)
+                    for pos, feature in zip(encoded, state["features"])
+                ]
+                if kept and values_kwargs["categorical_feature_values_list"] is not None:
+                    fit_kwargs["eval_categorical_feature_values_list"] = [
+                        eval_values[pos] for pos in kept
+                    ]
+            fit_kwargs["eval_set"] = (
+                _multiclass_encoding.expand(eval_set[0], state, eval_encodings),
+                eval_set[1],
+            )
         fit_X = _multiclass_encoding.expand(X, state, train_encodings)
         with self._temporary_params(overrides):
             super()._fit_once(fit_X, y, **fit_kwargs)
@@ -291,7 +308,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         """Decide which categorical columns get one-vs-rest encoding.
 
         Returns ``None`` (fit as before) or ``(state, train_encodings,
-        param_overrides, values_kwargs)``. A column is encoded here exactly
+        param_overrides, values_kwargs, (encoded_positions, kept_positions))``. A column is encoded here exactly
         when the native bridge would target-encode it: it is categorical and
         does not qualify for native splits (``2 <= categories <=
         max_cat_threshold``). Time-aware encoding and
@@ -399,7 +416,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
                 extra = [n_input + j for j, s in enumerate(sources) if s in group]
                 groups.append(group + extra)
             overrides["interaction_constraints"] = groups
-        return state, train_encodings, overrides, values_kwargs
+        return state, train_encodings, overrides, values_kwargs, (encoded, kept)
 
     def _apply_native_cat_mappings_for_predict(self, X: object) -> object:
         state = getattr(self, "_ovr_target_encoding_", None)
@@ -429,6 +446,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         ]
         return (expected, folded) if include_expected_value else folded
 
+    _IMPORTANCE_BATCH_ROWS = 4096
+
     def shap_interaction_values(self, X: object, *, include_expected_value: bool = False):
         result = super().shap_interaction_values(
             X, include_expected_value=include_expected_value
@@ -451,9 +470,28 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             raise ValueError("unsupported feature importance method; expected 'shap'")
         # Fold signed per-row, per-class attributions first, then take mean
         # absolute values (averaged over classes, as the native importance
-        # does for multi-output models), and sort by score like it.
-        per_class = [np.abs(np.asarray(v, dtype=np.float64)).mean(axis=0) for v in self.shap_values(X)]
-        scores = np.mean(per_class, axis=0)
+        # does for multi-output models), and sort by score like it. Rows go
+        # through in batches so the per-row attributions never all sit in
+        # memory at once.
+        n_rows = int(np.shape(X)[0]) if hasattr(X, "shape") else len(X)  # type: ignore[arg-type]
+        totals = None
+        for start in range(0, n_rows, self._IMPORTANCE_BATCH_ROWS):
+            batch = self._take_rows(
+                X, np.arange(start, min(start + self._IMPORTANCE_BATCH_ROWS, n_rows))
+            )
+            raw = super().shap_values(batch)
+            sums = np.stack(
+                [
+                    np.abs(
+                        _multiclass_encoding.fold_attributions(np.asarray(v), state, (1,))
+                    ).sum(axis=0)
+                    for v in raw
+                ]
+            )
+            totals = sums if totals is None else totals + sums
+        if totals is None:
+            raise ValueError("feature_importances requires at least one row")
+        scores = (totals / n_rows).mean(axis=0)
         names = getattr(self, "feature_names_in_", None)
         if names is None or len(names) != len(scores):
             names = [f"f{i}" for i in range(len(scores))]

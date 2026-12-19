@@ -2210,9 +2210,18 @@ class _GBMEstimatorCore(
             holdout_kwargs["categorical_feature_values"] = take(
                 fit_kwargs["categorical_feature_values"], train_idx
             )
+            holdout_kwargs["eval_categorical_feature_values_list"] = [
+                take(fit_kwargs["categorical_feature_values"], valid_idx)
+            ]
         if fit_kwargs["categorical_feature_values_list"] is not None:
             holdout_kwargs["categorical_feature_values_list"] = [
                 take(values, train_idx)
+                for values in fit_kwargs["categorical_feature_values_list"]
+            ]
+            # Validation rows keep their explicit category values; the pass
+            # maps them with the training subset's statistics only.
+            holdout_kwargs["eval_categorical_feature_values_list"] = [
+                take(values, valid_idx)
                 for values in fit_kwargs["categorical_feature_values_list"]
             ]
 
@@ -2283,8 +2292,16 @@ class _GBMEstimatorCore(
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
+        eval_categorical_feature_values_list: object | None = None,
     ) -> "GBMRegressor":
-        """One native fit with concrete ``n_estimators`` and ``learning_rate``."""
+        """One native fit with concrete ``n_estimators`` and ``learning_rate``.
+
+        ``eval_categorical_feature_values_list`` is internal: the automatic
+        rounds holdout passes the validation slice of explicit
+        ``categorical_feature_values(_list)`` here, so validation rows are
+        mapped by the same category values as training rows instead of being
+        re-read from the raw ``X`` column.
+        """
         self._validate_hyperparameters()
         fit_start = time.perf_counter()
         self._fit_start_time = fit_start
@@ -2617,7 +2634,17 @@ class _GBMEstimatorCore(
                 validated_eval_time_index = self._validate_time_index(
                     eval_time_index, validation_row_count
                 )
-            if has_categorical:
+            if has_categorical and eval_categorical_feature_values_list is not None:
+                validation_categorical_values_list = self._validate_categorical_values_list(
+                    eval_categorical_feature_values_list, validation_row_count
+                )
+                if len(validation_categorical_values_list) != len(
+                    effective_categorical_indices  # type: ignore[arg-type]
+                ):
+                    raise ValueError(
+                        "validation categorical values must cover every categorical feature"
+                    )
+            elif has_categorical:
                 validation_categorical_values_list = (
                     self._extract_categorical_values_for_indices(
                         validation_X,

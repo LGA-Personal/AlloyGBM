@@ -1,5 +1,5 @@
 use alloygbm_core::CoreError;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
@@ -314,20 +314,22 @@ fn fit_transform_target_encoder_out_of_fold(
     let assignment = out_of_fold_assignment(values.len(), folds as u32, config.oof_seed);
 
     let mut fold_sums = vec![(0.0_f64, 0_u32); folds];
-    // Per category: totals plus per-fold (sum, count).
-    let mut categories = BTreeMap::<&str, ((f64, u32), Vec<(f64, u32)>)>::new();
+    // Per category totals, plus (sum, count) for only the (category, fold)
+    // pairs that occur, so memory stays linear in the row count however
+    // many folds or categories there are.
+    let mut categories = HashMap::<&str, (f64, u32)>::new();
+    let mut cells = HashMap::<(&str, usize), (f64, u32)>::new();
     for ((value, &target), &fold) in values.iter().zip(targets).zip(&assignment) {
         let target = target as f64;
         let fold = fold as usize;
         fold_sums[fold].0 += target;
         fold_sums[fold].1 += 1;
-        let entry = categories
-            .entry(value.as_str())
-            .or_insert_with(|| ((0.0, 0), vec![(0.0, 0); folds]));
-        entry.0.0 += target;
-        entry.0.1 += 1;
-        entry.1[fold].0 += target;
-        entry.1[fold].1 += 1;
+        let category = categories.entry(value.as_str()).or_insert((0.0, 0));
+        category.0 += target;
+        category.1 += 1;
+        let cell = cells.entry((value.as_str(), fold)).or_insert((0.0, 0));
+        cell.0 += target;
+        cell.1 += 1;
     }
     let total_sum: f64 = fold_sums.iter().map(|(sum, _)| sum).sum();
     let total_count: u32 = fold_sums.iter().map(|(_, count)| count).sum();
@@ -341,8 +343,8 @@ fn fit_transform_target_encoder_out_of_fold(
         } else {
             (total_sum - fold_sums[fold].0) / out_count as f64
         };
-        let ((category_sum, category_count), per_fold) = &categories[value.as_str()];
-        let (fold_sum, fold_count) = per_fold[fold];
+        let (category_sum, category_count) = categories[value.as_str()];
+        let (fold_sum, fold_count) = cells[&(value.as_str(), fold)];
         encoded.push(smoothed_target_encoding(
             prior,
             category_sum - fold_sum,
