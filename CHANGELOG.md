@@ -174,6 +174,17 @@
 
 ### Fixed
 
+- **`feature_importances()` paired names with the wrong scores.** The native
+  importances come back sorted by score, but names were assigned by that
+  sorted position, so a column could be reported with another column's
+  value. Names are now mapped by feature index. For multiclass models with
+  one-vs-rest encoded columns, signed per-class SHAP is folded back to the
+  input column before taking mean |SHAP|.
+- **Multiclass models saved before this release** that use native
+  categorical splits still load and predict as saved, but re-saving them or
+  continuing training (`init_model` / `warm_start`) now raises a clear
+  "retrain" error, because their category sets were never stored.
+
 - **Multiclass native categorical splits predicted near chance.** The
   multiclass artifact never wrote the `NativeCategoricalSplits` section, so
   prediction routed categorical splits by a bare bin index. Multiclass fits
