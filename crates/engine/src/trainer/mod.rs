@@ -2557,6 +2557,7 @@ impl Trainer {
             && gradient_neutralization_config(&self.params).is_none()
         {
             crate::env::experiment_binary_leaf_newton_steps()
+                .or(self.params.leaf_newton_steps.map(usize::from))
                 .unwrap_or(controls.auto_leaf_newton_steps)
         } else {
             0

@@ -46,6 +46,11 @@ Core parameters
   otherwise off), ``0.0`` turns it off, and a positive value applies it under
   either policy. Not applied to MorphBoost, piecewise-linear shortlists or
   ``MultiLabelGBMRanker(multi_label_mode="joint")``.
+- ``leaf_newton_steps: int | None = None`` -- extra Newton steps per leaf for
+  binary log loss (CatBoost's ``leaf_estimation_iterations`` minus one).
+  ``None`` keeps the training policy's choice (2 under auto, none under
+  manual), ``0`` turns it off, and 1 to 16 applies it under either policy.
+  Pair it with some leaf L2; without L2 the extra steps overshoot.
 - ``multiclass_strategy: str = "auto"`` -- tree layout for multiclass softmax
   (ignored by other objectives). ``"auto"`` picks ``"vector_leaves"`` under
   ``training_policy="auto"`` with at least 10 classes and 1,000 training rows

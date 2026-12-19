@@ -49,8 +49,8 @@ pub use binned::{
 };
 pub use config::{
     BoostingMode, DartNormalize, DartSampleType, Device, GlmHessian, GrnForm, LeafModelKind,
-    LeafSolverKind, MAX_TREE_NODE_SLOTS, MulticlassHessian, MulticlassSketch, MulticlassStrategy,
-    TrainParams, TreeGrowth,
+    LeafSolverKind, MAX_LEAF_NEWTON_STEPS, MAX_TREE_NODE_SLOTS, MulticlassHessian,
+    MulticlassSketch, MulticlassStrategy, TrainParams, TreeGrowth,
 };
 pub use dataset::{
     ColumnarMatrixColumnView, ColumnarMatrixView, DatasetMatrix, DatasetSchema, DenseMatrixView,

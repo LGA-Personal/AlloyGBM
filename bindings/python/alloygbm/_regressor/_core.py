@@ -102,6 +102,19 @@ def _validate_categorical_encoding_folds(value: object) -> int:
     return folds
 
 
+def _validate_leaf_newton_steps(value: object) -> int | None:
+    """Extra Newton steps per binary log-loss leaf (``None`` = policy default)."""
+    if value is None:
+        return None
+    message = "leaf_newton_steps must be None or an integer in [0, 16]"
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(message)
+    steps = int(value)
+    if not 0 <= steps <= 16:
+        raise ValueError(message)
+    return steps
+
+
 def _validate_multiclass_sketch_dim(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
         raise ValueError("multiclass_sketch_dim must be an integer >= 1")
@@ -272,6 +285,7 @@ class _GBMEstimatorCore(
         multiclass_sketch: str = "none",
         multiclass_sketch_dim: int = 5,
         categorical_encoding_folds: int = 5,
+        leaf_newton_steps: int | None = None,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
         if max_depth <= 0:
@@ -674,6 +688,7 @@ class _GBMEstimatorCore(
         self.categorical_encoding_folds = _validate_categorical_encoding_folds(
             categorical_encoding_folds
         )
+        self.leaf_newton_steps = _validate_leaf_newton_steps(leaf_newton_steps)
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -769,6 +784,7 @@ class _GBMEstimatorCore(
         multiclass_sketch: str = "none",
         multiclass_sketch_dim: int = 5,
         categorical_encoding_folds: int = 5,
+        leaf_newton_steps: int | None = None,
     ) -> None:
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -845,6 +861,7 @@ class _GBMEstimatorCore(
         self.multiclass_sketch = multiclass_sketch
         self.multiclass_sketch_dim = multiclass_sketch_dim
         self.categorical_encoding_folds = categorical_encoding_folds
+        self.leaf_newton_steps = leaf_newton_steps
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -938,7 +955,8 @@ class _GBMEstimatorCore(
             f"quantized_grad_bits={self.quantized_grad_bits}, "
             f"multiclass_sketch='{self.multiclass_sketch}', "
             f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
-            f"categorical_encoding_folds={self.categorical_encoding_folds}"
+            f"categorical_encoding_folds={self.categorical_encoding_folds}, "
+            f"leaf_newton_steps={self.leaf_newton_steps}"
             ")"
         )
 
@@ -1021,6 +1039,7 @@ class _GBMEstimatorCore(
             "multiclass_sketch": self.multiclass_sketch,
             "multiclass_sketch_dim": self.multiclass_sketch_dim,
             "categorical_encoding_folds": self.categorical_encoding_folds,
+            "leaf_newton_steps": self.leaf_newton_steps,
         }
 
     def _validate_parameter_updates(self, **params: object) -> "_GBMEstimatorCore":
@@ -1101,6 +1120,7 @@ class _GBMEstimatorCore(
             "multiclass_sketch",
             "multiclass_sketch_dim",
             "categorical_encoding_folds",
+            "leaf_newton_steps",
         }
         unknown = sorted(set(params) - allowed)
         if unknown:
@@ -1225,6 +1245,8 @@ class _GBMEstimatorCore(
             self.categorical_encoding_folds = _validate_categorical_encoding_folds(
                 params["categorical_encoding_folds"]
             )
+        if "leaf_newton_steps" in params:
+            self.leaf_newton_steps = _validate_leaf_newton_steps(params["leaf_newton_steps"])
 
         if "row_subsample" in params:
             row_subsample = float(params["row_subsample"])
@@ -2037,14 +2059,20 @@ class _GBMEstimatorCore(
         return {"early_stopping_relative_tolerance": float(tolerance)}
 
     def _split_noise_kwargs(self) -> dict:
-        """Native kwargs for an explicit ``random_strength``.
+        """Native kwargs for an explicit ``random_strength`` or ``leaf_newton_steps``.
 
         Empty when it is ``None``, so the training policy decides and the
         native trainer is called exactly as before.
         """
-        if self.random_strength is None:
-            return {}
-        return {"split_noise_strength": float(self.random_strength)}
+        kwargs: dict = {}
+        if self.random_strength is not None:
+            kwargs["split_noise_strength"] = float(self.random_strength)
+        # ``leaf_newton_steps`` rides along: both are optional engine knobs
+        # that leave the native call unchanged when unset.
+        steps = getattr(self, "leaf_newton_steps", None)
+        if steps is not None:
+            kwargs["leaf_newton_steps"] = int(steps)
+        return kwargs
 
     def _multiclass_strategy_kwargs(self) -> dict:
         """Native kwargs for a non-default ``multiclass_strategy`` or
@@ -3390,6 +3418,11 @@ class _GBMEstimatorCore(
         if self.feature_bundling != "off":
             raise RuntimeError(
                 "feature_bundling='exact' requires a native alloygbm build "
+                "with training summary support"
+            )
+        if getattr(self, "leaf_newton_steps", None) is not None:
+            raise RuntimeError(
+                "leaf_newton_steps requires a native alloygbm build "
                 "with training summary support"
             )
         if self.random_strength is not None:

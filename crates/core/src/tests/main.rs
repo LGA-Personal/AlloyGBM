@@ -36,6 +36,23 @@ fn split_noise_strength_accepts_none_and_non_negative_finite_values() {
 }
 
 #[test]
+fn leaf_newton_steps_accepts_zero_to_sixteen() {
+    for steps in [None, Some(0), Some(2), Some(16)] {
+        let params = TrainParams {
+            leaf_newton_steps: steps,
+            ..TrainParams::default()
+        };
+        assert!(validate_train_params(&params).is_ok(), "{steps:?}");
+    }
+    let params = TrainParams {
+        leaf_newton_steps: Some(17),
+        ..TrainParams::default()
+    };
+    let error = validate_train_params(&params).expect_err("too many steps must fail");
+    assert!(error.to_string().contains("leaf_newton_steps"));
+}
+
+#[test]
 fn quantized_grad_bits_accepts_two_to_eight_and_rejects_unsupported_modes() {
     for bits in [None, Some(2), Some(4), Some(8)] {
         let params = TrainParams {

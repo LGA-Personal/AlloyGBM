@@ -104,6 +104,8 @@ class _PersistenceMixin:
         if not hasattr(self, "categorical_encoding_folds"):
             # Models saved before out-of-fold encoding refit as they trained.
             self.categorical_encoding_folds = 0
+        if not hasattr(self, "leaf_newton_steps"):
+            self.leaf_newton_steps = None
         if not hasattr(self, "_ovr_target_encoding_"):
             self._ovr_target_encoding_ = None
         if not hasattr(self, "feature_bundling"):

@@ -208,6 +208,7 @@ pub(crate) fn build_train_params(
         quantized_grad_bits: None,
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
+        leaf_newton_steps: None,
     }
 }
 

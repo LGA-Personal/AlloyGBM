@@ -45,6 +45,18 @@ one-dimensional inputs are rejected before native training.
     softmax, otherwise off); `0.0` turns it off; a positive value applies it
     under either policy and for any objective. Not applied to MorphBoost,
     piecewise-linear shortlists or `MultiLabelGBMRanker(multi_label_mode="joint")`.
+- `leaf_newton_steps: int | None = None`
+  - Extra Newton steps per leaf for binary log loss, like CatBoost's
+    `leaf_estimation_iterations` minus one: after the usual one-step leaf
+    value, each extra step re-solves the leaf from the predictions it has
+    already moved, which gets closer to the leaf's regularized optimum.
+    `None` keeps the training policy's choice (2 under the auto policy, none
+    under manual); `0` turns it off; a value from 1 to 16 applies it under
+    either policy. Pair it with some leaf L2 (`lambda_l2`, which the auto
+    policy sets to 3 for binary): without L2 the extra steps overshoot on
+    nearly pure leaves. Ignored for other objectives and wherever multi-step
+    leaves do not apply (`lambda_l1 > 0`, DRO, MorphBoost, linear leaves,
+    monotone constraints, per-round gradient neutralization).
 - `multiclass_strategy: str = "auto"`
   - Tree layout for multiclass softmax (`GBMClassifier` with 3+ classes);
     ignored by every other objective. `"auto"` picks `"vector_leaves"` under

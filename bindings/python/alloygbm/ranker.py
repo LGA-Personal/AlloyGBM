@@ -421,7 +421,8 @@ class GBMRanker(_GBMEstimatorCore):
             f"quantized_grad_bits={self.quantized_grad_bits}, "
             f"multiclass_sketch='{self.multiclass_sketch}', "
             f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
-            f"categorical_encoding_folds={self.categorical_encoding_folds}"
+            f"categorical_encoding_folds={self.categorical_encoding_folds}, "
+            f"leaf_newton_steps={self.leaf_newton_steps}"
             ")"
         )
 

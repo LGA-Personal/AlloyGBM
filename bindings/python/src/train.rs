@@ -1515,6 +1515,7 @@ pub(crate) fn train_regression_artifact_dense(
     n_jobs=None::<FitThreadCount>,
     early_stopping_relative_tolerance=0.0,
     split_noise_strength=None::<f32>,
+    leaf_newton_steps=None::<u8>,
     multiclass_strategy="per_class_trees",
     multiclass_hessian="diagonal",
     glm_hessian="exact",
@@ -1611,6 +1612,7 @@ pub(crate) fn train_regression_artifact_with_summary(
     n_jobs: Option<FitThreadCount>,
     early_stopping_relative_tolerance: f64,
     split_noise_strength: Option<f32>,
+    leaf_newton_steps: Option<u8>,
     multiclass_strategy: &str,
     multiclass_hessian: &str,
     glm_hessian: &str,
@@ -1689,6 +1691,7 @@ pub(crate) fn train_regression_artifact_with_summary(
     );
     params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
     params.split_noise_strength = split_noise_strength;
+    params.leaf_newton_steps = leaf_newton_steps;
     params.multiclass_strategy =
         parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
     params.multiclass_hessian =
@@ -1939,6 +1942,7 @@ mod tests {
     n_jobs=None::<FitThreadCount>,
     early_stopping_relative_tolerance=0.0,
     split_noise_strength=None::<f32>,
+    leaf_newton_steps=None::<u8>,
     multiclass_strategy="per_class_trees",
     multiclass_hessian="diagonal",
     glm_hessian="exact",
@@ -2038,6 +2042,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     n_jobs: Option<FitThreadCount>,
     early_stopping_relative_tolerance: f64,
     split_noise_strength: Option<f32>,
+    leaf_newton_steps: Option<u8>,
     multiclass_strategy: &str,
     multiclass_hessian: &str,
     glm_hessian: &str,
@@ -2116,6 +2121,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     );
     params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
     params.split_noise_strength = split_noise_strength;
+    params.leaf_newton_steps = leaf_newton_steps;
     params.multiclass_strategy =
         parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
     params.multiclass_hessian =
@@ -2308,6 +2314,7 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     n_jobs=None::<FitThreadCount>,
     early_stopping_relative_tolerance=0.0,
     split_noise_strength=None::<f32>,
+    leaf_newton_steps=None::<u8>,
     multiclass_strategy="per_class_trees",
     multiclass_hessian="diagonal",
     glm_hessian="exact",
@@ -2407,6 +2414,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     n_jobs: Option<FitThreadCount>,
     early_stopping_relative_tolerance: f64,
     split_noise_strength: Option<f32>,
+    leaf_newton_steps: Option<u8>,
     multiclass_strategy: &str,
     multiclass_hessian: &str,
     glm_hessian: &str,
@@ -2491,6 +2499,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     );
     params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
     params.split_noise_strength = split_noise_strength;
+    params.leaf_newton_steps = leaf_newton_steps;
     params.multiclass_strategy =
         parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
     params.multiclass_hessian =

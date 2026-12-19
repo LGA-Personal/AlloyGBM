@@ -395,7 +395,19 @@ pub struct TrainParams {
     /// Sketch width (columns that score splits). Must be at least 1 when a
     /// sketch is set; a width of K or more scores on all K classes.
     pub multiclass_sketch_dim: usize,
+    /// Newton steps per leaf for binary log loss (CatBoost's
+    /// `leaf_estimation_iterations` minus one): `Some(n)` refines each leaf
+    /// value with `n` extra Newton steps from the predictions it moves.
+    /// `None` (default) lets the training policy decide: the auto policy
+    /// uses 2, manual uses none. Ignored outside binary classification and
+    /// wherever multi-step leaves do not apply (L1, DRO, MorphBoost, linear
+    /// leaves, monotone constraints, per-round gradient neutralization).
+    pub leaf_newton_steps: Option<u8>,
 }
+
+/// Upper bound for [`TrainParams::leaf_newton_steps`]. Most of the gain
+/// comes from the first extra steps; more only cost time.
+pub const MAX_LEAF_NEWTON_STEPS: u8 = 16;
 
 impl Default for TrainParams {
     fn default() -> Self {
@@ -440,6 +452,7 @@ impl Default for TrainParams {
             quantized_grad_bits: None,
             multiclass_sketch: MulticlassSketch::None,
             multiclass_sketch_dim: 5,
+            leaf_newton_steps: None,
         }
     }
 }

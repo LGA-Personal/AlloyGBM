@@ -6,7 +6,9 @@ use crate::artifact_format::{
     ModelMetadata,
 };
 use crate::binned::{BinStorage, BinnedMatrix};
-use crate::config::{BoostingMode, LeafModelKind, LeafSolverKind, TrainParams, TreeGrowth};
+use crate::config::{
+    BoostingMode, LeafModelKind, LeafSolverKind, MAX_LEAF_NEWTON_STEPS, TrainParams, TreeGrowth,
+};
 use crate::dataset::{
     ColumnarMatrixView, DatasetMatrix, DatasetSchema, DenseMatrixView, TrainingDataset,
 };
@@ -114,6 +116,14 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         return Err(CoreError::InvalidConfig(
             "grn_strength must be finite and >= 0".to_string(),
         ));
+    }
+
+    if let Some(steps) = params.leaf_newton_steps
+        && steps > MAX_LEAF_NEWTON_STEPS
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "leaf_newton_steps must be in 0..={MAX_LEAF_NEWTON_STEPS} (got {steps})"
+        )));
     }
 
     if let Some(bits) = params.quantized_grad_bits {
