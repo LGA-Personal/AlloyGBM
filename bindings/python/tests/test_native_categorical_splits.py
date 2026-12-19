@@ -635,3 +635,51 @@ class TestNativeCategoricalSplits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# Multiclass: native categorical bitsets must survive the artifact
+# ---------------------------------------------------------------------------
+
+
+def _make_nominal_multiclass(n: int = 1200, seed: int = 0):
+    """Class is decided by a nominal category; category order carries no signal."""
+    import pandas as pd
+
+    rng = np.random.default_rng(seed)
+    levels = 12
+    # Assign classes to categories in an order unrelated to their codes or names.
+    class_of_level = rng.permutation(np.arange(levels) % 3)
+    cat = rng.integers(0, levels, n)
+    y = class_of_level[cat]
+    noise = rng.random(n) < 0.05
+    y = np.where(noise, rng.integers(0, 3, n), y)
+    X = pd.DataFrame({"x0": rng.normal(size=n), "c": pd.Categorical([f"lvl{v}" for v in cat])})
+    return X, y
+
+
+def test_multiclass_native_categorical_predictions_use_split_bitsets():
+    X, y = _make_nominal_multiclass()
+    model = GBMClassifier(
+        n_estimators=40, learning_rate=0.2, max_depth=3, max_cat_threshold=32, seed=0
+    ).fit(X, y)
+    assert model._native_cat_mappings_, "the category column should use native splits"
+    accuracy = float(np.mean(model.predict(X) == y))
+    # Before the fix the multiclass artifact dropped the category sets, so
+    # predictions ignored the category and stayed near chance (~0.33).
+    assert accuracy > 0.9
+
+
+def test_multiclass_native_categorical_survives_pickle_and_save_load():
+    X, y = _make_nominal_multiclass(seed=1)
+    model = GBMClassifier(
+        n_estimators=20, learning_rate=0.2, max_depth=3, max_cat_threshold=32, seed=0
+    ).fit(X, y)
+    expected = model.predict_proba(X)
+    restored = pickle.loads(pickle.dumps(model))
+    np.testing.assert_allclose(restored.predict_proba(X), expected, rtol=1e-6, atol=1e-7)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = f"{tmp}/model.alloy"
+        model.save_model(path)
+        loaded = GBMClassifier.load_model(path)
+        np.testing.assert_allclose(loaded.predict_proba(X), expected, rtol=1e-6, atol=1e-7)

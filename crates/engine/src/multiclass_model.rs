@@ -2,14 +2,16 @@ use alloygbm_core::{
     CategoricalStatePayloadV1, DartTreeWeightsPayload, Device, DroMetadataPayload, LeafValue,
     LinearLeafCoefficientsPayload, LinearLeafEntry, MAX_MODEL_CLASSES, MAX_MODEL_FEATURES,
     MAX_MODEL_STUMPS, MODEL_FORMAT_V1, ModelMetadata, ModelSectionKind, MorphMetadataPayload,
-    NodeStats, SplitCandidate, decode_optional_categorical_state_section_v1,
-    decode_optional_dart_tree_weights_section, decode_optional_dro_metadata_artifact_section,
+    NativeCategoricalSplitsPayload, NodeStats, SplitCandidate,
+    decode_optional_categorical_state_section_v1, decode_optional_dart_tree_weights_section,
+    decode_optional_dro_metadata_artifact_section,
     decode_optional_linear_leaf_coefficients_section,
-    decode_optional_morph_metadata_artifact_section, deserialize_model_artifact_v1,
+    decode_optional_morph_metadata_artifact_section,
+    decode_optional_native_categorical_splits_section, deserialize_model_artifact_v1,
     encode_categorical_state_payload_v1, encode_dart_tree_weights_payload,
     encode_dro_metadata_payload, encode_linear_leaf_coefficients_payload,
-    encode_morph_metadata_payload, serialize_model_artifact_v1,
-    validate_categorical_state_payload_v1,
+    encode_morph_metadata_payload, encode_native_categorical_splits_payload,
+    serialize_model_artifact_v1, validate_categorical_state_payload_v1,
 };
 
 use crate::artifact::{
@@ -124,6 +126,52 @@ impl MultiClassTrainedModel {
         if let Some(categorical_state) = self.categorical_state.as_ref() {
             let categorical_payload = encode_categorical_state_payload_v1(categorical_state)?;
             sections.push((ModelSectionKind::CategoricalState, categorical_payload));
+        }
+        // Native categorical split bitsets. Stump indices are global over the
+        // class-major flattening, which is what the predictor reads. Without
+        // this section a categorical split loses its left-category set and
+        // routes every row by the bare threshold bin.
+        if self
+            .class_stumps
+            .iter()
+            .flatten()
+            .any(|s| s.split.is_categorical)
+        {
+            let mut native_categorical_feature_indices: Vec<u32> = self
+                .class_stumps
+                .iter()
+                .flatten()
+                .filter(|s| s.split.is_categorical)
+                .map(|s| s.split.feature_index)
+                .collect();
+            native_categorical_feature_indices.sort_unstable();
+            native_categorical_feature_indices.dedup();
+            let stump_bitsets: Vec<(u32, Vec<u8>)> = self
+                .class_stumps
+                .iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, s)| s.split.is_categorical)
+                .map(|(i, s)| {
+                    let index = u32::try_from(i).map_err(|_| {
+                        EngineError::ContractViolation(
+                            "multiclass stump index exceeds u32::MAX".to_string(),
+                        )
+                    })?;
+                    Ok((
+                        index,
+                        s.split.categorical_bitset.clone().unwrap_or_default(),
+                    ))
+                })
+                .collect::<EngineResult<_>>()?;
+            let payload = NativeCategoricalSplitsPayload {
+                native_categorical_feature_indices,
+                stump_bitsets,
+            };
+            sections.push((
+                ModelSectionKind::NativeCategoricalSplits,
+                encode_native_categorical_splits_payload(&payload)?,
+            ));
         }
         // Morph metadata section (optional — only for morph-trained artifacts)
         if let Some(morph) = self.morph_metadata.as_ref() {
@@ -406,6 +454,29 @@ impl MultiClassTrainedModel {
 
         let categorical_state =
             decode_optional_categorical_state_section_v1(&parsed.sections, feature_count)?;
+
+        if let Some(cat_payload) =
+            decode_optional_native_categorical_splits_section(&parsed.sections)
+                .map_err(EngineError::from)?
+        {
+            let mut bitsets: std::collections::HashMap<u32, Vec<u8>> =
+                cat_payload.stump_bitsets.into_iter().collect();
+            if let Some(&stump_index) = bitsets.keys().find(|&&i| i as usize >= total_stumps) {
+                return Err(EngineError::ContractViolation(format!(
+                    "native categorical stump index {stump_index} exceeds multiclass stump count {total_stumps}"
+                )));
+            }
+            for (index, stump) in class_stumps.iter_mut().flatten().enumerate() {
+                if let Some(bitset) = bitsets.remove(&(index as u32)) {
+                    if !stump.split.is_categorical {
+                        return Err(EngineError::ContractViolation(format!(
+                            "native categorical stump index {index} targets a non-categorical split"
+                        )));
+                    }
+                    stump.split.categorical_bitset = Some(bitset);
+                }
+            }
+        }
 
         let morph_metadata = decode_optional_morph_metadata_artifact_section(&parsed.sections)
             .map_err(EngineError::from)?;
