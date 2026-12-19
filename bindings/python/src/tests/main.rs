@@ -1344,3 +1344,84 @@ fn target_encoding_cuts_group_values_beyond_the_bin_budget() {
         .unwrap();
     assert_eq!(top, 254);
 }
+
+#[test]
+fn legacy_multiclass_categorical_artifact_predicts_but_refuses_resave() {
+    use alloygbm_core::{
+        LeafValue, ModelSectionKind, NodeStats, SplitCandidate, deserialize_model_artifact_v1,
+        serialize_model_artifact_v1,
+    };
+    use alloygbm_engine::{MultiClassTrainedModel, TrainedStump};
+
+    let stats = NodeStats {
+        grad_sum: 0.0,
+        hess_sum: 1.0,
+        grad_sq_sum: 0.0,
+        row_count: 1,
+    };
+    let categorical_stump = |leaf: f32| {
+        TrainedStump::new_unweighted(
+            SplitCandidate {
+                node_id: 0,
+                feature_index: 0,
+                threshold_bin: 0,
+                gain: 1.0,
+                default_left: false,
+                is_categorical: true,
+                categorical_bitset: Some(vec![0b0000_0101]),
+                left_stats: stats.clone(),
+                right_stats: stats.clone(),
+            },
+            LeafValue::Scalar(-leaf),
+            LeafValue::Scalar(leaf),
+        )
+    };
+    let model = MultiClassTrainedModel {
+        num_classes: 3,
+        baseline_predictions: vec![0.0, 0.0, 0.0],
+        feature_count: 1,
+        class_stumps: vec![
+            vec![categorical_stump(0.5)],
+            vec![categorical_stump(-0.25)],
+            vec![categorical_stump(0.1)],
+        ],
+        categorical_state: None,
+        objective: "multiclass_softmax".to_string(),
+        morph_metadata: None,
+        dro_metadata: None,
+    };
+    let bytes = model
+        .to_artifact_bytes()
+        .expect("current artifact serializes");
+
+    // A pre-fix artifact: the same model without the NativeCategoricalSplits section.
+    let parsed = deserialize_model_artifact_v1(&bytes).expect("artifact parses");
+    let sections = parsed
+        .sections
+        .iter()
+        .filter(|section| section.descriptor.kind != ModelSectionKind::NativeCategoricalSplits)
+        .map(|section| (section.descriptor.kind, section.payload.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(sections.len() + 1, parsed.sections.len());
+    let legacy = serialize_model_artifact_v1(&parsed.contract.metadata, &sections)
+        .expect("legacy artifact serializes");
+
+    let predictor =
+        alloygbm_predictor::Predictor::from_artifact_bytes(&legacy).expect("legacy loads");
+    let probabilities = predictor
+        .predict_batch_multiclass(&[vec![0.0], vec![1.0], vec![2.0]])
+        .expect("legacy predicts");
+    assert_eq!(probabilities.len(), 9);
+    assert!(probabilities.iter().all(|p| p.is_finite()));
+
+    let decoded = MultiClassTrainedModel::from_artifact_bytes(&legacy).expect("legacy decodes");
+    assert!(decoded.has_categorical_splits_without_bitsets());
+    let error = decoded
+        .to_artifact_bytes()
+        .expect_err("re-saving a legacy categorical model needs a retrain");
+    assert!(error.to_string().contains("retrain"), "{error}");
+
+    let current = MultiClassTrainedModel::from_artifact_bytes(&bytes).expect("current decodes");
+    assert!(!current.has_categorical_splits_without_bitsets());
+    assert_eq!(current.to_artifact_bytes().expect("re-saves"), bytes);
+}

@@ -772,6 +772,11 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
             // Build multiclass warm-start state from init_artifact_bytes if available
             let mc_warm_start = if let Some(init_bytes) = init_artifact_bytes {
                 let init_mc_model = MultiClassTrainedModel::from_artifact_bytes(init_bytes)?;
+                if init_mc_model.has_categorical_splits_without_bitsets() {
+                    return Err(EngineError::ContractViolation(
+                        alloygbm_engine::LEGACY_MULTICLASS_CATEGORICAL_MESSAGE.to_string(),
+                    ));
+                }
                 if init_mc_model.feature_count != feature_count {
                     return Err(EngineError::ContractViolation(format!(
                         "init_model feature_count {} does not match training data feature_count {}",

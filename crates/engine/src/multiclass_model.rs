@@ -21,6 +21,10 @@ use crate::error::{EngineError, EngineResult};
 use crate::tree_node::TREE_NODE_STRIDE;
 use crate::{IterationDiagnostics, IterationStopReason, ResolvedTrainingPolicy, TrainedStump};
 
+/// Error for continuing or re-saving a multiclass model whose native
+/// categorical splits lost their category sets (saved before they were kept).
+pub const LEGACY_MULTICLASS_CATEGORICAL_MESSAGE: &str = "this multiclass model has native categorical splits but was saved before AlloyGBM kept their category sets; it predicts as it was saved, but re-saving or continuing training (init_model / warm_start) needs a retrain";
+
 /// Trained multi-class model: K tree sequences (one per class).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MultiClassTrainedModel {
@@ -45,6 +49,18 @@ impl MultiClassTrainedModel {
             .max()
             .map(|max_tree_id| max_tree_id as usize + 1)
             .unwrap_or(0)
+    }
+
+    /// Whether a native categorical split lost its category set: artifacts
+    /// written before multiclass models saved the `NativeCategoricalSplits`
+    /// section decode with categorical stumps that carry no bitset. Such a
+    /// model still predicts as it was saved, but it cannot be re-saved or
+    /// continued without retraining.
+    pub fn has_categorical_splits_without_bitsets(&self) -> bool {
+        self.class_stumps
+            .iter()
+            .flatten()
+            .any(|stump| stump.split.is_categorical && stump.split.categorical_bitset.is_none())
     }
 
     pub fn with_categorical_state(
@@ -126,6 +142,11 @@ impl MultiClassTrainedModel {
         if let Some(categorical_state) = self.categorical_state.as_ref() {
             let categorical_payload = encode_categorical_state_payload_v1(categorical_state)?;
             sections.push((ModelSectionKind::CategoricalState, categorical_payload));
+        }
+        if self.has_categorical_splits_without_bitsets() {
+            return Err(EngineError::ContractViolation(
+                LEGACY_MULTICLASS_CATEGORICAL_MESSAGE.to_string(),
+            ));
         }
         // Native categorical split bitsets. Stump indices are global over the
         // class-major flattening, which is what the predictor reads. Without
