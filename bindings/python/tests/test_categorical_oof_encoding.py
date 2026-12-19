@@ -162,7 +162,7 @@ def test_multiclass_encoding_shap_is_folded_and_additive():
     np.testing.assert_allclose(interactions[0].sum(axis=2), values[0][:50], atol=1e-4)
 
     importances = model.feature_importances(X)
-    assert [name for name, _ in importances] == ["x0", "c", "x1"]
+    assert sorted(name for name, _ in importances) == ["c", "x0", "x1"]
 
 
 def test_multiclass_encoding_with_ndarray_and_explicit_indices():
@@ -225,3 +225,106 @@ def test_one_vs_rest_training_values_exclude_own_label():
     assert not np.any(np.isclose(train, 1.0))
     assert np.allclose(state["unknown"], [1 / 3] * 3)
     assert state["categories"]["c0"] == [1.0, 0.0, 0.0]
+
+
+# ── Review follow-ups ────────────────────────────────────────────────────
+
+
+def _record_encoder_calls(monkeypatch):
+    calls = []
+    original = _multiclass_encoding.fit_feature
+
+    def recording(values, labels, n_classes, **kwargs):
+        train, state = original(values, labels, n_classes, **kwargs)
+        calls.append({"values": list(values), "labels": np.asarray(labels).copy(), "train": train})
+        return train, state
+
+    monkeypatch.setattr(_multiclass_encoding, "fit_feature", recording)
+    return calls
+
+
+def _holdout_split(model, y, time_index=None):
+    targets = np.asarray(y, dtype=np.float64)
+    return model._auto_rounds_split(targets, None, time_index)
+
+
+def test_auto_rounds_holdout_labels_do_not_reach_training_encodings(monkeypatch):
+    X, y = _nominal_multiclass(n=1200)
+    calls = _record_encoder_calls(monkeypatch)
+    model = GBMClassifier(seed=0)  # n_estimators="auto": internal holdout, then refit
+    model.fit(X, y)
+    assert model.auto_rounds_["mode"] == "holdout"
+    assert [len(c["labels"]) for c in calls] == [
+        len(X) - model.auto_rounds_["validation_rows"],
+        len(X),
+    ]
+
+    train_idx, valid_idx = _holdout_split(model, y)
+    assert len(valid_idx) == model.auto_rounds_["validation_rows"]
+    # The holdout pass encodes only its training rows: neither the held-out
+    # labels nor the held-out categories reach the encoder.
+    np.testing.assert_array_equal(calls[0]["labels"], y[train_idx])
+    np.testing.assert_array_equal(calls[0]["values"], [X["c"].iloc[i] for i in train_idx])
+
+
+def test_time_split_holdout_encodes_only_earlier_periods(monkeypatch):
+    X, y = _nominal_multiclass(n=1200)
+    time_index = np.repeat(np.arange(12), 100)
+    calls = _record_encoder_calls(monkeypatch)
+    model = GBMClassifier(seed=0).fit(X, y, time_index=time_index)
+    assert model.auto_rounds_["holdout_split"] == "latest_periods"
+    train_idx, valid_idx = _holdout_split(model, y, time_index)
+    assert time_index[train_idx].max() < time_index[valid_idx].min()
+    assert len(calls[0]["labels"]) == len(train_idx)
+    np.testing.assert_array_equal(calls[0]["values"], [X["c"].iloc[i] for i in train_idx])
+    assert len(calls[-1]["labels"]) == len(X)
+
+
+def test_multiclass_encoded_feature_importances_match_folded_shap():
+    X, y = _nominal_multiclass(n=800)
+    X = X[["c", "x0", "x1"]]  # put the encoded column first
+    model = GBMClassifier(n_estimators=20, max_depth=3, seed=0).fit(X, y)
+    importances = model.feature_importances(X)
+    shap = [np.abs(np.asarray(v)).mean(axis=0) for v in model.shap_values(X)]
+    expected = np.mean(shap, axis=0)
+    scores = dict(importances)
+    for i, name in enumerate(["c", "x0", "x1"]):
+        assert scores[name] == pytest.approx(expected[i], rel=1e-6)
+    assert [s for _, s in importances] == sorted((s for _, s in importances), reverse=True)
+
+
+def test_regressor_feature_importances_name_the_right_columns():
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame({"noise": rng.normal(size=500), "signal": rng.normal(size=500)})
+    y = 5.0 * X["signal"].to_numpy() + 0.01 * rng.normal(size=500)
+    model = GBMRegressor(n_estimators=30, seed=0).fit(X, y)
+    importances = model.feature_importances(X)
+    assert importances[0][0] == "signal"
+    assert dict(importances)["signal"] > 10 * dict(importances)["noise"]
+
+
+def test_out_of_fold_folds_are_capped_at_the_row_count():
+    labels = np.array([0, 1, 2, 0, 1])
+    values = ["a", "a", "b", "b", "c"]
+    capped, _ = _multiclass_encoding.fit_feature(
+        values, labels, 3, folds=5, seed=0, smoothing=1.0, min_samples_leaf=1
+    )
+    many, _ = _multiclass_encoding.fit_feature(
+        values, labels, 3, folds=10_000, seed=0, smoothing=1.0, min_samples_leaf=1
+    )
+    np.testing.assert_array_equal(capped, many)
+
+
+def test_multiclass_encoding_counts_against_time_limit(monkeypatch):
+    import time
+
+    X, y = _nominal_multiclass(n=600)
+    original = _multiclass_encoding.fit_feature
+
+    def slow(*args, **kwargs):
+        time.sleep(0.6)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_multiclass_encoding, "fit_feature", slow)
+    with pytest.raises(TimeoutError):
+        GBMClassifier(n_estimators=10, seed=0).fit(X, y, time_limit=0.3)

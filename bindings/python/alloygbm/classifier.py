@@ -207,55 +207,66 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             self._reset_fitted_state()
             raise
 
-        # Multiclass: target-encoded categorical columns become one
-        # out-of-fold column per class before the native fit.
-        self._ovr_target_encoding_ = None
-        fit_X = X
-        overrides: dict = {}
-        plan = None
-        if self._is_multiclass:
-            plan = self._plan_multiclass_target_encoding(
-                X,
-                np.asarray(float_targets, dtype=np.int64),
-                n_classes,
-                categorical_feature_values,
-                categorical_feature_values_list,
-            )
-        if plan is not None:
-            state, train_encodings, overrides, values_kwargs = plan
-            fit_X = _multiclass_encoding.expand(X, state, train_encodings)
-            categorical_feature_values = values_kwargs["categorical_feature_values"]
-            categorical_feature_values_list = values_kwargs["categorical_feature_values_list"]
-            if eval_set is not None:
-                eval_set = (_multiclass_encoding.expand(eval_set[0], state), eval_set[1])
-
-        # Delegate to GBMRegressor.fit which calls self._objective_name()
-        with self._temporary_params(overrides):
-            super().fit(
-                fit_X,
-                float_targets,
-                sample_weight=sample_weight,
-                eval_set=eval_set,
-                eval_sample_weight=eval_sample_weight,
-                group=group,
-                eval_group=eval_group,
-                eval_time_index=eval_time_index,
-                categorical_feature_values=categorical_feature_values,
-                categorical_feature_values_list=categorical_feature_values_list,
-                time_index=time_index,
-                init_model=init_model,
-                eval_metric=eval_metric,
-                factor_exposures=factor_exposures,
-                time_limit=remaining,
-            )
-        if plan is not None:
-            self._ovr_target_encoding_ = plan[0]
-            self._publish_fitted_schema(X, int(plan[0]["n_input_features"]))
+        # Delegate to GBMRegressor.fit which calls self._objective_name().
+        # Multiclass target encoding happens per native fit pass in
+        # ``_fit_once``, so an automatic-rounds holdout is encoded from its
+        # training rows only, and the time budget covers the encoding.
+        super().fit(
+            X,
+            float_targets,
+            sample_weight=sample_weight,
+            eval_set=eval_set,
+            eval_sample_weight=eval_sample_weight,
+            group=group,
+            eval_group=eval_group,
+            eval_time_index=eval_time_index,
+            categorical_feature_values=categorical_feature_values,
+            categorical_feature_values_list=categorical_feature_values_list,
+            time_index=time_index,
+            init_model=init_model,
+            eval_metric=eval_metric,
+            factor_exposures=factor_exposures,
+            time_limit=remaining,
+        )
         self.classes_ = np.asarray(sorted_classes)
         self.n_classes_ = n_classes
         return self
 
     # -- multiclass target encoding --------------------------------------------
+
+    def _fit_once(self, X: object, y: object, **fit_kwargs: object) -> GBMClassifier:
+        """One native fit pass, with multiclass one-vs-rest target encoding.
+
+        The encoding is fitted here, on the rows of this pass only: an
+        automatic-rounds holdout pass encodes its training subset out of fold
+        and maps its validation rows with that subset's statistics, and the
+        refit encodes every row. Held-out labels never reach training features.
+        """
+        plan = None
+        if self._is_multiclass:
+            plan = self._plan_multiclass_target_encoding(
+                X,
+                np.asarray(y, dtype=np.float64).astype(np.int64),
+                int(self._num_classes_for_training),
+                fit_kwargs.get("categorical_feature_values"),
+                fit_kwargs.get("categorical_feature_values_list"),
+            )
+        if plan is None:
+            super()._fit_once(X, y, **fit_kwargs)
+            self._ovr_target_encoding_ = None
+            return self
+        state, train_encodings, overrides, values_kwargs = plan
+        fit_kwargs = dict(fit_kwargs)
+        fit_kwargs.update(values_kwargs)
+        eval_set = fit_kwargs.get("eval_set")
+        if eval_set is not None:
+            fit_kwargs["eval_set"] = (_multiclass_encoding.expand(eval_set[0], state), eval_set[1])
+        fit_X = _multiclass_encoding.expand(X, state, train_encodings)
+        with self._temporary_params(overrides):
+            super()._fit_once(fit_X, y, **fit_kwargs)
+        self._ovr_target_encoding_ = state
+        self._publish_fitted_schema(X, int(state["n_input_features"]))
+        return self
 
     @contextlib.contextmanager
     def _temporary_params(self, overrides: dict):
@@ -433,17 +444,24 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         return (expected, folded) if include_expected_value else folded
 
     def feature_importances(self, X: object, *, method: str = "shap"):
-        result = super().feature_importances(X, method=method)
         state = getattr(self, "_ovr_target_encoding_", None)
         if not state:
-            return result
-        scores = _multiclass_encoding.fold_attributions(
-            np.asarray([score for _, score in result]), state, (0,)
-        )
+            return super().feature_importances(X, method=method)
+        if method != "shap":
+            raise ValueError("unsupported feature importance method; expected 'shap'")
+        # Fold signed per-row, per-class attributions first, then take mean
+        # absolute values (averaged over classes, as the native importance
+        # does for multi-output models), and sort by score like it.
+        per_class = [np.abs(np.asarray(v, dtype=np.float64)).mean(axis=0) for v in self.shap_values(X)]
+        scores = np.mean(per_class, axis=0)
         names = getattr(self, "feature_names_in_", None)
         if names is None or len(names) != len(scores):
             names = [f"f{i}" for i in range(len(scores))]
-        return [(str(names[i]), float(score)) for i, score in enumerate(scores)]
+        ranked = sorted(
+            ((str(names[i]), float(score)) for i, score in enumerate(scores)),
+            key=lambda item: (-item[1], item[0]),
+        )
+        return ranked
 
     # -- predict (class labels) -----------------------------------------------
 
