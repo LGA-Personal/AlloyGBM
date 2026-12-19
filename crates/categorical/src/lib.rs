@@ -308,8 +308,10 @@ fn fit_transform_target_encoder_out_of_fold(
     values: &[String],
     targets: &[f32],
 ) -> CategoricalResult<Vec<f32>> {
-    let folds = config.oof_folds as usize;
-    let assignment = out_of_fold_assignment(values.len(), config.oof_folds, config.oof_seed);
+    // More folds than rows only adds empty folds; cap them so a large
+    // `oof_folds` cannot drive large per-category allocations.
+    let folds = (config.oof_folds as usize).min(values.len().max(2));
+    let assignment = out_of_fold_assignment(values.len(), folds as u32, config.oof_seed);
 
     let mut fold_sums = vec![(0.0_f64, 0_u32); folds];
     // Per category: totals plus per-fold (sum, count).
@@ -610,6 +612,18 @@ mod tests {
             let size = a.iter().filter(|&&f| f == fold).count();
             assert!(size == 20 || size == 21, "fold {fold} has {size} rows");
         }
+    }
+
+    #[test]
+    fn out_of_fold_caps_folds_at_the_row_count() {
+        let values = vec!["A".to_string(), "A".to_string(), "B".to_string()];
+        let targets = vec![1.0, 3.0, 5.0];
+        let (_, many) =
+            fit_transform_target_encoder(&oof_config(u32::MAX, 4), &values, &targets, None)
+                .expect("encodes");
+        let (_, capped) = fit_transform_target_encoder(&oof_config(3, 4), &values, &targets, None)
+            .expect("encodes");
+        assert_eq!(many, capped);
     }
 
     #[test]

@@ -88,6 +88,9 @@ def fit_feature(
     cat_count = np.bincount(codes, minlength=n_categories).astype(np.float64)
     prior = onehot.mean(axis=0) if n_rows else np.zeros(n_classes)
 
+    # More folds than rows only adds empty folds; cap them so a large
+    # ``folds`` cannot drive large allocations (matches the Rust encoder).
+    folds = min(int(folds), max(n_rows, 2))
     fold = out_of_fold_assignment(n_rows, folds, seed)
     fold_sum = np.zeros((folds, n_classes))
     np.add.at(fold_sum, fold, onehot)
