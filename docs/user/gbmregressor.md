@@ -468,6 +468,16 @@ small cost when input is not bundleable.
   - Minimum support for categorical leaf statistics.
 - `categorical_time_aware: bool = False`
   - Enables time-aware categorical behavior when `time_index` is provided.
+- `categorical_encoding_folds: int = 5`
+  - Out-of-fold folds for categorical target encoding. Each training row is
+    encoded from the other folds, so its own label never reaches its encoded
+    value; prediction and `eval_set` rows use statistics from every training
+    row. `0` restores the in-sample encoding of earlier releases. Ignored when
+    `categorical_time_aware=True`, which already encodes from earlier periods
+    only. For multiclass `GBMClassifier` fits, each target-encoded column
+    becomes one column per class (the smoothed rate of that class within the
+    category) instead of a single column of mean class indices; SHAP values
+    and `feature_importances` fold those columns back into the original one.
 - `max_cat_threshold: int = 0`
   - Maximum number of categories for native categorical splits. When a
     categorical feature has at most this many unique values, AlloyGBM uses the

@@ -60,6 +60,18 @@
 
 ### Changed
 
+- **Categorical target encoding is out of fold by default
+  (`categorical_encoding_folds=5`).** Each training row is encoded from the
+  other four folds, so rare categories no longer hand a row its own label;
+  prediction still uses every training row's statistics. Multiclass
+  classifiers now encode each target-encoded column as one column per class
+  instead of the mean class index, which ordered nominal labels arbitrarily.
+  On synthetic categorical tasks (3 seeds) test loss fell from 0.601 to 0.572
+  (binary, 2,000 Zipf levels), 1.015 to 0.952 (5-class, 40 nominal levels) and
+  1.123 to 1.104 (regression RMSE). On a well-populated 40-level binary task it
+  rose about 0.7% (0.573 to 0.577). `categorical_encoding_folds=0` restores the
+  previous encoding; time-aware encoding is unchanged.
+
 - **`n_estimators="auto"` picks the round count on the newest periods when
   `fit` gets `time_index`.** Before, a fit given `time_index` (without
   `eval_set`) fell back to the fixed 100 rounds at `0.1`. It now holds out
@@ -161,6 +173,13 @@
   for new fits. See `docs/benchmarks/greedy_borders_v1.md`.
 
 ### Fixed
+
+- **Multiclass native categorical splits predicted near chance.** The
+  multiclass artifact never wrote the `NativeCategoricalSplits` section, so
+  prediction routed categorical splits by a bare bin index. Multiclass fits
+  with `max_cat_threshold > 0` now save and reload the category sets; on a
+  5-class task with a 40-level category, test log loss fell from 1.575 to
+  0.947.
 
 - **Quantile leaf refinement now counts NaN and categorical rows in the
   right leaf.** The pass that resets quantile leaves to the empirical

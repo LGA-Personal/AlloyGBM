@@ -367,6 +367,10 @@ Categorical support
 - ``categorical_smoothing: float = 20.0``
 - ``categorical_min_samples_leaf: int = 1``
 - ``categorical_time_aware: bool = False``
+- ``categorical_encoding_folds: int = 5`` -- out-of-fold folds for target
+  encoding: each training row is encoded from the other folds, so its own
+  label never reaches its encoded value. ``0`` restores in-sample encoding.
+  Multiclass classifiers encode one column per class.
 - ``max_cat_threshold: int = 0`` -- maximum category cardinality for native
   categorical splits. When a categorical feature has at most this many
   unique values, AlloyGBM uses the Fisher-sort algorithm for O(K log K)
