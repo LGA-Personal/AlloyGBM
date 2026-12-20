@@ -60,6 +60,18 @@
 
 ### Changed
 
+- **Better regression defaults under the auto policy.** Regression leaves
+  now need `min(20, rows / 20)` rows (was 1 below 1,024 rows, then 4-16),
+  rows are subsampled at 0.8 at every size (was 0.9 from 2,048 rows), and
+  small, wide data no longer stops at 96 rounds. Chosen on generated tune
+  families and scored once on separate held-out families: test RMSE fell
+  3.5% (geomean, 19 of 22 datasets better, worst +1.3%), level with
+  LightGBM's defaults and ahead of XGBoost's; CatBoost's defaults are still
+  about 9% ahead. Explicit `min_data_in_leaf` / `row_subsample` still win;
+  classification and ranking are unchanged.
+  `ALLOYGBM_EXPERIMENT_LEGACY_REGRESSION_POLICY=1` restores the old rules.
+  See docs/benchmarks/regression_defaults_v1.md.
+
 - **Categorical target encoding is out of fold by default
   (`categorical_encoding_folds=5`).** Each training row is encoded from the
   other four folds, so rare categories no longer hand a row its own label;
