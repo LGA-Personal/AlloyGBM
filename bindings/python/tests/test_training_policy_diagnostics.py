@@ -65,8 +65,10 @@ def test_auto_regressor_exposes_resolved_policy() -> None:
     assert policy["requested_mode"] == "auto"
     assert policy["requested_rounds"] == 5
     assert policy["effective_round_cap"] == 5
-    assert policy["row_subsample"] == pytest.approx(0.9)
+    # Regression subsamples rows at every size under the auto policy.
+    assert policy["row_subsample"] == pytest.approx(0.8)
     assert policy["col_subsample"] == pytest.approx(0.8)
+    assert policy["min_rows_per_leaf"] == 20
 
 
 def test_manual_regressor_preserves_explicit_policy_values() -> None:
