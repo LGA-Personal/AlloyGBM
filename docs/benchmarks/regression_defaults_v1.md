@@ -1,4 +1,4 @@
-# Regression Defaults v1: leaf floor, row subsampling, no small-data round cap
+# Regression Defaults v1: leaf floor, row subsampling, no small-data round cap, depth 4
 
 - Harness: `benchmarks/regression_defaults.py` (generated regression
   families at 600, 2,000 and 6,000 rows, test RMSE on a 25% split, every arm
@@ -97,9 +97,13 @@ A spot check on five tune families x 3 sizes x 2 seeds, re-targeted:
 Poisson deviance improved on 15 of 15 cells and pinball loss (alpha 0.8)
 on 14 of 15 (worst +0.1%).
 
-## Not changed
+## `max_depth="auto"`
 
-`max_depth=4` helps on both suites, but `max_depth` is a public constructor
-default shared by every objective (6), so changing it for regression only
-needs an API decision (for example a `max_depth="auto"` default) rather
-than a policy constant.
+`max_depth` now defaults to `"auto"`: depth 4 for regression objectives
+under `training_policy="auto"` (standard training, constant leaves) and the
+long-standing 6 everywhere else, including every classifier and ranking
+objective. An explicit integer always wins, and `max_depth_` reports the
+depth a fit used. Re-running the held-out suite with the final build gives
+exactly the "new defaults + `max_depth=4`" row above: 0.956 of the old
+defaults' RMSE (20 of 22 datasets better, worst +3.0%), 0.987 of LightGBM's,
+0.925 of XGBoost's and 1.085 of CatBoost's.

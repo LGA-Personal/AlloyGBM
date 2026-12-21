@@ -71,6 +71,15 @@
   classification and ranking are unchanged.
   `ALLOYGBM_EXPERIMENT_LEGACY_REGRESSION_POLICY=1` restores the old rules.
   See docs/benchmarks/regression_defaults_v1.md.
+- **`max_depth` defaults to `"auto"`.** It resolves to 4 for regression
+  objectives under the auto training policy (standard training, constant
+  leaves) and to the previous 6 everywhere else, including all classifiers
+  and ranking objectives; an explicit integer still wins and `max_depth_`
+  reports the depth used. With the regression rules above, held-out test
+  RMSE is 4.4% lower than the old defaults (20 of 22 datasets better),
+  1.3% lower than LightGBM's defaults and 7.5% lower than XGBoost's;
+  CatBoost's defaults stay about 8% ahead. `get_params()["max_depth"]` now
+  returns `"auto"` unless set.
 
 - **Categorical target encoding is out of fold by default
   (`categorical_encoding_folds=5`).** Each training row is encoded from the
