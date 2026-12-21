@@ -355,7 +355,7 @@ class GBMRanker(_GBMEstimatorCore):
             f"lambdarank_truncation_level={self.lambdarank_truncation_level}, "
             f"lambdarank_normalize={self.lambdarank_normalize}, "
             f"learning_rate={self.learning_rate!r}, "
-            f"max_depth={self.max_depth}, "
+            f"max_depth={self.max_depth!r}, "
             f"n_estimators={self.n_estimators!r}, "
             f"row_subsample={self.row_subsample}, "
             f"col_subsample={self.col_subsample}, "

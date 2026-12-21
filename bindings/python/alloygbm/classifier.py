@@ -36,6 +36,9 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
     auto-detected and is not configurable.
     """
 
+    # ``max_depth="auto"`` keeps depth 6 for classifiers, custom objectives included.
+    _is_classifier_estimator = True
+
     # -- Fitted attributes ---------------------------------------------------
     classes_: np.ndarray
     """Unique class labels (sorted) after fit."""
@@ -640,7 +643,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         return (
             "GBMClassifier("
             f"learning_rate={self.learning_rate!r}, "
-            f"max_depth={self.max_depth}, "
+            f"max_depth={self.max_depth!r}, "
             f"n_estimators={self.n_estimators!r}, "
             f"row_subsample={self.row_subsample}, "
             f"col_subsample={self.col_subsample}, "

@@ -14,8 +14,12 @@ one-dimensional inputs are rejected before native training.
 - `learning_rate: float | "auto" = "auto"`
   - Step size for additive boosting updates. `"auto"` means `0.05` when the
     round count is chosen automatically and `0.1` otherwise.
-- `max_depth: int = 6`
-  - Maximum tree depth.
+- `max_depth: int | "auto" = "auto"`
+  - Maximum tree depth. `"auto"` is 4 for regression objectives (squared
+    error, GLM, quantile, custom) under `training_policy="auto"` with
+    standard training and constant leaves, and 6 otherwise (classifiers,
+    ranking objectives, the manual policy, MorphBoost, linear leaves). An
+    integer always wins. The fitted depth is in `max_depth_`.
 - `n_estimators: int | "auto" = "auto"`
   - Number of boosting rounds. An integer trains exactly that many (subject
     to early stopping). `"auto"` chooses the count by early stopping; see

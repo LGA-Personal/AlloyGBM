@@ -898,7 +898,8 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
             int(_with_fixed_round_defaults(kw)["n_estimators"]),
             float(_with_fixed_round_defaults(kw)["learning_rate"]),
             int(kw.get("seed", 0)),
-            int(kw.get("max_depth", 6)),
+            # The joint ranking trainer keeps depth 6 for ``"auto"``.
+            6 if kw.get("max_depth", "auto") == "auto" else int(kw["max_depth"]),
             int(kw.get("min_data_in_leaf", 1)),
             float(kw.get("lambda_l2", 0.0)),
             # v0.10.2 Phase 1 kwargs (keyword args so the order in the PyO3
