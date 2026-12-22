@@ -68,6 +68,9 @@ fn validate_predictor_feature_count(predictor: &Predictor, feature_count: usize)
 #[derive(Debug, Clone)]
 pub(crate) struct NativePredictorHandle {
     predictor: Predictor,
+    /// Soft-routing view of `predictor`, built on first use and dropped
+    /// whenever the thresholds are rewritten.
+    soft_cache: std::sync::OnceLock<std::sync::Arc<SoftForest>>,
 }
 
 #[pymethods]
@@ -77,7 +80,10 @@ impl NativePredictorHandle {
     fn new(artifact_bytes: &[u8], strict: bool) -> PyResult<Self> {
         let predictor = load_predictor_from_artifact_impl(artifact_bytes, strict)
             .map_err(predictor_error_to_pyerr)?;
-        Ok(Self { predictor })
+        Ok(Self {
+            predictor,
+            soft_cache: std::sync::OnceLock::new(),
+        })
     }
 
     fn predict_batch(&self, py: Python<'_>, rows: Vec<Vec<f32>>) -> PyResult<Vec<f32>> {
@@ -273,6 +279,7 @@ impl NativePredictorHandle {
         feature_maxs: Vec<f32>,
         max_data_bin: u16,
     ) -> PyResult<()> {
+        self.soft_cache = std::sync::OnceLock::new();
         self.predictor
             .convert_bin_thresholds_to_float(&feature_mins, &feature_maxs, max_data_bin)
             .map_err(predictor_error_to_pyerr)
@@ -283,6 +290,7 @@ impl NativePredictorHandle {
         &mut self,
         feature_cuts: Vec<Vec<f32>>,
     ) -> PyResult<()> {
+        self.soft_cache = std::sync::OnceLock::new();
         self.predictor
             .convert_bin_thresholds_to_float_quantile(&feature_cuts)
             .map_err(predictor_error_to_pyerr)
@@ -290,6 +298,7 @@ impl NativePredictorHandle {
 
     /// Convert bin-index thresholds to float thresholds for pre-binned integer data.
     fn convert_thresholds_to_float_prebinned(&mut self) -> PyResult<()> {
+        self.soft_cache = std::sync::OnceLock::new();
         self.predictor
             .convert_bin_thresholds_to_float_prebinned()
             .map_err(predictor_error_to_pyerr)
@@ -554,9 +563,15 @@ impl NativePredictorHandle {
 // -- Piece B: predict/shap implementation functions --------------------------
 
 impl NativePredictorHandle {
-    fn soft_forest(&self) -> PyResult<SoftForest> {
-        SoftForest::from_tree_arrays(&self.predictor.tree_arrays())
-            .map_err(pyo3::exceptions::PyValueError::new_err)
+    fn soft_forest(&self) -> PyResult<std::sync::Arc<SoftForest>> {
+        if let Some(forest) = self.soft_cache.get() {
+            return Ok(forest.clone());
+        }
+        let forest = std::sync::Arc::new(
+            SoftForest::from_tree_arrays(&self.predictor.tree_arrays())
+                .map_err(pyo3::exceptions::PyValueError::new_err)?,
+        );
+        Ok(self.soft_cache.get_or_init(|| forest).clone())
     }
 }
 

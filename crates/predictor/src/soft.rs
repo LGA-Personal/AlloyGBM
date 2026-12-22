@@ -133,6 +133,32 @@ impl SoftForest {
         if arrays.tree_offsets.len() != n_trees + 1 {
             return Err("tree_offsets must have one entry per tree plus one".to_string());
         }
+        if arrays.tree_output.len() != n_trees {
+            return Err("tree_output must have one entry per tree".to_string());
+        }
+        let node_lengths = [
+            arrays.threshold.len(),
+            arrays.left_child.len(),
+            arrays.right_child.len(),
+            arrays.left_value.len(),
+            arrays.right_value.len(),
+            arrays.default_left.len(),
+            arrays.is_categorical.len(),
+            arrays.has_linear_leaf.len(),
+        ];
+        if node_lengths.iter().any(|&len| len != n_nodes) {
+            return Err("every per-node array must have one entry per node".to_string());
+        }
+        if arrays.is_categorical.iter().any(|&c| c != 0) {
+            if arrays.bitset_offsets.len() != n_nodes + 1 {
+                return Err("bitset_offsets must have one entry per node plus one".to_string());
+            }
+            let ordered = arrays.bitset_offsets.windows(2).all(|w| w[0] <= w[1]);
+            let last = arrays.bitset_offsets.last().copied().unwrap_or(0) as usize;
+            if !ordered || last > arrays.bitsets.len() {
+                return Err("bitset_offsets out of range".to_string());
+            }
+        }
         let mut tree_of_node = vec![0_usize; n_nodes];
         let mut roots = Vec::with_capacity(n_trees);
         let mut children = vec![[NONE; 2]; n_nodes];
@@ -145,6 +171,9 @@ impl SoftForest {
             let size = stop - start;
             if size == 0 {
                 continue;
+            }
+            if arrays.tree_root[tree] as usize >= size {
+                return Err("tree_root out of range".to_string());
             }
             roots.push((start + arrays.tree_root[tree] as usize) as u32);
             for node in start..stop {
@@ -277,7 +306,11 @@ impl SoftForest {
         rows: &[f32],
         leaf_values: &[f64],
         inv_tau: &[f32],
+        prune: f64,
     ) -> Result<(), String> {
+        if !(0.0..1.0).contains(&prune) {
+            return Err(format!("prune must be in [0, 1), got {prune}"));
+        }
         if rows.len() != n_rows.saturating_mul(n_features) {
             return Err("rows length must equal n_rows * n_features".to_string());
         }
@@ -491,7 +524,7 @@ impl SoftForest {
         inv_tau: &[f32],
         prune: f64,
     ) -> Result<Vec<f64>, String> {
-        self.check_inputs(n_rows, n_features, rows, leaf_values, inv_tau)?;
+        self.check_inputs(n_rows, n_features, rows, leaf_values, inv_tau, prune)?;
         let k = self.output_count;
         let mut out = vec![0.0; n_rows * k];
         if n_features == 0 {
@@ -552,7 +585,7 @@ impl SoftForest {
         inv_tau: &[f32],
         prune: f64,
     ) -> Result<(f64, Vec<f64>), String> {
-        self.check_inputs(n_rows, n_features, rows, leaf_values, inv_tau)?;
+        self.check_inputs(n_rows, n_features, rows, leaf_values, inv_tau, prune)?;
         if targets.len() != n_rows || weights.len() != n_rows {
             return Err("targets and weights must have one entry per row".to_string());
         }
@@ -1207,5 +1240,29 @@ mod tests {
                 )
                 .is_err()
         );
+        for bad_prune in [-0.1, 1.0, f64::NAN] {
+            assert!(
+                forest
+                    .predict_raw(&rows, n, 2, &values, &inv_tau, bad_prune)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_tree_arrays() {
+        let mut short_output = toy_arrays(1);
+        short_output.tree_output.pop();
+        assert!(SoftForest::from_tree_arrays(&short_output).is_err());
+        let mut bad_root = toy_arrays(1);
+        bad_root.tree_root[0] = 7;
+        assert!(SoftForest::from_tree_arrays(&bad_root).is_err());
+        let mut short_values = toy_arrays(1);
+        short_values.right_value.pop();
+        assert!(SoftForest::from_tree_arrays(&short_values).is_err());
+        let mut bad_bitsets = toy_arrays(1);
+        bad_bitsets.is_categorical[0] = 1;
+        bad_bitsets.bitset_offsets = vec![0, 4];
+        assert!(SoftForest::from_tree_arrays(&bad_bitsets).is_err());
     }
 }
