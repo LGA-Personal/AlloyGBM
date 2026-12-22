@@ -4203,19 +4203,50 @@ fn auto_policy_preserves_default_controls_on_small_datasets() {
         )
         .expect("auto controls should build");
 
-    assert_eq!(auto.min_rows_per_leaf, manual.min_rows_per_leaf);
+    // Regression gets its leaf floor (one row per 20, so 1 here) and row
+    // subsampling at every size; everything else matches manual.
+    let rows = sample_dataset().row_count();
+    assert_eq!(
+        auto.min_rows_per_leaf,
+        auto_min_rows_per_leaf_regression(rows)
+    );
     assert_eq!(auto.min_split_gain, manual.min_split_gain);
     assert_eq!(auto.min_loss_improvement, manual.min_loss_improvement);
     assert_eq!(
         auto.max_consecutive_weak_improvements,
         manual.max_consecutive_weak_improvements
     );
-    assert_eq!(auto.row_subsample, manual.row_subsample);
+    assert_eq!(auto.row_subsample, AUTO_ROW_SUBSAMPLE_REGRESSION);
     assert_eq!(auto.col_subsample, manual.col_subsample);
 }
 
 #[test]
+fn auto_policy_regression_leaf_floor_and_subsample_at_every_size() {
+    let row_cases = [
+        (10, 1),
+        (39, 1),
+        (40, 2),
+        (399, 19),
+        (400, 20),
+        (1_024, 20),
+        (20_000, 20),
+    ];
+    for (rows, min_rows) in row_cases {
+        let (dataset, matrix) = policy_fixture(rows, 16, 1.0);
+        let controls = trainer()
+            .iteration_controls_for_policy(&dataset, &matrix, 300, TrainingPolicyMode::Auto)
+            .expect("auto controls should resolve");
+        assert_eq!(controls.min_rows_per_leaf, min_rows, "rows={rows}");
+        assert_eq!(
+            controls.row_subsample, AUTO_ROW_SUBSAMPLE_REGRESSION,
+            "rows={rows}"
+        );
+    }
+}
+
+#[test]
 fn auto_policy_resolves_every_row_and_feature_boundary() {
+    // The generic size ramp still applies to ranking objectives.
     let row_cases = [
         (1_023, 1, 1.0),
         (1_024, 4, 1.0),
@@ -4234,7 +4265,7 @@ fn auto_policy_resolves_every_row_and_feature_boundary() {
                 &matrix,
                 300,
                 TrainingPolicyMode::Auto,
-                false,
+                true,
             )
             .expect("auto controls should resolve");
         assert_eq!(controls.min_rows_per_leaf, min_rows, "rows={rows}");
@@ -4333,8 +4364,10 @@ fn auto_policy_snapshot_reports_small_wide_cap_and_split_l2() {
     .expect("auto split options should resolve");
     let resolved = resolve_training_policy(controls, &split_resolution);
 
+    // Regression no longer caps rounds on small, wide data (automatic
+    // rounds stop on a holdout instead); the stronger leaf L2 stays.
     assert_eq!(resolved.requested_rounds, 1_200);
-    assert_eq!(resolved.effective_round_cap, 96);
+    assert_eq!(resolved.effective_round_cap, 1_200);
     assert!(resolved.auto_split_l2_applied);
     assert_eq!(resolved.effective_split_l2, AUTO_SPLIT_L2_NOISY_SMALL_WIDE);
 }
@@ -4709,7 +4742,7 @@ fn auto_policy_disables_regression_only_guards_for_ranking_objectives() {
 }
 
 #[test]
-fn auto_policy_caps_rounds_for_small_wide_datasets() {
+fn auto_policy_no_longer_caps_regression_rounds_on_small_wide_datasets() {
     let trainer = Trainer::new(TrainParams::default()).expect("valid default params");
     let controls = trainer
         .iteration_controls_for_policy(
@@ -4720,7 +4753,7 @@ fn auto_policy_caps_rounds_for_small_wide_datasets() {
         )
         .expect("auto controls should build");
 
-    assert_eq!(controls.rounds, 96);
+    assert_eq!(controls.rounds, 1_200);
 }
 
 #[test]

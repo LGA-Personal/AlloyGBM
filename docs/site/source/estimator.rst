@@ -16,8 +16,10 @@ Core parameters
 - ``learning_rate: float | "auto" = "auto"``
   - additive update step size; ``"auto"`` is ``0.05`` when the round count is
     chosen automatically and ``0.1`` otherwise
-- ``max_depth: int = 6``
-  - maximum tree depth
+- ``max_depth: int | "auto" = "auto"``
+  - maximum tree depth; ``"auto"`` is 4 for regression objectives under the
+    auto training policy (standard training, constant leaves) and 6
+    otherwise; the fitted depth is in ``max_depth_``
 - ``n_estimators: int | "auto" = "auto"``
   - boosting rounds; ``"auto"`` chooses the count by early stopping on
     ``eval_set`` or, without one, on a seeded 10% holdout (stratified for

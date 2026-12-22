@@ -55,6 +55,25 @@ pub(crate) const AUTO_ROW_SUBSAMPLE_MULTICLASS: f32 = 0.8;
 /// adding it to Alloy closed most of the remaining gap on the dev suite.
 pub(crate) const AUTO_SPLIT_NOISE_MULTICLASS: f32 = 1.0;
 
+/// Auto-policy minimum rows per leaf for the regression family, reached
+/// from 400 rows up (LightGBM's `min_data_in_leaf` default is also 20).
+/// Single-row leaves let a regression tree chase noise in the target; on
+/// the generated regression suite (`benchmarks/regression_defaults.py`)
+/// 20 beat the earlier 2-16 ramp on 23 of 24 tune datasets.
+pub(crate) const AUTO_MIN_ROWS_PER_LEAF_REGRESSION: usize = 20;
+/// Below `20 * AUTO_MIN_ROWS_PER_LEAF_REGRESSION` rows the floor shrinks to
+/// one row per this many, so small datasets can still split.
+pub(crate) const AUTO_ROWS_PER_LEAF_ROW_RATIO_REGRESSION: usize = 20;
+/// Auto-policy row subsample for the regression family at every size (it
+/// used to start at 2,048 rows, at 0.9).
+pub(crate) const AUTO_ROW_SUBSAMPLE_REGRESSION: f32 = 0.8;
+
+/// Minimum rows per leaf the auto policy proposes for regression.
+pub(crate) fn auto_min_rows_per_leaf_regression(row_count: usize) -> usize {
+    (row_count / AUTO_ROWS_PER_LEAF_ROW_RATIO_REGRESSION)
+        .clamp(1, AUTO_MIN_ROWS_PER_LEAF_REGRESSION)
+}
+
 /// `(lambda_l2, min_child_hessian)` the auto policy proposes for `family`.
 ///
 /// Binary classification keeps both: leaf L2 plus a small Hessian floor.

@@ -17,8 +17,9 @@ use monotone::{
 };
 pub(crate) use policy::{
     AUTO_LEAF_NEWTON_STEPS_BINARY, AUTO_ROW_SUBSAMPLE_BINARY, AUTO_ROW_SUBSAMPLE_MULTICLASS,
-    AUTO_SPLIT_L2_NOISY_SMALL_WIDE, AUTO_SPLIT_NOISE_MULTICLASS, auto_leaf_regularization,
-    is_small_wide, resolve_training_policy, split_selection_options_with_controls,
+    AUTO_ROW_SUBSAMPLE_REGRESSION, AUTO_SPLIT_L2_NOISY_SMALL_WIDE, AUTO_SPLIT_NOISE_MULTICLASS,
+    auto_leaf_regularization, auto_min_rows_per_leaf_regression, is_small_wide,
+    resolve_training_policy, split_selection_options_with_controls,
 };
 #[cfg(test)]
 pub(crate) use policy::{
@@ -2431,6 +2432,22 @@ impl Trainer {
                 controls.row_subsample = AUTO_ROW_SUBSAMPLE_MULTICLASS;
             }
         }
+        let regression_rules = family == ObjectiveFamily::Regression
+            && !crate::env::experiment_legacy_regression_policy();
+        if regression_rules {
+            if self.params.row_subsample == 1.0 {
+                controls.row_subsample = AUTO_ROW_SUBSAMPLE_REGRESSION;
+            }
+            // An explicit `min_data_in_leaf` (anything above the default 1)
+            // is the user's choice and wins; otherwise the policy's floor.
+            let user_min = self.params.min_data_in_leaf as usize;
+            let floor = if user_min > 1 {
+                user_min
+            } else {
+                auto_min_rows_per_leaf_regression(row_count)
+            };
+            controls.min_rows_per_leaf = floor.min(row_count.saturating_div(2).max(1));
+        }
         let feature_count = binned_matrix.feature_count;
         if row_count < 1_024 {
             // Small, wide data: cap very long requests and, for regression,
@@ -2440,7 +2457,9 @@ impl Trainer {
             // intrinsic scale, so ranking keeps its original variance check.
             let small_wide = is_small_wide(row_count, feature_count);
             let cap_applies = match family {
-                ObjectiveFamily::Regression => small_wide,
+                // Automatic rounds stop on a holdout, so the old 96-round
+                // cap only cut good fits short (regression_defaults_v1).
+                ObjectiveFamily::Regression => small_wide && !regression_rules,
                 ObjectiveFamily::Ranking => {
                     small_wide
                         && target_variance(&dataset.targets, dataset.sample_weights.as_deref())?
@@ -2470,10 +2489,12 @@ impl Trainer {
         } else {
             16
         };
-        let user_min = self.params.min_data_in_leaf as usize;
-        controls.min_rows_per_leaf = suggested_min_rows
-            .max(user_min)
-            .min(row_count.saturating_div(2).max(1));
+        if !regression_rules {
+            let user_min = self.params.min_data_in_leaf as usize;
+            controls.min_rows_per_leaf = suggested_min_rows
+                .max(user_min)
+                .min(row_count.saturating_div(2).max(1));
+        }
 
         // No automatic minimum split gain. Split gain is measured in the
         // target's units squared (for squared error), so any absolute floor
@@ -2489,6 +2510,7 @@ impl Trainer {
 
         if self.params.row_subsample == 1.0
             && row_count >= 2_048
+            && !regression_rules
             && !matches!(
                 family,
                 ObjectiveFamily::BinaryClassification | ObjectiveFamily::MulticlassClassification

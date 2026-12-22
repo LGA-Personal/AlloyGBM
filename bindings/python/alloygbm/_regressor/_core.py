@@ -91,6 +91,28 @@ def _validate_multiclass_sketch(value: object) -> str:
     return value
 
 
+# ``max_depth="auto"``: depth 4 for regression objectives under the auto
+# training policy (docs/benchmarks/regression_defaults_v1.md), the long-
+# standing 6 everywhere else.
+AUTO_MAX_DEPTH = "auto"
+AUTO_MAX_DEPTH_REGRESSION = 4
+DEFAULT_MAX_DEPTH = 6
+_REGRESSION_FAMILY_OBJECTIVES = frozenset(
+    {"squared_error", "poisson", "gamma", "tweedie", "quantile", "custom"}
+)
+
+
+def _validate_max_depth(value: object) -> int | str:
+    """``"auto"`` or a positive integer."""
+    if value == AUTO_MAX_DEPTH:
+        return AUTO_MAX_DEPTH
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError('max_depth must be "auto" or an integer greater than 0')
+    if int(value) <= 0:
+        raise ValueError("max_depth must be greater than 0")
+    return int(value)
+
+
 def _validate_categorical_encoding_folds(value: object) -> int:
     """Folds for out-of-fold categorical target encoding (0 = in-sample)."""
     message = "categorical_encoding_folds must be 0 (in-sample encoding) or an integer >= 2"
@@ -198,7 +220,7 @@ class _GBMEstimatorCore(
         self,
         *,
         learning_rate: float | str = "auto",
-        max_depth: int = 6,
+        max_depth: int | str = "auto",
         n_estimators: int | str = "auto",
         row_subsample: float = 1.0,
         col_subsample: float = 1.0,
@@ -274,8 +296,7 @@ class _GBMEstimatorCore(
         categorical_encoding_folds: int = 5,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
-        if max_depth <= 0:
-            raise ValueError("max_depth must be greater than 0")
+        max_depth = _validate_max_depth(max_depth)
         n_estimators = _auto_rounds.validate_n_estimators(n_estimators)
         if not (0.0 < row_subsample <= 1.0):
             raise ValueError("row_subsample must be in (0.0, 1.0]")
@@ -574,7 +595,7 @@ class _GBMEstimatorCore(
                 )
 
         self.learning_rate = learning_rate
-        self.max_depth = int(max_depth)
+        self.max_depth = max_depth
         self.n_estimators = n_estimators
         self.row_subsample = float(row_subsample)
         self.col_subsample = float(col_subsample)
@@ -695,7 +716,7 @@ class _GBMEstimatorCore(
         self,
         *,
         learning_rate: float | str = "auto",
-        max_depth: int = 6,
+        max_depth: int | str = "auto",
         n_estimators: int | str = "auto",
         row_subsample: float = 1.0,
         col_subsample: float = 1.0,
@@ -866,7 +887,7 @@ class _GBMEstimatorCore(
         return (
             "GBMRegressor("
             f"learning_rate={self.learning_rate!r}, "
-            f"max_depth={self.max_depth}, "
+            f"max_depth={self.max_depth!r}, "
             f"n_estimators={self.n_estimators!r}, "
             f"row_subsample={self.row_subsample}, "
             f"col_subsample={self.col_subsample}, "
@@ -1176,10 +1197,7 @@ class _GBMEstimatorCore(
             self.learning_rate = _auto_rounds.validate_learning_rate(params["learning_rate"])
 
         if "max_depth" in params:
-            max_depth = int(params["max_depth"])
-            if max_depth <= 0:
-                raise ValueError("max_depth must be greater than 0")
-            self.max_depth = max_depth
+            self.max_depth = _validate_max_depth(params["max_depth"])
 
         if "n_estimators" in params:
             self.n_estimators = _auto_rounds.validate_n_estimators(params["n_estimators"])
@@ -2036,6 +2054,27 @@ class _GBMEstimatorCore(
             return {}
         return {"early_stopping_relative_tolerance": float(tolerance)}
 
+    def _resolved_max_depth(self) -> int:
+        """The depth a fit uses: an explicit ``max_depth``, or the auto choice.
+
+        ``"auto"`` picks 4 for regression-family objectives (squared error,
+        GLM, quantile, custom) under ``training_policy="auto"`` with standard
+        training and constant leaves, and 6 otherwise: classification,
+        ranking, the manual policy, MorphBoost and linear leaves keep the
+        depth they always had.
+        """
+        depth = getattr(self, "max_depth", DEFAULT_MAX_DEPTH)
+        if depth is None or depth != AUTO_MAX_DEPTH:
+            return depth  # type: ignore[return-value]
+        regression = (
+            not getattr(self, "_is_classifier_estimator", False)
+            and self._objective_name() in _REGRESSION_FAMILY_OBJECTIVES
+            and self.training_policy == "auto"
+            and self.training_mode != "morph"
+            and self.leaf_model == "constant"
+        )
+        return AUTO_MAX_DEPTH_REGRESSION if regression else DEFAULT_MAX_DEPTH
+
     def _split_noise_kwargs(self) -> dict:
         """Native kwargs for an explicit ``random_strength``.
 
@@ -2707,7 +2746,8 @@ class _GBMEstimatorCore(
         _custom_metric_fn = eval_metric if callable(eval_metric) else None
 
         # Resolve morph-mode training profile.
-        _effective_max_depth = self.max_depth
+        _effective_max_depth = self._resolved_max_depth()
+        self.max_depth_ = _effective_max_depth
         self._morph_config_: dict | None = None
         if self.training_mode == "morph":
             from alloygbm._morph import build_morph_config_dict, compute_morph_fingerprint
@@ -3631,7 +3671,7 @@ class _GBMEstimatorCore(
                 feature_count=active_dense_training_payload[2],
                 targets=targets,
                 learning_rate=self.learning_rate,
-                max_depth=self.max_depth,
+                max_depth=self._resolved_max_depth(),
                 row_subsample=self.row_subsample,
                 col_subsample=self.col_subsample,
                 colsample_bynode=self.colsample_bynode,
@@ -3716,7 +3756,7 @@ class _GBMEstimatorCore(
                 rows=native_training_rows,
                 targets=targets,
                 learning_rate=self.learning_rate,
-                max_depth=self.max_depth,
+                max_depth=self._resolved_max_depth(),
                 row_subsample=self.row_subsample,
                 col_subsample=self.col_subsample,
                 colsample_bynode=self.colsample_bynode,
