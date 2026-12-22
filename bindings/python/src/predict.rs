@@ -6,9 +6,13 @@ use crate::quantization::{
 };
 use alloygbm_core::checked_dense_element_count;
 use alloygbm_engine::{ArtifactCompatibilityMode, TrainedModel};
+use alloygbm_predictor::soft::{SoftForest, SoftObjective, refit_leaf_values};
 use alloygbm_predictor::{LeafAssignments, Predictor, PredictorError};
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use rayon::prelude::*;
 
 pub(crate) fn checked_dense_prediction_elements(
@@ -64,6 +68,9 @@ fn validate_predictor_feature_count(predictor: &Predictor, feature_count: usize)
 #[derive(Debug, Clone)]
 pub(crate) struct NativePredictorHandle {
     predictor: Predictor,
+    /// Soft-routing view of `predictor`, built on first use and dropped
+    /// whenever the thresholds are rewritten.
+    soft_cache: std::sync::OnceLock<std::sync::Arc<SoftForest>>,
 }
 
 #[pymethods]
@@ -73,7 +80,10 @@ impl NativePredictorHandle {
     fn new(artifact_bytes: &[u8], strict: bool) -> PyResult<Self> {
         let predictor = load_predictor_from_artifact_impl(artifact_bytes, strict)
             .map_err(predictor_error_to_pyerr)?;
-        Ok(Self { predictor })
+        Ok(Self {
+            predictor,
+            soft_cache: std::sync::OnceLock::new(),
+        })
     }
 
     fn predict_batch(&self, py: Python<'_>, rows: Vec<Vec<f32>>) -> PyResult<Vec<f32>> {
@@ -269,6 +279,7 @@ impl NativePredictorHandle {
         feature_maxs: Vec<f32>,
         max_data_bin: u16,
     ) -> PyResult<()> {
+        self.soft_cache = std::sync::OnceLock::new();
         self.predictor
             .convert_bin_thresholds_to_float(&feature_mins, &feature_maxs, max_data_bin)
             .map_err(predictor_error_to_pyerr)
@@ -279,6 +290,7 @@ impl NativePredictorHandle {
         &mut self,
         feature_cuts: Vec<Vec<f32>>,
     ) -> PyResult<()> {
+        self.soft_cache = std::sync::OnceLock::new();
         self.predictor
             .convert_bin_thresholds_to_float_quantile(&feature_cuts)
             .map_err(predictor_error_to_pyerr)
@@ -286,6 +298,7 @@ impl NativePredictorHandle {
 
     /// Convert bin-index thresholds to float thresholds for pre-binned integer data.
     fn convert_thresholds_to_float_prebinned(&mut self) -> PyResult<()> {
+        self.soft_cache = std::sync::OnceLock::new();
         self.predictor
             .convert_bin_thresholds_to_float_prebinned()
             .map_err(predictor_error_to_pyerr)
@@ -380,6 +393,118 @@ impl NativePredictorHandle {
         leaf_arrays(py, leaves, row_count)
     }
 
+    // -- Tree structure -------------------------------------------------------
+
+    /// Every tree's nodes as flat numpy arrays in a dict (see
+    /// `alloygbm_predictor::TreeArrays`). Thresholds are in the predictor's
+    /// current threshold space (`use_float_thresholds`).
+    fn tree_arrays<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let arrays = self.predictor.tree_arrays();
+        let out = PyDict::new(py);
+        out.set_item("use_float_thresholds", arrays.use_float_thresholds)?;
+        out.set_item("output_count", arrays.output_count)?;
+        out.set_item("baselines", PyArray1::from_vec(py, arrays.baselines))?;
+        out.set_item("tree_offsets", PyArray1::from_vec(py, arrays.tree_offsets))?;
+        out.set_item("tree_output", PyArray1::from_vec(py, arrays.tree_output))?;
+        out.set_item("tree_root", PyArray1::from_vec(py, arrays.tree_root))?;
+        out.set_item(
+            "feature_index",
+            PyArray1::from_vec(py, arrays.feature_index),
+        )?;
+        out.set_item("threshold", PyArray1::from_vec(py, arrays.threshold))?;
+        out.set_item("left_child", PyArray1::from_vec(py, arrays.left_child))?;
+        out.set_item("right_child", PyArray1::from_vec(py, arrays.right_child))?;
+        out.set_item("left_value", PyArray1::from_vec(py, arrays.left_value))?;
+        out.set_item("right_value", PyArray1::from_vec(py, arrays.right_value))?;
+        out.set_item("default_left", PyArray1::from_vec(py, arrays.default_left))?;
+        out.set_item(
+            "is_categorical",
+            PyArray1::from_vec(py, arrays.is_categorical),
+        )?;
+        out.set_item(
+            "has_linear_leaf",
+            PyArray1::from_vec(py, arrays.has_linear_leaf),
+        )?;
+        out.set_item(
+            "bitset_offsets",
+            PyArray1::from_vec(py, arrays.bitset_offsets),
+        )?;
+        out.set_item("bitsets", PyArray1::from_vec(py, arrays.bitsets))?;
+        Ok(out)
+    }
+
+    // -- Soft routing and joint leaf refit ------------------------------------
+
+    /// Raw scores `(n_rows, output_count)` with soft routing: numeric split
+    /// `x < t` goes left with probability `sigmoid((t - x) * inv_tau[node])`
+    /// (hard where `inv_tau` is infinite). `leaf_values` are in the soft
+    /// forest's leaf order; paths below `prune` probability are skipped.
+    fn soft_predict_raw<'py>(
+        &self,
+        py: Python<'py>,
+        matrix: PyReadonlyArray2<f32>,
+        leaf_values: PyReadonlyArray1<f64>,
+        inv_tau: PyReadonlyArray1<f32>,
+        prune: f64,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let forest = self.soft_forest()?;
+        let (n_rows, n_features) = (matrix.shape()[0], matrix.shape()[1]);
+        let rows = matrix
+            .as_slice()
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("matrix must be C-contiguous"))?;
+        let values = leaf_values.as_slice()?;
+        let inv_tau = inv_tau.as_slice()?;
+        let k = forest.output_count();
+        let raw = py
+            .detach(|| forest.predict_raw(rows, n_rows, n_features, values, inv_tau, prune))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        PyArray1::from_vec(py, raw).reshape([n_rows, k])
+    }
+
+    /// Jointly refit every leaf value (soft routing as in `soft_predict_raw`):
+    /// minimise `loss + 1/2 sum penalty * (v - prior)^2` with L-BFGS from
+    /// `prior`. `objective` is "squared", "logistic" or "softmax". Returns
+    /// `(leaf_values, iterations, objective_value)`.
+    #[allow(clippy::too_many_arguments)]
+    fn soft_refit_leaves<'py>(
+        &self,
+        py: Python<'py>,
+        matrix: PyReadonlyArray2<f32>,
+        targets: PyReadonlyArray1<f64>,
+        weights: PyReadonlyArray1<f64>,
+        objective: &str,
+        inv_tau: PyReadonlyArray1<f32>,
+        prior: PyReadonlyArray1<f64>,
+        penalty: PyReadonlyArray1<f64>,
+        max_iter: usize,
+        prune: f64,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, usize, f64)> {
+        let forest = self.soft_forest()?;
+        let objective = SoftObjective::parse(objective).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!("unknown objective {objective:?}"))
+        })?;
+        let (n_rows, n_features) = (matrix.shape()[0], matrix.shape()[1]);
+        let rows = matrix
+            .as_slice()
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("matrix must be C-contiguous"))?;
+        let (targets, weights) = (targets.as_slice()?, weights.as_slice()?);
+        let (inv_tau, prior, penalty) =
+            (inv_tau.as_slice()?, prior.as_slice()?, penalty.as_slice()?);
+        let result = py
+            .detach(|| {
+                refit_leaf_values(
+                    &forest, rows, n_rows, n_features, targets, weights, objective, inv_tau, prior,
+                    penalty, max_iter, prune,
+                )
+            })
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok((
+            PyArray1::from_vec(py, result.leaf_values),
+            result.iterations,
+            result.objective,
+        ))
+    }
+
     // -- Multi-class prediction -----------------------------------------------
 
     fn is_multiclass(&self) -> bool {
@@ -436,6 +561,19 @@ impl NativePredictorHandle {
 }
 
 // -- Piece B: predict/shap implementation functions --------------------------
+
+impl NativePredictorHandle {
+    fn soft_forest(&self) -> PyResult<std::sync::Arc<SoftForest>> {
+        if let Some(forest) = self.soft_cache.get() {
+            return Ok(forest.clone());
+        }
+        let forest = std::sync::Arc::new(
+            SoftForest::from_tree_arrays(&self.predictor.tree_arrays())
+                .map_err(pyo3::exceptions::PyValueError::new_err)?,
+        );
+        Ok(self.soft_cache.get_or_init(|| forest).clone())
+    }
+}
 
 type LeafArrays<'py> = (Bound<'py, PyArray2<u32>>, Bound<'py, PyArray2<f32>>);
 
