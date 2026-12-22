@@ -4103,22 +4103,46 @@ class _GBMEstimatorCore(
 
     def _leaf_assignments(self, X: object) -> tuple[np.ndarray, np.ndarray]:
         """Leaf indices and per-tree raw-score contributions, both ``(n, n_trees)``."""
-        self._require_fitted()
-        if self._artifact_bytes is None:
-            raise RuntimeError(f"{type(self).__name__} native artifact is not available")
         if getattr(self, "n_classes_", 2) > 2:
             raise NotImplementedError(
                 "apply() is not supported for multi-class models yet"
             )
+        matrix = self._predictor_input_matrix(X)
+        predict_leaf = getattr(self._native_predictor_handle, "predict_leaf_numpy", None)
+        if not callable(predict_leaf):
+            raise RuntimeError("leaf indices require the native AlloyGBM predictor")
+        leaf_indices, leaf_outputs = predict_leaf(matrix)
+        return np.asarray(leaf_indices), np.asarray(leaf_outputs)
+
+    def _ensure_native_predictor_handle(self) -> object:
+        """Build (once) the native predictor handle used for leaf-level access."""
+        self._require_fitted()
+        if self._artifact_bytes is None:
+            raise RuntimeError(f"{type(self).__name__} native artifact is not available")
         if self._native_predictor_handle is None:
             self._predictor_needs_rebuild = False
             self._native_predictor_handle = self._build_native_predictor_handle(
                 self._artifact_bytes, required=True
             )
             self._convert_predictor_thresholds_to_float()
-        predict_leaf = getattr(self._native_predictor_handle, "predict_leaf_numpy", None)
-        if not callable(predict_leaf):
-            raise RuntimeError("leaf indices require the native AlloyGBM predictor")
+        return self._native_predictor_handle
+
+    def _tree_arrays(self) -> dict:
+        """Every tree's nodes as flat arrays (see ``alloygbm.refit``)."""
+        handle = self._ensure_native_predictor_handle()
+        tree_arrays = getattr(handle, "tree_arrays", None)
+        if not callable(tree_arrays):
+            raise RuntimeError("tree structure requires the native AlloyGBM predictor")
+        return tree_arrays()
+
+    def _predictor_input_matrix(self, X: object) -> np.ndarray:
+        """Rows of ``X`` in the space the native predictor's thresholds use.
+
+        Mirrors ``predict()``: categorical mappings are applied, then rows are
+        passed raw when thresholds are floats, or quantized into the trained
+        bin space otherwise. Returns a C-contiguous float32 matrix.
+        """
+        self._ensure_native_predictor_handle()
         X = self._apply_native_cat_mappings_for_predict(X)
         X = self._validate_numeric_features(X)
         # Mirror predict(): float thresholds take raw values; otherwise rows
@@ -4146,8 +4170,7 @@ class _GBMEstimatorCore(
         if matrix.ndim != 2:
             raise ValueError("X must be a 2D matrix of feature rows")
         self._check_prediction_feature_count(matrix.shape[1])
-        leaf_indices, leaf_outputs = predict_leaf(matrix)
-        return np.asarray(leaf_indices), np.asarray(leaf_outputs)
+        return matrix
 
     def score(self, X: object, y: object, sample_weight: object = None) -> float:
         """Return R² score for the given test data and labels."""
