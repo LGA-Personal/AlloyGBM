@@ -22,6 +22,23 @@
 - **`apply(X)` on single-output estimators** returns the leaf index each row
   reaches in every tree (`(n_samples, n_trees)` int32, numbered per tree like
   LightGBM's `pred_leaf`), backed by a new `Predictor::predict_leaf_dense`.
+- **Experimental grow-then-refine wrapper: `alloygbm.refit`.**
+  `RefitGBMRegressor` / `RefitGBMClassifier` fit a normal model, then turn
+  its numeric splits into sigmoids and refit every leaf value of every tree
+  jointly (L-BFGS, pulled toward the boosted values). The pull strength and
+  temperature are chosen on a 20% holdout, and the plain model is kept unless
+  a refit beats it by 0.5% or the ensemble has more than `max_refit_leaves`
+  (500k) leaves. On generated held-out families plus four sklearn datasets
+  (nothing from TabArena/OpenML, main's defaults as the base) test RMSE fell
+  7.7% over 22 regression datasets (10.7% at 600 rows, 4.3% at 6,000;
+  CatBoost's defaults 11.4%) and log loss 4.6% over 18 classification
+  datasets (all 18 better; CatBoost 3.1%). One dataset got worse by more
+  than 0.1% (friedman3 at 6,000 rows, +3.4%). Fitting costs roughly
+  25-250x a plain fit (mostly the settings search) and soft prediction
+  2.5-4.5x plain prediction. Opt-in and not exported at top level; the
+  soft passes and leaf refit run in a new `alloygbm_predictor::soft`
+  module, and `Predictor::tree_arrays()` exports the fitted trees as flat
+  arrays.
 
 ### Performance
 
