@@ -301,6 +301,15 @@ def test_refit_passes_fit_params_and_weights():
     assert np.all(np.isfinite(model.predict(X)))
 
 
+def test_refit_skips_ensembles_above_the_leaf_cap():
+    X, y = _regression(n=300)
+    model = RefitGBMRegressor(GBMRegressor(n_estimators=10, seed=0), max_refit_leaves=5).fit(X, y)
+    assert model.selected_ == "base"
+    assert "max_refit_leaves" in model.skipped_reason_
+    assert list(model.selection_scores_) == ["base"]
+    np.testing.assert_allclose(model.predict(X), model.base_model_.predict(X), atol=1e-4)
+
+
 def test_invalid_mode_raises():
     X, y = _regression(n=100)
     with pytest.raises(ValueError):

@@ -706,10 +706,12 @@ class _RefitBase:
         n_threads: int | None = None,
         train_thresholds: bool = False,
         backend: str = "auto",
+        max_refit_leaves: int | None = 500_000,
         random_state: int = 0,
     ) -> None:
         self.base_estimator = base_estimator
         self.backend = backend
+        self.max_refit_leaves = max_refit_leaves
         self.n_threads = n_threads
         self.train_thresholds = train_thresholds
         self.mode = mode
@@ -733,6 +735,7 @@ class _RefitBase:
             "n_threads": self.n_threads,
             "train_thresholds": self.train_thresholds,
             "backend": self.backend,
+            "max_refit_leaves": self.max_refit_leaves,
             "random_state": self.random_state,
         }
 
@@ -861,16 +864,22 @@ class _RefitBase:
         y_tr, y_va = y_enc[train_idx], y_enc[val_idx]
         base_key = ("base", math.inf, None)
         scores = {base_key: _mean_loss(objective, inner_structure.raw_predict(m_val), y_va)}
+        self.skipped_reason_ = None
+        if self.max_refit_leaves is not None and inner_structure.n_leaves > self.max_refit_leaves:
+            # Refit cost grows with rows x leaves; keep the plain model instead.
+            self.skipped_reason_ = (
+                f"{inner_structure.n_leaves} leaves exceed max_refit_leaves={self.max_refit_leaves}"
+            )
 
         def _score(cand):
             state = self._apply(inner_structure, m_train, y_tr, objective, cand, z=z_train, scale=scale)
             scores[cand] = _mean_loss(objective, self._predict_state(inner_structure, m_val, state), y_va)
 
         hard_kind = "trees" if self.mode == "trees" else "leaves"
-        lams = self._lambda_grid()
+        lams = [] if self.skipped_reason_ else self._lambda_grid()
         for lam in lams:
             _score((hard_kind, lam, None))
-        if self.mode == "soft":
+        if self.mode == "soft" and lams:
             # Soft refits are costly: reuse the best hard-refit strength.
             hard = {k: v for k, v in scores.items() if k[0] == "leaves"}
             lam_star = min(hard, key=hard.get)[1] if min(hard.values()) < scores[base_key] else max(lams)
@@ -943,6 +952,10 @@ class RefitGBMRegressor(_RefitBase):
         better in our tuning runs).
     backend : {"auto", "native", "numpy"}
         Where the refit runs; "auto" uses the Rust engine when available.
+    max_refit_leaves : int or None
+        Keep the plain model (``skipped_reason_`` says why) when the base
+        ensemble has more leaves than this; refit cost grows with rows x
+        leaves. ``None`` removes the cap.
     """
 
     _task = "regression"
