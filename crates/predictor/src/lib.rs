@@ -7,6 +7,8 @@ use alloygbm_core::{
     format_required_section_mode_error, required_section_compatibility_report,
 };
 use rayon::prelude::*;
+
+pub mod soft;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
