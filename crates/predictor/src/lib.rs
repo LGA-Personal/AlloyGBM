@@ -354,6 +354,66 @@ pub struct LeafAssignments {
     pub leaf_outputs: Vec<f32>,
 }
 
+/// Flattened node arrays for every tree, for tools that read the trees
+/// directly (for example the leaf refit in the Python bindings).
+///
+/// Node arrays are concatenated across trees; `tree_offsets[t]..tree_offsets[t + 1]`
+/// is tree `t`'s slice. Child indices are local to the tree; a child index
+/// that is not a node of the tree means that side is a leaf, whose value is
+/// `left_value` / `right_value` (the tree's full contribution for rows that
+/// end there, DART weights already applied). Categorical bitsets are
+/// concatenated the same way through `bitset_offsets` (one entry per node,
+/// empty for numeric nodes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeArrays {
+    pub use_float_thresholds: bool,
+    /// 1 for single-output models, K for multiclass.
+    pub output_count: usize,
+    pub baselines: Vec<f32>,
+    pub tree_offsets: Vec<u32>,
+    pub tree_output: Vec<u32>,
+    pub tree_root: Vec<u32>,
+    pub feature_index: Vec<u32>,
+    pub threshold: Vec<f32>,
+    pub left_child: Vec<u32>,
+    pub right_child: Vec<u32>,
+    pub left_value: Vec<f32>,
+    pub right_value: Vec<f32>,
+    pub default_left: Vec<u8>,
+    pub is_categorical: Vec<u8>,
+    /// 1 when the node's left or right leaf is a linear leaf.
+    pub has_linear_leaf: Vec<u8>,
+    pub bitset_offsets: Vec<u32>,
+    pub bitsets: Vec<u8>,
+}
+
+impl TreeArrays {
+    fn push_tree(&mut self, tree: &PredictorTree, output: u32) {
+        self.tree_output.push(output);
+        self.tree_root.push(tree.root_index);
+        for node in &tree.nodes {
+            self.feature_index.push(node.feature_index);
+            self.threshold.push(node.threshold_bin);
+            self.left_child.push(node.left_child);
+            self.right_child.push(node.right_child);
+            self.left_value.push(node.left_leaf_value);
+            self.right_value.push(node.right_leaf_value);
+            self.default_left.push(u8::from(node.default_left()));
+            self.is_categorical.push(u8::from(node.is_categorical()));
+            self.has_linear_leaf.push(u8::from(
+                node.left_linear_index != NO_COMPACT_INDEX
+                    || node.right_linear_index != NO_COMPACT_INDEX,
+            ));
+            if node.is_categorical() && node.categorical_index != NO_COMPACT_INDEX {
+                self.bitsets
+                    .extend_from_slice(&tree.categorical_bitsets[node.categorical_index as usize]);
+            }
+            self.bitset_offsets.push(self.bitsets.len() as u32);
+        }
+        self.tree_offsets.push(self.feature_index.len() as u32);
+    }
+}
+
 fn combine_branch_contribution(
     prefix_scalar: f32,
     prefix_linear: Option<&LinearLeafCompact>,
@@ -1193,6 +1253,47 @@ impl Predictor {
             leaf_indices,
             leaf_outputs,
         })
+    }
+
+    /// Every tree's nodes as flat arrays. Multiclass models list each class's
+    /// trees in turn, tagged by `tree_output`.
+    pub fn tree_arrays(&self) -> TreeArrays {
+        let mut arrays = TreeArrays {
+            use_float_thresholds: self.use_float_thresholds,
+            output_count: 1,
+            baselines: vec![self.baseline_prediction],
+            tree_offsets: vec![0],
+            tree_output: Vec::new(),
+            tree_root: Vec::new(),
+            feature_index: Vec::new(),
+            threshold: Vec::new(),
+            left_child: Vec::new(),
+            right_child: Vec::new(),
+            left_value: Vec::new(),
+            right_value: Vec::new(),
+            default_left: Vec::new(),
+            is_categorical: Vec::new(),
+            has_linear_leaf: Vec::new(),
+            bitset_offsets: vec![0],
+            bitsets: Vec::new(),
+        };
+        match (&self.class_trees, &self.baseline_predictions) {
+            (Some(class_trees), Some(baselines)) => {
+                arrays.output_count = class_trees.len();
+                arrays.baselines = baselines.clone();
+                for (class_index, trees) in class_trees.iter().enumerate() {
+                    for tree in trees {
+                        arrays.push_tree(tree, class_index as u32);
+                    }
+                }
+            }
+            _ => {
+                for tree in &self.trees {
+                    arrays.push_tree(tree, 0);
+                }
+            }
+        }
+        arrays
     }
 
     pub fn predict_row_stub(&self, features: &[f32]) -> PredictorResult<f32> {
@@ -2286,6 +2387,59 @@ mod tests {
             distinct.len() > 1,
             "fixture rows should land in different leaves"
         );
+    }
+
+    #[test]
+    fn tree_arrays_walk_reproduces_raw_predictions() {
+        let (engine_model, dataset) = train_engine_model();
+        let artifact = engine_model
+            .to_artifact_bytes()
+            .expect("artifact serializes");
+        let predictor = Predictor::from_artifact_bytes(&artifact).expect("artifact parses");
+        let arrays = predictor.tree_arrays();
+        assert_eq!(arrays.output_count, 1);
+        assert_eq!(arrays.tree_offsets.len(), arrays.tree_root.len() + 1);
+        assert_eq!(arrays.bitset_offsets.len(), arrays.feature_index.len() + 1);
+        assert!(arrays.has_linear_leaf.iter().all(|&flag| flag == 0));
+        let rows = fixture_rows(&dataset);
+        let raw = predictor.predict_batch_raw(&rows).expect("raw predictions");
+        for (row, expected) in rows.iter().zip(raw) {
+            let mut total = arrays.baselines[0];
+            for tree in 0..arrays.tree_root.len() {
+                let start = arrays.tree_offsets[tree] as usize;
+                let size = arrays.tree_offsets[tree + 1] as usize - start;
+                if size == 0 {
+                    continue;
+                }
+                let mut node = arrays.tree_root[tree] as usize;
+                loop {
+                    let g = start + node;
+                    let value = row[arrays.feature_index[g] as usize];
+                    let left = if value.is_nan() {
+                        arrays.default_left[g] == 1
+                    } else if arrays.use_float_thresholds {
+                        value < arrays.threshold[g]
+                    } else {
+                        value <= arrays.threshold[g]
+                    };
+                    let child = if left {
+                        arrays.left_child[g]
+                    } else {
+                        arrays.right_child[g]
+                    } as usize;
+                    if child >= size {
+                        total += if left {
+                            arrays.left_value[g]
+                        } else {
+                            arrays.right_value[g]
+                        };
+                        break;
+                    }
+                    node = child;
+                }
+            }
+            assert!((total - expected).abs() < 1e-5, "{total} vs {expected}");
+        }
     }
 
     #[test]
