@@ -370,7 +370,7 @@ class SoftEnsemble:
         feature_scale: np.ndarray,
         temperature: float,
         *,
-        batch_rows: int = 512,
+        batch_rows: int | None = None,
         dtype: type = np.float32,
         n_threads: int | None = None,
         train_thresholds: bool = True,
@@ -382,6 +382,9 @@ class SoftEnsemble:
         self.t0 = boundary.copy()
         self.tau = np.maximum(temperature * feature_scale[structure.feature], 1e-9)
         self.trainable = ~structure.is_categorical
+        # Each batch holds ~10 (n_nodes, batch) arrays: keep one near 2e7 cells.
+        if batch_rows is None:
+            batch_rows = int(min(512, max(32, 2e7 // max(structure.n_nodes, 1))))
         self.batch_rows = batch_rows
         self.n_threads = n_threads
         self.leaf_value = structure.leaf_value.copy()
