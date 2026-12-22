@@ -122,29 +122,49 @@ class TreeStructure:
             has = child >= 0
             parent[child[has]] = np.nonzero(has)[0]
             parent_side[child[has]] = side
-        rows_l, cols_l, rows_r, cols_r = [], [], [], []
-        depth = 0
-        for leaf in range(self.n_leaves):
-            node, side = int(leaf_node[leaf]), int(leaf_side[leaf])
-            d = 0
-            while node >= 0:
-                (rows_l if side == 0 else rows_r).append(node)
-                (cols_l if side == 0 else cols_r).append(leaf)
-                side = int(parent_side[node])
-                node = int(parent[node])
-                d += 1
-            depth = max(depth, d)
-        self.max_depth = depth
-        from scipy import sparse
+        self._parent = parent
+        self._parent_side = parent_side
+        # Depth in splits, by walking every node up at once (vectorised).
+        depth = np.zeros(n_nodes, dtype=np.int64)
+        up = parent.copy()
+        while n_nodes and (up >= 0).any():
+            depth += up >= 0
+            up = np.where(up >= 0, parent[np.maximum(up, 0)], -1)
+        self.max_depth = int(depth[leaf_node].max()) + 1 if self.n_leaves else 0
+        self._incidence = None
 
-        self.m_left = sparse.csr_array(
-            (np.ones(len(rows_l)), (np.asarray(rows_l, np.int64), np.asarray(cols_l, np.int64))),
-            shape=(n_nodes, self.n_leaves),
-        )
-        self.m_right = sparse.csr_array(
-            (np.ones(len(rows_r)), (np.asarray(rows_r, np.int64), np.asarray(cols_r, np.int64))),
-            shape=(n_nodes, self.n_leaves),
-        )
+    def _path_incidence(self):
+        """``(M_left, M_right)``: ``M_left[node, leaf] = 1`` when the leaf's
+        path goes left at node (right likewise). Built on first use, since
+        only the numpy threshold and tree-scale paths need it."""
+        if self._incidence is None:
+            from scipy import sparse
+
+            n_nodes = len(self._parent)
+            rows_l, cols_l, rows_r, cols_r = [], [], [], []
+            for leaf in range(self.n_leaves):
+                node, side = int(self.leaf_node[leaf]), int(self.leaf_side[leaf])
+                while node >= 0:
+                    (rows_l if side == 0 else rows_r).append(node)
+                    (cols_l if side == 0 else cols_r).append(leaf)
+                    side = int(self._parent_side[node])
+                    node = int(self._parent[node])
+            shape = (n_nodes, self.n_leaves)
+            self._incidence = tuple(
+                sparse.csr_array(
+                    (np.ones(len(r)), (np.asarray(r, np.int64), np.asarray(c, np.int64))), shape=shape
+                )
+                for r, c in ((rows_l, cols_l), (rows_r, cols_r))
+            )
+        return self._incidence
+
+    @property
+    def m_left(self):
+        return self._path_incidence()[0]
+
+    @property
+    def m_right(self):
+        return self._path_incidence()[1]
 
     #: Native predictor handle with ``soft_predict_raw`` / ``soft_refit_leaves``
     #: (set by :meth:`from_model`); ``None`` means numpy only.
@@ -161,6 +181,7 @@ class TreeStructure:
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
         state.pop("native", None)  # native handles do not pickle; reattach from the model
+        state["_incidence"] = None  # rebuilt on demand
         return state
 
     def use_native(self, backend: str, matrix: np.ndarray | None = None) -> bool:
@@ -762,7 +783,8 @@ class _RefitBase:
             for label in np.unique(y):
                 idx = np.nonzero(y == label)[0]
                 rng.shuffle(idx)
-                k = int(round(self.validation_fraction * len(idx)))
+                # Keep at least one row of every class for the inner model.
+                k = min(int(round(self.validation_fraction * len(idx))), len(idx) - 1)
                 val.extend(idx[: max(k, 0)])
             val = np.asarray(sorted(val), dtype=np.int64)
         else:
@@ -777,7 +799,9 @@ class _RefitBase:
         grid = _DEFAULT_TREE_LAMBDAS if self.mode == "trees" else _DEFAULT_LEAF_LAMBDAS
         return list(grid)
 
-    def _apply(self, structure, matrix, y_enc, objective, candidate, z=None, scale=None) -> dict:
+    def _apply(
+        self, structure, matrix, y_enc, objective, candidate, sample_weight, z=None, scale=None
+    ) -> dict:
         """Fit one candidate on ``matrix``; returns a picklable state for :meth:`_predict_state`."""
         kind, lam, temp = candidate
         if kind == "base":
@@ -787,11 +811,11 @@ class _RefitBase:
             if kind == "leaves":
                 values = refit_leaf_values(
                     structure, z, y_enc, objective, lam, max_iter=self.max_iter,
-                    sample_weight=self._refit_weight, matrix=matrix, backend=self.backend,
+                    sample_weight=sample_weight, matrix=matrix, backend=self.backend,
                 )
             else:
                 values = refit_tree_scales(
-                    structure, z, y_enc, objective, lam, max_iter=self.max_iter, sample_weight=self._refit_weight
+                    structure, z, y_enc, objective, lam, max_iter=self.max_iter, sample_weight=sample_weight
                 )
             return {"kind": "hard", "leaf_value": values}
         if kind == "soft":
@@ -801,7 +825,7 @@ class _RefitBase:
                 backend=self.backend,
             ).fit(
                 matrix, y_enc, objective, lam, max_iter=min(self.max_iter, 100), z=z,
-                sample_weight=self._refit_weight,
+                sample_weight=sample_weight,
             )
             return {
                 "kind": "soft", "leaf_value": soft.leaf_value, "threshold": soft.threshold,
@@ -817,16 +841,21 @@ class _RefitBase:
         )
         return soft.raw_predict(matrix, state["leaf_value"], state["threshold"])
 
-    @staticmethod
-    def _slice_fit_params(params: dict, idx: np.ndarray, n: int) -> dict:
-        """Row-subset fit kwargs: per-row arrays and per-column lists of row values."""
+    #: Base-model fit kwargs that hold one entry per training row.
+    _PER_ROW_FIT_PARAMS = frozenset(
+        {"sample_weight", "group", "time_index", "categorical_feature_values", "factor_exposures"}
+    )
+
+    @classmethod
+    def _slice_fit_params(cls, params: dict, idx: np.ndarray) -> dict:
+        """Row-subset fit kwargs: the known per-row ones are sliced, the rest pass through."""
         out = {}
         for key, value in params.items():
             if value is None:
                 out[key] = value
             elif key == "categorical_feature_values_list":
                 out[key] = [[col[i] for i in idx] for col in value]
-            elif isinstance(value, (list, tuple, np.ndarray)) and len(value) == n:
+            elif key in cls._PER_ROW_FIT_PARAMS:
                 out[key] = np.asarray(value)[idx]
             else:
                 out[key] = value
@@ -852,9 +881,9 @@ class _RefitBase:
         n_rows = len(y_raw)
         weight = fit_params.get("sample_weight")
         weight = np.ones(n_rows) if weight is None else np.asarray(weight, dtype=np.float64)
-        self._refit_weight = weight[train_idx]
+        w_train = weight[train_idx]
         inner = self._new_base()
-        inner.fit(take(train_idx), y_raw[train_idx], **self._slice_fit_params(fit_params, train_idx, n_rows))
+        inner.fit(take(train_idx), y_raw[train_idx], **self._slice_fit_params(fit_params, train_idx))
         inner_structure = TreeStructure.from_model(inner)
         objective = self._objective(inner_structure)
         m_train = inner._predictor_input_matrix(take(train_idx))
@@ -872,7 +901,9 @@ class _RefitBase:
             )
 
         def _score(cand):
-            state = self._apply(inner_structure, m_train, y_tr, objective, cand, z=z_train, scale=scale)
+            state = self._apply(
+                inner_structure, m_train, y_tr, objective, cand, w_train, z=z_train, scale=scale
+            )
             scores[cand] = _mean_loss(objective, self._predict_state(inner_structure, m_val, state), y_va)
 
         hard_kind = "trees" if self.mode == "trees" else "leaves"
@@ -896,10 +927,20 @@ class _RefitBase:
         # 2. Final: base on all rows, chosen refit on all rows.
         self.base_model_ = self._new_base()
         self.base_model_.fit(X, y_raw, **fit_params)
-        self._refit_weight = weight
         self.structure_ = TreeStructure.from_model(self.base_model_)
+        if (
+            best != base_key
+            and self.max_refit_leaves is not None
+            and self.structure_.n_leaves > self.max_refit_leaves
+        ):
+            # The all-rows model can grow past the cap the holdout model met.
+            self.skipped_reason_ = (
+                f"{self.structure_.n_leaves} leaves exceed max_refit_leaves={self.max_refit_leaves}"
+            )
+            best = base_key
+            self.selected_ = self._label(best)
         matrix = self.base_model_._predictor_input_matrix(X)
-        self.refit_state_ = self._apply(self.structure_, matrix, y_enc, objective, best)
+        self.refit_state_ = self._apply(self.structure_, matrix, y_enc, objective, best, weight)
         self.objective_ = objective
         self.fit_timing_ = {
             "selection_seconds": selection_seconds,
@@ -938,7 +979,9 @@ class RefitGBMRegressor(_RefitBase):
     mode : {"leaves", "soft", "trees"}
         Which continuous parts are refit (see module docstring).
     lambdas : sequence of float
-        Candidate shrinkage strengths toward the boosted values, in units of
+        Candidate shrinkage strengths toward the boosted values. For
+        ``mode="leaves"`` and ``"soft"`` each leaf's penalty is lambda times
+        its training row count; for ``mode="trees"`` it is in units of
         training rows (summed loss).
     temperatures : sequence of float
         Candidate soft-split temperatures (``mode="soft"`` only), as a
@@ -969,7 +1012,7 @@ class RefitGBMRegressor(_RefitBase):
         return np.asarray(y, dtype=np.float64)
 
     def _objective(self, structure: TreeStructure) -> str:
-        objective = getattr(self.base_estimator, "objective", "squared_error") if self.base_estimator else "squared_error"
+        objective = getattr(self.base_estimator, "objective", "squared_error") if self.base_estimator is not None else "squared_error"
         if objective not in ("squared_error", None):
             raise NotImplementedError("RefitGBMRegressor supports squared error only")
         return "squared"

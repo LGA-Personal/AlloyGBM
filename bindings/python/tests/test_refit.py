@@ -266,7 +266,8 @@ def test_refit_regressor_end_to_end(mode):
     assert pred.shape == (50,)
     assert np.all(np.isfinite(pred))
     assert model.selected_ in model.selection_scores_
-    assert model.selection_scores_["base"] >= min(model.selection_scores_.values())
+    # The gate never keeps a candidate that scored worse than the plain model.
+    assert model.selection_scores_[model.selected_] <= model.selection_scores_["base"]
 
 
 def test_refit_falls_back_to_base_when_no_candidate_clears_the_gate():
@@ -308,6 +309,54 @@ def test_refit_skips_ensembles_above_the_leaf_cap():
     assert "max_refit_leaves" in model.skipped_reason_
     assert list(model.selection_scores_) == ["base"]
     np.testing.assert_allclose(model.predict(X), model.base_model_.predict(X), atol=1e-4)
+
+
+def test_refit_rechecks_the_leaf_cap_on_the_all_rows_model(monkeypatch):
+    import alloygbm.refit as refit_module
+
+    X, y = _regression(n=300)
+    original = refit_module.TreeStructure.from_model.__func__
+    calls = []
+
+    def from_model(cls, model):
+        structure = original(cls, model)
+        calls.append(structure)
+        if len(calls) == 2:  # the all-rows model grows past the cap
+            structure.n_leaves = 10_000
+        return structure
+
+    monkeypatch.setattr(refit_module.TreeStructure, "from_model", classmethod(from_model))
+    model = RefitGBMRegressor(
+        GBMRegressor(n_estimators=10, seed=0), mode="leaves", lambdas=(1.0,), min_improvement=-1.0,
+        max_refit_leaves=5_000,
+    ).fit(X, y)
+    assert len(calls) == 2
+    assert model.selected_ == "base"
+    assert "10000 leaves" in model.skipped_reason_
+    assert model.refit_state_["kind"] == "hard"
+    np.testing.assert_allclose(model.refit_state_["leaf_value"], calls[1].leaf_value)
+
+
+def test_split_keeps_every_class_in_the_inner_rows():
+    y = np.array([0.0] * 9 + [1.0] * 9 + [2.0])
+    model = RefitGBMClassifier(validation_fraction=0.6, random_state=0)
+    train_idx, val_idx = model._split(y)
+    assert set(y[train_idx]) == {0.0, 1.0, 2.0}
+    assert len(set(train_idx) & set(val_idx)) == 0
+    assert len(train_idx) + len(val_idx) == len(y)
+
+
+def test_slice_fit_params_only_slices_per_row_kwargs():
+    idx = np.array([0, 2])
+    out = RefitGBMRegressor._slice_fit_params(
+        {"sample_weight": [1.0, 2.0, 3.0], "eval_metric": ["a", "b", "c"], "time_limit": None,
+         "categorical_feature_values_list": [["x", "y", "z"]]},
+        idx,
+    )
+    np.testing.assert_array_equal(out["sample_weight"], [1.0, 3.0])
+    assert out["eval_metric"] == ["a", "b", "c"]
+    assert out["time_limit"] is None
+    assert out["categorical_feature_values_list"] == [["x", "z"]]
 
 
 def test_invalid_mode_raises():
