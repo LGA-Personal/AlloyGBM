@@ -395,16 +395,28 @@ impl NativePredictorHandle {
         out.set_item("tree_offsets", PyArray1::from_vec(py, arrays.tree_offsets))?;
         out.set_item("tree_output", PyArray1::from_vec(py, arrays.tree_output))?;
         out.set_item("tree_root", PyArray1::from_vec(py, arrays.tree_root))?;
-        out.set_item("feature_index", PyArray1::from_vec(py, arrays.feature_index))?;
+        out.set_item(
+            "feature_index",
+            PyArray1::from_vec(py, arrays.feature_index),
+        )?;
         out.set_item("threshold", PyArray1::from_vec(py, arrays.threshold))?;
         out.set_item("left_child", PyArray1::from_vec(py, arrays.left_child))?;
         out.set_item("right_child", PyArray1::from_vec(py, arrays.right_child))?;
         out.set_item("left_value", PyArray1::from_vec(py, arrays.left_value))?;
         out.set_item("right_value", PyArray1::from_vec(py, arrays.right_value))?;
         out.set_item("default_left", PyArray1::from_vec(py, arrays.default_left))?;
-        out.set_item("is_categorical", PyArray1::from_vec(py, arrays.is_categorical))?;
-        out.set_item("has_linear_leaf", PyArray1::from_vec(py, arrays.has_linear_leaf))?;
-        out.set_item("bitset_offsets", PyArray1::from_vec(py, arrays.bitset_offsets))?;
+        out.set_item(
+            "is_categorical",
+            PyArray1::from_vec(py, arrays.is_categorical),
+        )?;
+        out.set_item(
+            "has_linear_leaf",
+            PyArray1::from_vec(py, arrays.has_linear_leaf),
+        )?;
+        out.set_item(
+            "bitset_offsets",
+            PyArray1::from_vec(py, arrays.bitset_offsets),
+        )?;
         out.set_item("bitsets", PyArray1::from_vec(py, arrays.bitsets))?;
         Ok(out)
     }
