@@ -9,6 +9,7 @@ use alloygbm_engine::{ArtifactCompatibilityMode, TrainedModel};
 use alloygbm_predictor::{LeafAssignments, Predictor, PredictorError};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use rayon::prelude::*;
 
 pub(crate) fn checked_dense_prediction_elements(
@@ -378,6 +379,34 @@ impl NativePredictorHandle {
                 .map_err(predictor_error_to_pyerr)
         })?;
         leaf_arrays(py, leaves, row_count)
+    }
+
+    // -- Tree structure -------------------------------------------------------
+
+    /// Every tree's nodes as flat numpy arrays in a dict (see
+    /// `alloygbm_predictor::TreeArrays`). Thresholds are in the predictor's
+    /// current threshold space (`use_float_thresholds`).
+    fn tree_arrays<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let arrays = self.predictor.tree_arrays();
+        let out = PyDict::new(py);
+        out.set_item("use_float_thresholds", arrays.use_float_thresholds)?;
+        out.set_item("output_count", arrays.output_count)?;
+        out.set_item("baselines", PyArray1::from_vec(py, arrays.baselines))?;
+        out.set_item("tree_offsets", PyArray1::from_vec(py, arrays.tree_offsets))?;
+        out.set_item("tree_output", PyArray1::from_vec(py, arrays.tree_output))?;
+        out.set_item("tree_root", PyArray1::from_vec(py, arrays.tree_root))?;
+        out.set_item("feature_index", PyArray1::from_vec(py, arrays.feature_index))?;
+        out.set_item("threshold", PyArray1::from_vec(py, arrays.threshold))?;
+        out.set_item("left_child", PyArray1::from_vec(py, arrays.left_child))?;
+        out.set_item("right_child", PyArray1::from_vec(py, arrays.right_child))?;
+        out.set_item("left_value", PyArray1::from_vec(py, arrays.left_value))?;
+        out.set_item("right_value", PyArray1::from_vec(py, arrays.right_value))?;
+        out.set_item("default_left", PyArray1::from_vec(py, arrays.default_left))?;
+        out.set_item("is_categorical", PyArray1::from_vec(py, arrays.is_categorical))?;
+        out.set_item("has_linear_leaf", PyArray1::from_vec(py, arrays.has_linear_leaf))?;
+        out.set_item("bitset_offsets", PyArray1::from_vec(py, arrays.bitset_offsets))?;
+        out.set_item("bitsets", PyArray1::from_vec(py, arrays.bitsets))?;
+        Ok(out)
     }
 
     // -- Multi-class prediction -----------------------------------------------
