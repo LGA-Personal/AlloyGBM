@@ -195,6 +195,64 @@ def test_soft_fit_with_frozen_thresholds_only_moves_leaves():
     assert np.any(soft.leaf_value != s.leaf_value)
 
 
+# ── Native engine matches the numpy reference ───────────────────────────
+
+
+@pytest.mark.parametrize("task", ["squared", "logistic", "softmax"])
+def test_native_soft_engine_matches_numpy(task):
+    if task == "squared":
+        X, y = _regression(n=300)
+        model = GBMRegressor(n_estimators=12, seed=0).fit(X, y)
+        y_enc = y
+    else:
+        X, y = _classification(n=300, k=2 if task == "logistic" else 3)
+        model = GBMClassifier(n_estimators=8, seed=0).fit(X, y)
+        y_enc = y.astype(float)
+    s = TreeStructure.from_model(model)
+    assert s.native is not None
+    matrix = model._predictor_input_matrix(X)
+    scale = feature_scales(matrix)
+    ref = SoftEnsemble(s, scale, 0.2, backend="numpy", train_thresholds=False, n_threads=1, dtype=np.float64)
+    nat = SoftEnsemble(s, scale, 0.2, backend="native", train_thresholds=False, prune=0.0)
+    np.testing.assert_allclose(nat.raw_predict(matrix), ref.raw_predict(matrix), atol=1e-5)
+    ref.fit(matrix, y_enc, task, 1.0, max_iter=200)
+    nat.fit(matrix, y_enc, task, 1.0, max_iter=200)
+    w = np.ones(len(y_enc))
+    loss_ref = _loss_and_grad(task, ref.raw_predict(matrix), y_enc, w)[0]
+    loss_nat = _loss_and_grad(task, nat.raw_predict(matrix), y_enc, w)[0]
+    assert loss_nat == pytest.approx(loss_ref, rel=1e-3)
+    # Hard routing through the engine equals the predictor.
+    hard = s.native.soft_predict_raw(matrix, s.leaf_value, s.hard_inv_tau(), 0.0)
+    np.testing.assert_allclose(hard, s.raw_predict(matrix, hard_native=False), atol=1e-5)
+
+
+def test_native_hard_leaf_refit_matches_numpy():
+    X, y = _classification(n=300, k=3)
+    model = GBMClassifier(n_estimators=8, seed=0).fit(X, y)
+    s = TreeStructure.from_model(model)
+    matrix = model._predictor_input_matrix(X)
+    z = s.leaf_matrix(matrix)
+    y_enc = y.astype(float)
+    a = refit_leaf_values(s, z, y_enc, "softmax", 1.0, backend="numpy")
+    b = refit_leaf_values(s, z, y_enc, "softmax", 1.0, matrix=matrix, backend="native")
+    w = np.ones(len(y_enc))
+    la = _loss_and_grad("softmax", s.raw_predict(matrix, a), y_enc, w)[0]
+    lb = _loss_and_grad("softmax", s.raw_predict(matrix, b), y_enc, w)[0]
+    assert lb == pytest.approx(la, rel=1e-3)
+
+
+def test_refit_estimator_pickles_and_predicts_the_same():
+    import pickle
+
+    X, y = _regression(n=300)
+    model = RefitGBMRegressor(
+        GBMRegressor(n_estimators=10, seed=0), lambdas=(1.0,), temperatures=(0.2,), min_improvement=-1.0
+    ).fit(X, y)
+    assert model.selected_.startswith(("soft", "leaves"))
+    clone = pickle.loads(pickle.dumps(model))
+    np.testing.assert_allclose(clone.predict(X[:30]), model.predict(X[:30]), atol=1e-9)
+
+
 # ── Estimators ───────────────────────────────────────────────────────────
 
 

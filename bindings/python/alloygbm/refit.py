@@ -25,8 +25,14 @@ The chosen settings are then applied to a base model grown on all rows.
 
 Supported objectives: squared error, binary log-loss and multiclass softmax.
 Categorical splits and missing values are routed hard (as in the booster);
-linear leaves are not supported. The refit runs in numpy/scipy, so it costs
-far more than the boosting itself; see research notes for the engine port.
+linear leaves are not supported.
+
+The soft passes and the soft leaf refit run in the Rust engine
+(``alloygbm_predictor::soft``, L-BFGS over row blocks in parallel; set
+``RAYON_NUM_THREADS`` to limit threads), as do hard refits for log loss and
+softmax. Squared-error hard refits use exact conjugate gradients in scipy,
+and ``train_thresholds=True`` runs in numpy. ``backend="numpy"`` forces the
+reference implementation.
 """
 
 from __future__ import annotations
@@ -140,9 +146,34 @@ class TreeStructure:
             shape=(n_nodes, self.n_leaves),
         )
 
+    #: Native predictor handle with ``soft_predict_raw`` / ``soft_refit_leaves``
+    #: (set by :meth:`from_model`); ``None`` means numpy only.
+    native: Any = None
+
     @classmethod
     def from_model(cls, model: Any) -> "TreeStructure":
-        return cls(model._tree_arrays())
+        structure = cls(model._tree_arrays())
+        handle = model._ensure_native_predictor_handle()
+        if callable(getattr(handle, "soft_refit_leaves", None)):
+            structure.native = handle
+        return structure
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state.pop("native", None)  # native handles do not pickle; reattach from the model
+        return state
+
+    def use_native(self, backend: str, matrix: np.ndarray | None = None) -> bool:
+        """Whether to run on the Rust engine (``backend`` "auto", "native" or "numpy")."""
+        if backend not in ("auto", "native", "numpy"):
+            raise ValueError(f"backend must be 'auto', 'native' or 'numpy', got {backend!r}")
+        ok = self.native is not None and (matrix is None or matrix.dtype == np.float32)
+        if backend == "native" and not ok:
+            raise RuntimeError("the native soft-refit engine is not available for this model")
+        return backend != "numpy" and ok
+
+    def hard_inv_tau(self) -> np.ndarray:
+        return np.full(self.n_nodes, np.inf, dtype=np.float32)
 
     # -- hard routing -----------------------------------------------------
 
@@ -199,9 +230,21 @@ class TreeStructure:
         out[np.arange(self.n_leaves), self.leaf_output] = values
         return out
 
-    def raw_predict(self, matrix: np.ndarray, values: np.ndarray | None = None) -> np.ndarray:
-        """Raw scores ``(n, output_count)`` with hard routing."""
+    def raw_predict(
+        self, matrix: np.ndarray, values: np.ndarray | None = None, hard_native: bool = True
+    ) -> np.ndarray:
+        """Raw scores ``(n, output_count)`` with hard routing.
+
+        Uses the engine's hard walk when available (``hard_native``) and the
+        sparse leaf matrix otherwise.
+        """
         values = self.leaf_value if values is None else values
+        if hard_native and self.use_native("auto", matrix):
+            return np.asarray(
+                self.native.soft_predict_raw(
+                    np.ascontiguousarray(matrix), np.asarray(values, np.float64), self.hard_inv_tau(), 0.0
+                )
+            )
         z = self.leaf_matrix(matrix)
         return self.baselines[None, :] + z @ self.value_matrix(values)
 
@@ -265,6 +308,8 @@ def refit_leaf_values(
     max_iter: int = 300,
     init: np.ndarray | None = None,
     penalty: str = "leaf_size",
+    matrix: np.ndarray | None = None,
+    backend: str = "auto",
 ) -> np.ndarray:
     """Jointly refit all leaf values: ``min loss + lam/2 sum_l c_l (v_l - v0_l)^2``.
 
@@ -274,6 +319,10 @@ def refit_leaf_values(
     (``lam = 1``: the prior counts as much as the leaf's rows); with
     ``penalty="uniform"``, ``c_l = 1`` and ``lam`` is in rows. Returns new leaf
     values (same layout as ``structure.leaf_value``).
+
+    When ``matrix`` (the rows in predictor space) is given and the model has
+    the native engine, the refit runs in Rust (L-BFGS from the boosted values);
+    otherwise in numpy/scipy (exact conjugate gradients for squared error).
     """
     v0 = structure.leaf_value
     if not math.isfinite(lam):
@@ -282,6 +331,16 @@ def refit_leaf_values(
     base = np.broadcast_to(structure.baselines, (z.shape[0], structure.output_count))
     out = structure.leaf_output
     pen = lam * leaf_penalty_weights(z, w, penalty)
+    # Squared error is solved exactly by conjugate gradients on the sparse leaf
+    # matrix; log loss and softmax use the engine's hard walk + L-BFGS.
+    native = objective != "squared" or backend == "native"
+    if native and matrix is not None and init is None and structure.use_native(backend, matrix):
+        values, _, _ = structure.native.soft_refit_leaves(
+            np.ascontiguousarray(matrix), np.asarray(y, np.float64), w, objective,
+            structure.hard_inv_tau(), np.asarray(v0, np.float64), np.asarray(pen, np.float64),
+            int(max_iter), 0.0,
+        )
+        return np.asarray(values)
     if objective == "squared":
         from scipy.sparse.linalg import LinearOperator, cg
 
@@ -374,10 +433,14 @@ class SoftEnsemble:
         dtype: type = np.float32,
         n_threads: int | None = None,
         train_thresholds: bool = True,
+        backend: str = "auto",
+        prune: float = 1e-7,
     ) -> None:
         self.structure = structure
         self.dtype = dtype
         self.train_thresholds = train_thresholds
+        self.backend = backend
+        self.prune = prune
         boundary = structure.threshold if structure.use_float else structure.threshold + 0.5
         self.t0 = boundary.copy()
         self.tau = np.maximum(temperature * feature_scale[structure.feature], 1e-9)
@@ -488,9 +551,23 @@ class SoftEnsemble:
         with ThreadPoolExecutor(threads) as pool:
             return list(pool.map(lambda st: fn(st, st + self.batch_rows), starts))
 
+    def inv_tau(self) -> np.ndarray:
+        """Per-node ``1 / tau`` for the native engine (categorical nodes are hard there anyway)."""
+        return (1.0 / self.tau).astype(np.float32)
+
+    def _native_ok(self, matrix: np.ndarray, threshold: np.ndarray) -> bool:
+        # The engine routes on the trees' own thresholds, so moved thresholds stay in numpy.
+        return np.array_equal(threshold, self.t0) and self.structure.use_native(self.backend, matrix)
+
     def raw_predict(self, matrix: np.ndarray, leaf_value=None, threshold=None) -> np.ndarray:
         leaf_value = self.leaf_value if leaf_value is None else leaf_value
         threshold = self.threshold if threshold is None else threshold
+        if self._native_ok(matrix, threshold):
+            return np.asarray(
+                self.structure.native.soft_predict_raw(
+                    np.ascontiguousarray(matrix), np.asarray(leaf_value, np.float64), self.inv_tau(), self.prune
+                )
+            )
         parts = self._map_batches(
             lambda a, b: self._raw_batch(matrix[a:b], threshold, leaf_value), matrix.shape[0]
         )
@@ -549,6 +626,14 @@ class SoftEnsemble:
         pen_v = lam * leaf_w
         pen_t = lam_t * node_w
         train_t = self.trainable
+        if not self.train_thresholds and self._native_ok(matrix, self.threshold):
+            values, n_iter, _ = s.native.soft_refit_leaves(
+                np.ascontiguousarray(matrix), np.asarray(y, np.float64), w, objective, self.inv_tau(),
+                np.asarray(v0, np.float64), np.asarray(pen_v, np.float64), int(max_iter), self.prune,
+            )
+            self.leaf_value = np.asarray(values)
+            self.n_iter_ = int(n_iter)
+            return self
 
         def fun(theta: np.ndarray):
             v = theta[:n_leaves]
@@ -620,9 +705,11 @@ class _RefitBase:
         max_iter: int = 300,
         n_threads: int | None = None,
         train_thresholds: bool = False,
+        backend: str = "auto",
         random_state: int = 0,
     ) -> None:
         self.base_estimator = base_estimator
+        self.backend = backend
         self.n_threads = n_threads
         self.train_thresholds = train_thresholds
         self.mode = mode
@@ -645,6 +732,7 @@ class _RefitBase:
             "max_iter": self.max_iter,
             "n_threads": self.n_threads,
             "train_thresholds": self.train_thresholds,
+            "backend": self.backend,
             "random_state": self.random_state,
         }
 
@@ -686,33 +774,45 @@ class _RefitBase:
         grid = _DEFAULT_TREE_LAMBDAS if self.mode == "trees" else _DEFAULT_LEAF_LAMBDAS
         return list(grid)
 
-    def _apply(self, structure, matrix, y_enc, objective, candidate, z=None, scale=None):
-        """Fit one candidate; returns a predictor ``f(matrix) -> raw``."""
+    def _apply(self, structure, matrix, y_enc, objective, candidate, z=None, scale=None) -> dict:
+        """Fit one candidate on ``matrix``; returns a picklable state for :meth:`_predict_state`."""
         kind, lam, temp = candidate
         if kind == "base":
-            return lambda m: structure.raw_predict(m)
-        if kind == "leaves":
+            return {"kind": "hard", "leaf_value": structure.leaf_value.copy()}
+        if kind in ("leaves", "trees"):
             z = structure.leaf_matrix(matrix) if z is None else z
-            values = refit_leaf_values(
-                structure, z, y_enc, objective, lam, max_iter=self.max_iter, sample_weight=self._refit_weight
-            )
-            return lambda m, v=values: structure.raw_predict(m, v)
-        if kind == "trees":
-            z = structure.leaf_matrix(matrix) if z is None else z
-            values = refit_tree_scales(
-                structure, z, y_enc, objective, lam, max_iter=self.max_iter, sample_weight=self._refit_weight
-            )
-            return lambda m, v=values: structure.raw_predict(m, v)
+            if kind == "leaves":
+                values = refit_leaf_values(
+                    structure, z, y_enc, objective, lam, max_iter=self.max_iter,
+                    sample_weight=self._refit_weight, matrix=matrix, backend=self.backend,
+                )
+            else:
+                values = refit_tree_scales(
+                    structure, z, y_enc, objective, lam, max_iter=self.max_iter, sample_weight=self._refit_weight
+                )
+            return {"kind": "hard", "leaf_value": values}
         if kind == "soft":
             scale = feature_scales(matrix) if scale is None else scale
             soft = SoftEnsemble(
-                structure, scale, temp, n_threads=self.n_threads, train_thresholds=self.train_thresholds
+                structure, scale, temp, n_threads=self.n_threads, train_thresholds=self.train_thresholds,
+                backend=self.backend,
             ).fit(
                 matrix, y_enc, objective, lam, max_iter=min(self.max_iter, 100), z=z,
                 sample_weight=self._refit_weight,
             )
-            return soft.raw_predict
+            return {
+                "kind": "soft", "leaf_value": soft.leaf_value, "threshold": soft.threshold,
+                "scale": scale, "temperature": temp,
+            }
         raise ValueError(f"unknown candidate {candidate!r}")
+
+    def _predict_state(self, structure, matrix, state: dict) -> np.ndarray:
+        if state["kind"] == "hard":
+            return structure.raw_predict(matrix, state["leaf_value"])
+        soft = SoftEnsemble(
+            structure, state["scale"], state["temperature"], n_threads=self.n_threads, backend=self.backend
+        )
+        return soft.raw_predict(matrix, state["leaf_value"], state["threshold"])
 
     @staticmethod
     def _slice_fit_params(params: dict, idx: np.ndarray, n: int) -> dict:
@@ -763,8 +863,8 @@ class _RefitBase:
         scores = {base_key: _mean_loss(objective, inner_structure.raw_predict(m_val), y_va)}
 
         def _score(cand):
-            predict = self._apply(inner_structure, m_train, y_tr, objective, cand, z=z_train, scale=scale)
-            scores[cand] = _mean_loss(objective, predict(m_val), y_va)
+            state = self._apply(inner_structure, m_train, y_tr, objective, cand, z=z_train, scale=scale)
+            scores[cand] = _mean_loss(objective, self._predict_state(inner_structure, m_val, state), y_va)
 
         hard_kind = "trees" if self.mode == "trees" else "leaves"
         lams = self._lambda_grid()
@@ -790,7 +890,7 @@ class _RefitBase:
         self._refit_weight = weight
         self.structure_ = TreeStructure.from_model(self.base_model_)
         matrix = self.base_model_._predictor_input_matrix(X)
-        self._predict_raw = self._apply(self.structure_, matrix, y_enc, objective, best)
+        self.refit_state_ = self._apply(self.structure_, matrix, y_enc, objective, best)
         self.objective_ = objective
         self.fit_timing_ = {
             "selection_seconds": selection_seconds,
@@ -809,7 +909,12 @@ class _RefitBase:
 
     def decision_function(self, X: Any) -> np.ndarray:
         matrix = self.base_model_._predictor_input_matrix(X)
-        raw = self._predict_raw(matrix)
+        if self.structure_.native is None and self.backend != "numpy":
+            # e.g. after unpickling: reattach the base model's native handle
+            handle = self.base_model_._ensure_native_predictor_handle()
+            if callable(getattr(handle, "soft_refit_leaves", None)):
+                self.structure_.native = handle
+        raw = self._predict_state(self.structure_, matrix, self.refit_state_)
         return raw[:, 0] if raw.shape[1] == 1 else raw
 
 
@@ -831,6 +936,13 @@ class RefitGBMRegressor(_RefitBase):
         fraction of each feature's robust scale.
     validation_fraction : float
         Share of training rows held out to choose the settings.
+    min_improvement : float
+        Relative holdout gain a refit needs over the plain model to be kept.
+    train_thresholds : bool
+        Also tune split thresholds in soft mode (numpy only; slower, and no
+        better in our tuning runs).
+    backend : {"auto", "native", "numpy"}
+        Where the refit runs; "auto" uses the Rust engine when available.
     """
 
     _task = "regression"
