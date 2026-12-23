@@ -11318,16 +11318,28 @@ fn mvs_keeps_heavy_tail_outliers_unscaled_and_upscales_small_rows() {
         }
     }
     assert!(saw_downsampled_small, "small rows must be downsampled");
-    assert!(saw_upscaled_small, "selected small rows must be upscaled by 1/p");
+    assert!(
+        saw_upscaled_small,
+        "selected small rows must be upscaled by 1/p"
+    );
 }
 
 #[test]
 fn mvs_edge_cases_full_subsample_zero_grads_empty_fallback_and_reg() {
     // row_subsample == 1.0 matches Standard active-row semantics without mutation.
     let active_base = vec![
-        GradientPair { grad: 2.0, hess: 1.0 },
-        GradientPair { grad: 0.0, hess: 0.0 },
-        GradientPair { grad: -3.0, hess: 0.5 },
+        GradientPair {
+            grad: 2.0,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: 0.0,
+            hess: 0.0,
+        },
+        GradientPair {
+            grad: -3.0,
+            hess: 0.5,
+        },
     ];
     let mut full_buf = active_base.clone();
     let full_sel = select_row_indices_for_round(
@@ -11343,7 +11355,13 @@ fn mvs_edge_cases_full_subsample_zero_grads_empty_fallback_and_reg() {
     assert_eq!(full_buf, active_base);
 
     // All-zero gradients stay finite and zero.
-    let zero_base = vec![GradientPair { grad: 0.0, hess: 0.0 }; 100];
+    let zero_base = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 0.0
+        };
+        100
+    ];
     let mut zero_buf = zero_base.clone();
     let zero_sel = select_row_indices_for_round(
         BoostingMode::Mvs { reg: None },
@@ -11358,10 +11376,22 @@ fn mvs_edge_cases_full_subsample_zero_grads_empty_fallback_and_reg() {
 
     // Tiny row_subsample on small n exercises the empty-draw fallback (no mutation).
     let small_base = vec![
-        GradientPair { grad: 1.0, hess: 1.0 },
-        GradientPair { grad: -1.0, hess: 1.0 },
-        GradientPair { grad: 0.5, hess: 1.0 },
-        GradientPair { grad: -0.5, hess: 1.0 },
+        GradientPair {
+            grad: 1.0,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: -1.0,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: 0.5,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: -0.5,
+            hess: 1.0,
+        },
     ];
     let mut hit_fallback = false;
     for r in 0..50_u64 {
@@ -11388,12 +11418,21 @@ fn mvs_edge_cases_full_subsample_zero_grads_empty_fallback_and_reg() {
         .map(|i| {
             if i < 20 {
                 // High gradient, tiny hessian.
-                GradientPair { grad: 50.0, hess: 1e-3 }
+                GradientPair {
+                    grad: 50.0,
+                    hess: 1e-3,
+                }
             } else if i < 40 {
                 // Tiny gradient, huge hessian.
-                GradientPair { grad: 1e-3, hess: 50.0 }
+                GradientPair {
+                    grad: 1e-3,
+                    hess: 50.0,
+                }
             } else {
-                GradientPair { grad: 0.1, hess: 0.1 }
+                GradientPair {
+                    grad: 0.1,
+                    hess: 0.1,
+                }
             }
         })
         .collect();
@@ -11439,7 +11478,10 @@ fn mvs_reg_is_validated() {
             ..TrainParams::default()
         })
         .expect_err("invalid mvs_reg must fail");
-        assert!(err.to_string().contains("mvs_reg"), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("mvs_reg"),
+            "unexpected error: {err}"
+        );
     }
     for ok in [None, Some(0.0), Some(1.5)] {
         assert!(
@@ -11532,7 +11574,10 @@ fn mvs_extreme_heavy_tail_and_degenerate_inputs() {
             &mut buf,
         );
         assert_eq!(sel.selected[0], 0, "huge outlier must always be selected");
-        assert_eq!(buf[0].grad, huge_tail[0].grad, "huge outlier must be unscaled");
+        assert_eq!(
+            buf[0].grad, huge_tail[0].grad,
+            "huge outlier must be unscaled"
+        );
         huge_total += sel.selected.len();
     }
     let huge_mean = huge_total as f64 / rounds as f64;

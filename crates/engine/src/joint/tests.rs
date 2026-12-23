@@ -3191,7 +3191,13 @@ fn joint_mvs_diverges_from_standard_and_is_deterministic() {
     let n_rows = 200;
     let feature_count = 1;
     let targets_0: Vec<f32> = (0..n_rows)
-        .map(|i| if i < n_rows / 4 { -10.0 } else { 0.05 * (i % 7) as f32 })
+        .map(|i| {
+            if i < n_rows / 4 {
+                -10.0
+            } else {
+                0.05 * (i % 7) as f32
+            }
+        })
         .collect();
     let targets_1: Vec<f32> = targets_0.iter().map(|&t| t * 1.5).collect();
     let bins: Vec<u8> = (0..n_rows).map(|i| (i % 8) as u8).collect();
@@ -3244,7 +3250,13 @@ fn joint_mvs_validates_reg_and_supports_full_subsample_and_explicit_reg() {
     let n_rows = 120;
     let feature_count = 1;
     let targets_0: Vec<f32> = (0..n_rows)
-        .map(|i| if i < n_rows / 3 { -5.0 } else { 0.1 * (i % 5) as f32 })
+        .map(|i| {
+            if i < n_rows / 3 {
+                -5.0
+            } else {
+                0.1 * (i % 5) as f32
+            }
+        })
         .collect();
     let targets_1: Vec<f32> = targets_0.iter().map(|&t| -t).collect();
     let bins: Vec<u8> = (0..n_rows).map(|i| (i % 6) as u8).collect();

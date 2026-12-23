@@ -880,6 +880,16 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         joint_lambdarank_normalize = GBMRanker._validate_lambdarank_normalize(
             kw.get("lambdarank_normalize", DEFAULT_LAMBDARANK_NORMALIZE)
         )
+        joint_row_subsample = float(kw.get("row_subsample", 1.0))
+        if kw.get("boosting_mode") == "mvs" and joint_row_subsample >= 1.0:
+            import warnings
+
+            warnings.warn(
+                "boosting_mode='mvs' has no effect on the joint trainer when "
+                "row_subsample=1.0; set row_subsample < 1.0 to enable Minimal Variance Sampling.",
+                UserWarning,
+                stacklevel=2,
+            )
         (
             artifact,
             baselines,

@@ -345,3 +345,27 @@ def test_mvs_feature_combinations():
         if label == "reg_zero":
             assert model.mvs_reg == 0.0
 
+
+def test_mvs_warns_when_noop_at_row_subsample_one():
+    X, y = _regression_data(n_rows=200, n_features=4, seed=13)
+    with pytest.warns(UserWarning, match="boosting_mode='mvs' has no effect"):
+        GBMRegressor(
+            n_estimators=5,
+            boosting_mode="mvs",
+            training_policy="manual",
+            row_subsample=1.0,
+            seed=7,
+            deterministic=True,
+        ).fit(X, y)
+
+    X_rk, _, y_multi, group = _ranking_data(n_groups=10, group_size=10)
+    with pytest.warns(UserWarning, match="boosting_mode='mvs' has no effect"):
+        MultiLabelGBMRanker(
+            n_estimators=4,
+            max_depth=3,
+            ranking_objective="queryrmse",
+            multi_label_mode="joint",
+            boosting_mode="mvs",
+            row_subsample=1.0,
+            seed=7,
+        ).fit(X_rk, y_multi, group=group)

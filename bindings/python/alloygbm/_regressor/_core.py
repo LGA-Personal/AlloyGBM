@@ -2533,6 +2533,21 @@ class _GBMEstimatorCore(
                     f"but X has {feature_count} features"
                 )
 
+        if (
+            self.boosting_mode == "mvs"
+            and self.training_policy == "manual"
+            and self.row_subsample >= 1.0
+        ):
+            import warnings
+
+            warnings.warn(
+                "boosting_mode='mvs' has no effect when training_policy='manual' and "
+                "row_subsample=1.0; set row_subsample < 1.0 (or use training_policy='auto') "
+                "to enable Minimal Variance Sampling.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         # Validate sample_weight if provided.
         validated_sample_weights: list[float] | None = None
         if sample_weight is not None:

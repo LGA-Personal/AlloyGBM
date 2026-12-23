@@ -3194,9 +3194,7 @@ impl Trainer {
 
             // Update EMA stats from this round's gradients before tree-building so
             // morph split selection sees the latest mean/std.
-            if !is_mvs
-                && let Some(ms) = morph_state.as_mut()
-            {
+            if !is_mvs && let Some(ms) = morph_state.as_mut() {
                 ms.update_ema_from_gradient_pairs(gradients, 0);
             }
 

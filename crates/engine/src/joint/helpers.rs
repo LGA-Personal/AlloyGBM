@@ -326,10 +326,8 @@ pub(super) fn select_joint_row_indices_for_round(
                 grads_per_output.iter().all(|buf| buf.len() == n_rows),
                 "every per-output gradient buffer must have length n_rows"
             );
-            let mut refs: Vec<&mut [GradientPair]> = grads_per_output
-                .iter_mut()
-                .map(Vec::as_mut_slice)
-                .collect();
+            let mut refs: Vec<&mut [GradientPair]> =
+                grads_per_output.iter_mut().map(Vec::as_mut_slice).collect();
             let selection = crate::sampling::mvs_partition_and_reweight(
                 &mut refs,
                 row_subsample,

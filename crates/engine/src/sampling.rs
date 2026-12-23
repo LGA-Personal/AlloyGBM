@@ -584,7 +584,10 @@ pub(crate) fn mvs_partition_and_reweight(
     seed_base: u64,
     round_index: u64,
 ) -> RoundRowSelection {
-    assert!(!planes.is_empty(), "MVS requires at least one gradient plane");
+    assert!(
+        !planes.is_empty(),
+        "MVS requires at least one gradient plane"
+    );
     let n = planes[0].len();
     debug_assert!(
         planes.iter().all(|plane| plane.len() == n),
