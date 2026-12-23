@@ -1330,8 +1330,7 @@ fn build_prepared_trees(
         let root_cover = root_stump.split.left_stats.row_count as f64
             + root_stump.split.right_stats.row_count as f64;
 
-        let std_tree =
-            build_std_tree(tree_id, 0, 0.0, root_cover, &nodes_map, baseline, binning);
+        let std_tree = build_std_tree(tree_id, 0, 0.0, root_cover, &nodes_map, baseline, binning);
         let flat = FlatShapTree::from_std_tree(&std_tree);
 
         // E[f_tree(x)] = cover-weighted average leaf value (computed on the
@@ -1449,12 +1448,8 @@ pub(crate) fn explain_interactions_from_model(
     let all_matrices: Vec<Vec<Vec<f32>>> = rows
         .par_iter()
         .map(|row| {
-            let mut matrix_flat = tree_shap_interactions_row(
-                &prepared_trees,
-                row,
-                feature_count,
-                use_float_compare,
-            );
+            let mut matrix_flat =
+                tree_shap_interactions_row(&prepared_trees, row, feature_count, use_float_compare);
 
             if has_linear {
                 let mut linear_phi = vec![0.0_f64; feature_count];

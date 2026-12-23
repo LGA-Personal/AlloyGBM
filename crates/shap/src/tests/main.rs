@@ -2078,7 +2078,11 @@ fn tree_shap_interactions_depth_5_three_features_satisfies_additivity() {
 // Gauss-Legendre Quadrature TreeSHAP exactness & legacy f64 parity tests
 // ---------------------------------------------------------------------
 
-fn predict_std_tree(node: &crate::tree_shap::StdTreeNode, row: &[f32], use_float_compare: bool) -> f64 {
+fn predict_std_tree(
+    node: &crate::tree_shap::StdTreeNode,
+    row: &[f32],
+    use_float_compare: bool,
+) -> f64 {
     match node {
         crate::tree_shap::StdTreeNode::Leaf { value, .. } => *value,
         crate::tree_shap::StdTreeNode::Internal {
@@ -2226,7 +2230,10 @@ fn std_internal(
     })
 }
 
-fn build_spine_std_tree(depth: usize, feature_pattern: impl Fn(usize) -> usize) -> crate::tree_shap::StdTreeNode {
+fn build_spine_std_tree(
+    depth: usize,
+    feature_pattern: impl Fn(usize) -> usize,
+) -> crate::tree_shap::StdTreeNode {
     let mut node = crate::tree_shap::StdTreeNode::Leaf {
         value: 1.75,
         cover: 2.0,
@@ -2522,12 +2529,7 @@ fn quad_treeshap_matches_legacy_edge_cases() {
             std_internal(0, 1.0, std_leaf(3.0, 0.0), std_leaf(-2.0, 5.0)),
             std_leaf(0.4, 0.0),
         ),
-        std_internal(
-            0,
-            4.0,
-            std_leaf(1.2, 8.0),
-            std_leaf(-0.6, 0.0),
-        ),
+        std_internal(0, 4.0, std_leaf(1.2, 8.0), std_leaf(-0.6, 0.0)),
     );
     let zero_rows = vec![
         vec![0.5, 0.5],
@@ -2535,14 +2537,7 @@ fn quad_treeshap_matches_legacy_edge_cases() {
         vec![3.0, 0.5],
         vec![5.0, 2.0],
     ];
-    assert_quad_matches_legacy_f64(
-        &all_zero_tree,
-        &zero_rows,
-        2,
-        true,
-        "all_zero_cover",
-        false,
-    );
+    assert_quad_matches_legacy_f64(&all_zero_tree, &zero_rows, 2, true, "all_zero_cover", false);
     assert_quad_matches_legacy_f64(
         &partial_zero_tree,
         &zero_rows,
@@ -2633,7 +2628,14 @@ fn quad_treeshap_dart_and_linear_leaves_match_legacy_f64() {
     }
     let lin_tree =
         crate::tree_shap::build_std_tree(0, 0, 0.0, 10.0, &lin_map, Some(&baseline), None);
-    assert_quad_matches_legacy_f64(&lin_tree, &fixture_rows(), 2, false, "linear_const_part", true);
+    assert_quad_matches_legacy_f64(
+        &lin_tree,
+        &fixture_rows(),
+        2,
+        false,
+        "linear_const_part",
+        true,
+    );
 
     // Also verify end-to-end interactions on DART artifact satisfy additivity and row-marginal.
     let rows = fixture_rows();
@@ -2702,8 +2704,7 @@ fn quad_treeshap_multiclass_and_joint_per_output_parity() {
     };
     let mc_bytes = mc_model.to_artifact_bytes().expect("mc serializes");
     let rows = fixture_rows();
-    let mc_vals =
-        explain_rows_from_artifact_bytes_per_output(&mc_bytes, &rows).expect("mc values");
+    let mc_vals = explain_rows_from_artifact_bytes_per_output(&mc_bytes, &rows).expect("mc values");
     let mc_inter = explain_interactions_from_artifact_bytes_per_output(&mc_bytes, &rows)
         .expect("mc interactions");
     assert_eq!(mc_vals.len(), 3);
