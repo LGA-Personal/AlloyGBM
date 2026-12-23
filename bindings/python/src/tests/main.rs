@@ -55,6 +55,7 @@ fn train_regression_artifact_impl(
         ContinuousBinningStrategy::Linear,
         MAX_CONTINUOUS_QUANTIZED_BIN_U8 as usize + 1,
         None,
+        0.0,
         "off",
         "squared_error",
         1.0,   // ranking_sigma
@@ -156,6 +157,7 @@ fn dense_training_preparation_uses_column_major_u8_bins() {
         ContinuousBinningStrategy::Quantile,
         64,
         None,
+        0.0,
         false,
         BinnedLayout::ColumnMajor,
         None,
@@ -179,6 +181,7 @@ fn dense_training_preparation_uses_column_major_u16_bins() {
         ContinuousBinningStrategy::Quantile,
         512,
         None,
+        0.0,
         false,
         BinnedLayout::ColumnMajor,
         None,
@@ -218,6 +221,7 @@ fn direct_column_major_quantization_matches_dual_layout() {
                 ContinuousBinningStrategy::Quantile,
                 max_bins,
                 None,
+                0.0,
                 false,
                 layout,
                 None,
@@ -263,6 +267,7 @@ fn quantile_upper_tail_does_not_collide_with_missing_bin() {
             ContinuousBinningStrategy::Quantile,
             256,
             None,
+            0.0,
             false,
             layout,
             None,
@@ -291,6 +296,7 @@ fn prepare_quantile_fixture(
         ContinuousBinningStrategy::Quantile,
         256,
         sketch_max_rows,
+        0.0,
         false,
         BinnedLayout::ColumnMajor,
         None,
@@ -344,6 +350,7 @@ fn integer_sample_weights_match_repeated_row_quantile_cuts() {
         ContinuousBinningStrategy::Quantile,
         256,
         None,
+        0.0,
         false,
         BinnedLayout::ColumnMajor,
         None,
@@ -758,6 +765,7 @@ fn train_bridge_pre_target_categorical_encoding_matches_engine_residualized_targ
         ContinuousBinningStrategy::Linear,
         MAX_CONTINUOUS_QUANTIZED_BIN_U8 as usize + 1,
         None,
+        0.0,
         "off",
         "squared_error",
         1.0,
@@ -1058,6 +1066,7 @@ fn derived_cuts_leave_a_free_slot_for_the_missing_bin() {
         256,
         None,
         None,
+        0.0,
     );
     for (feature_index, feature_cuts) in cuts.iter().enumerate() {
         assert!(
@@ -1424,4 +1433,190 @@ fn legacy_multiclass_categorical_artifact_predicts_but_refuses_resave() {
     let current = MultiClassTrainedModel::from_artifact_bytes(&bytes).expect("current decodes");
     assert!(!current.has_categorical_splits_without_bitsets());
     assert_eq!(current.to_artifact_bytes().expect("re-saves"), bytes);
+}
+
+#[test]
+fn tail_bin_fraction_zero_matches_standard_greedy_cuts_bit_for_bit() {
+    let values: Vec<f32> = (0..10_000)
+        .map(|i| ((i as f64 / 2_000.0).exp() - 1.0) as f32)
+        .collect();
+    let baseline = crate::quantization::greedy_cuts_from_sorted_values(&values, 255);
+    let with_zero =
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(&values, 255, 0.0);
+    assert_eq!(with_zero.len(), baseline.len());
+    for (a, b) in with_zero.iter().zip(&baseline) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+}
+
+#[test]
+fn tail_bin_fraction_concentrates_cuts_in_extreme_tails() {
+    // Smooth monotone heavy-tailed curve (Pareto-like quantile function).
+    let n = 10_000usize;
+    let values: Vec<f32> = (1..=n)
+        .map(|i| {
+            let p = i as f64 / (n as f64 + 1.0);
+            if p < 0.5 {
+                -((0.5 / p).powf(0.8) - 1.0) as f32
+            } else {
+                ((0.5 / (1.0 - p)).powf(0.8) - 1.0) as f32
+            }
+        })
+        .collect();
+
+    let lo_thresh = values[n / 50]; // ~2nd percentile
+    let hi_thresh = values[n - 1 - n / 50]; // ~98th percentile
+
+    let base = crate::quantization::greedy_cuts_from_sorted_values(&values, 255);
+    let tail = crate::quantization::greedy_cuts_from_sorted_values_with_tail(&values, 255, 0.2);
+
+    assert!(tail.len() <= 254, "got {} cuts", tail.len());
+    assert!(tail.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let base_lo = base.iter().filter(|&&c| c <= lo_thresh).count();
+    let base_hi = base.iter().filter(|&&c| c >= hi_thresh).count();
+    let tail_lo = tail.iter().filter(|&&c| c <= lo_thresh).count();
+    let tail_hi = tail.iter().filter(|&&c| c >= hi_thresh).count();
+
+    assert!(
+        tail_lo >= base_lo + 15,
+        "expected substantially more lower-tail cuts: base={base_lo}, tail={tail_lo}"
+    );
+    assert!(
+        tail_hi >= base_hi + 15,
+        "expected substantially more upper-tail cuts: base={base_hi}, tail={tail_hi}"
+    );
+}
+
+#[test]
+fn tail_bin_fraction_handles_zero_inflated_one_sided_tail() {
+    let mut values = vec![0.0_f32; 6_000];
+    values.extend((1..=4_000).map(|i| (i as f32).powi(2) * 1e-4));
+
+    let hi_thresh = values[values.len() - 1 - values.len() / 50];
+    let base = crate::quantization::greedy_cuts_from_sorted_values(&values, 255);
+    let tail = crate::quantization::greedy_cuts_from_sorted_values_with_tail(&values, 255, 0.2);
+
+    assert!(tail.len() <= 254);
+    assert!(tail.windows(2).all(|pair| pair[0] < pair[1]));
+    // Heavy zero mass makes lo_end == 1, so left tail is skipped cleanly
+    // while upper tail still receives extra resolution.
+    let base_hi = base.iter().filter(|&&c| c >= hi_thresh).count();
+    let tail_hi = tail.iter().filter(|&&c| c >= hi_thresh).count();
+    assert!(
+        tail_hi > base_hi + 10,
+        "expected more upper-tail cuts: base={base_hi}, tail={tail_hi}"
+    );
+    assert_eq!(tail[0], 0.00005_f32);
+}
+
+#[test]
+fn tail_bin_fraction_skips_degenerate_inputs() {
+    let small: Vec<f32> = (0..99).map(|i| i as f32).collect();
+    assert_eq!(
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(&small, 255, 0.2),
+        crate::quantization::greedy_cuts_from_sorted_values(&small, 255)
+    );
+
+    let many: Vec<f32> = (0..500).map(|i| i as f32).collect();
+    assert_eq!(
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(&many, 15, 0.2),
+        crate::quantization::greedy_cuts_from_sorted_values(&many, 15)
+    );
+
+    let few_distinct: Vec<f32> = (0..500).map(|i| (i % 20) as f32).collect();
+    let mut few_distinct_sorted = few_distinct;
+    few_distinct_sorted.sort_by(f32::total_cmp);
+    assert_eq!(
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(
+            &few_distinct_sorted,
+            255,
+            0.2
+        ),
+        crate::quantization::greedy_cuts_from_sorted_values(&few_distinct_sorted, 255)
+    );
+
+    let constant = vec![7.0_f32; 500];
+    assert!(
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(&constant, 255, 0.2)
+            .is_empty()
+    );
+}
+
+#[test]
+fn tail_bin_fraction_weighted_cuts_are_scale_invariant() {
+    let values: Vec<f32> = (0..2_000)
+        .map(|i| ((i as f64 / 400.0).exp() - 1.0) as f32)
+        .collect();
+    let weights_f32: Vec<f32> = (0..2_000).map(|i| 1.0 + (i % 7) as f32 * 0.5).collect();
+    let weights_f64: Vec<f64> = weights_f32.iter().map(|&w| f64::from(w)).collect();
+    let base: Vec<(f32, f32)> = values.iter().copied().zip(weights_f32.iter().copied()).collect();
+
+    let expected = crate::quantization::greedy_cuts_from_weighted_values_with_tail(&base, 255, 0.2);
+    assert!(expected.len() <= 254);
+    assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));
+
+    // Direct f64-count invariance at 100.0 and 0.001 (avoids f32 multiplication
+    // perturbing relative weight ratios by ~1 ULP before the cutter sees them).
+    for scale in [100.0_f64, 0.001_f64] {
+        let scaled_counts: Vec<f64> = weights_f64.iter().map(|&w| w * scale).collect();
+        let got = crate::quantization::greedy_cuts_from_distinct_values_with_tail(
+            &values,
+            &scaled_counts,
+            255,
+            values.len(),
+            0.2,
+        );
+        assert_eq!(got, expected, "f64 scale {scale} changed tail-aware cuts");
+    }
+
+    // f32 API invariance for scales that preserve f32 weight ratios.
+    for scale in [100.0_f32, 1.0_f32 / 1024.0_f32] {
+        let scaled: Vec<(f32, f32)> = base.iter().map(|&(x, w)| (x, w * scale)).collect();
+        let got =
+            crate::quantization::greedy_cuts_from_weighted_values_with_tail(&scaled, 255, 0.2);
+        assert_eq!(got, expected, "f32 scale {scale} changed tail-aware cuts");
+    }
+
+    // Uniform weight 0.001_f32 is also exact across all rows.
+    let uniform_base: Vec<(f32, f32)> = values.iter().map(|&x| (x, 1.0_f32)).collect();
+    let uniform_expected =
+        crate::quantization::greedy_cuts_from_weighted_values_with_tail(&uniform_base, 255, 0.2);
+    let uniform_scaled: Vec<(f32, f32)> = values.iter().map(|&x| (x, 0.001_f32)).collect();
+    assert_eq!(
+        crate::quantization::greedy_cuts_from_weighted_values_with_tail(&uniform_scaled, 255, 0.2),
+        uniform_expected,
+        "uniform 0.001_f32 scale changed tail-aware cuts"
+    );
+}
+
+#[test]
+fn validate_tail_bin_fraction_rejects_out_of_range_and_non_finite() {
+    for valid in [0.0_f32, 0.1, 0.2, 0.5] {
+        assert!(crate::quantization::validate_tail_bin_fraction(valid).is_ok());
+    }
+    for invalid in [-0.01_f32, 0.51, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(
+            crate::quantization::validate_tail_bin_fraction(invalid).is_err(),
+            "expected {invalid} to be rejected"
+        );
+    }
+    let err = prepare_training_matrices_from_dense_values(
+        &[0.1, 0.2, 0.3, 0.4],
+        4,
+        1,
+        &[0.0, 1.0, 0.0, 1.0],
+        None,
+        None,
+        None,
+        ContinuousBinningStrategy::Quantile,
+        256,
+        None,
+        0.6,
+        false,
+        BinnedLayout::ColumnMajor,
+        None,
+    )
+    .expect_err("invalid tail_bin_fraction must fail before binning");
+    assert!(err.to_string().contains("tail_bin_fraction"), "{err}");
 }

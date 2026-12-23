@@ -54,6 +54,15 @@ fn validate_continuous_binning_max_bins(max_bins: usize) -> Result<(), EngineErr
     Ok(())
 }
 
+pub(crate) fn validate_tail_bin_fraction(tail_bin_fraction: f32) -> Result<(), EngineError> {
+    if !tail_bin_fraction.is_finite() || !(0.0..=0.5).contains(&tail_bin_fraction) {
+        return Err(EngineError::InvalidConfig(format!(
+            "tail_bin_fraction must be a finite value in [0.0, 0.5]; received {tail_bin_fraction}"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether the given max_bins requires u16 bin storage.
 /// u8 storage holds data bins `0..=254` plus the missing bin 255, i.e. up to
 /// 256 total bins; anything larger needs u16 storage.
@@ -438,10 +447,12 @@ fn midpoint_cut(lower: f32, upper: f32) -> f32 {
 /// binds, because a bin always holds at least one row, so it is dropped
 /// here: that keeps unweighted results identical to LightGBM while making
 /// weighted cuts invariant to rescaling the weights.
-fn greedy_cuts_from_distinct_values(
+pub(crate) fn greedy_cuts_from_distinct_values_with_tail(
     distinct_values: &[f32],
     counts: &[f64],
     data_bin_count: usize,
+    row_count: usize,
+    tail_bin_fraction: f32,
 ) -> Vec<f32> {
     debug_assert_eq!(distinct_values.len(), counts.len());
     let distinct_count = distinct_values.len();
@@ -453,6 +464,99 @@ fn greedy_cuts_from_distinct_values(
             .windows(2)
             .map(|pair| midpoint_cut(pair[0], pair[1]))
             .collect();
+    }
+
+    if tail_bin_fraction > 0.0 && data_bin_count >= 16 && row_count >= 100 {
+        let total: f64 = counts.iter().sum();
+        if total > 0.0 {
+            let per_side_frac = f64::from(tail_bin_fraction) * 0.5;
+            let tail_bins = ((data_bin_count as f64) * per_side_frac)
+                .floor()
+                .clamp(1.0, (data_bin_count / 4) as f64) as usize;
+            let tail_mass = total * 0.02;
+
+            let mut lo_end = 0usize;
+            let mut lo_cnt = 0.0_f64;
+            while lo_end < distinct_count - 1 && lo_cnt < tail_mass {
+                lo_cnt += counts[lo_end];
+                lo_end += 1;
+            }
+
+            let mut hi_start = distinct_count;
+            let mut hi_cnt = 0.0_f64;
+            while hi_start > lo_end + 1 && hi_cnt < tail_mass {
+                hi_start -= 1;
+                hi_cnt += counts[hi_start];
+            }
+
+            let use_lo = lo_end >= 2 && lo_end < distinct_count - 1 && lo_cnt > 0.0;
+            let use_hi = hi_start > if use_lo { lo_end } else { 0 }
+                && (distinct_count - hi_start) >= 2
+                && hi_cnt > 0.0;
+
+            if use_lo || use_hi {
+                let mid_start = if use_lo { lo_end } else { 0 };
+                let mid_end = if use_hi { hi_start } else { distinct_count };
+                if mid_end > mid_start {
+                    let lo_budget = if use_lo { tail_bins.min(lo_end) } else { 0 };
+                    let hi_budget = if use_hi {
+                        tail_bins.min(distinct_count - hi_start)
+                    } else {
+                        0
+                    };
+                    let mid_budget = data_bin_count.saturating_sub(lo_budget + hi_budget);
+                    let mid_cnt = total
+                        - (if use_lo { lo_cnt } else { 0.0 })
+                        - (if use_hi { hi_cnt } else { 0.0 });
+                    if mid_budget >= 2 && mid_cnt > 0.0 {
+                        let mut cuts = Vec::with_capacity(data_bin_count - 1);
+                        let push_cut = |cuts: &mut Vec<f32>, val: f32| {
+                            if cuts.last().is_none_or(|&prev| prev < val) {
+                                cuts.push(val);
+                            }
+                        };
+                        if use_lo {
+                            for cut in greedy_cuts_from_distinct_values(
+                                &distinct_values[..lo_end],
+                                &counts[..lo_end],
+                                lo_budget,
+                            ) {
+                                push_cut(&mut cuts, cut);
+                            }
+                            push_cut(
+                                &mut cuts,
+                                midpoint_cut(distinct_values[lo_end - 1], distinct_values[lo_end]),
+                            );
+                        }
+                        for cut in greedy_cuts_from_distinct_values(
+                            &distinct_values[mid_start..mid_end],
+                            &counts[mid_start..mid_end],
+                            mid_budget,
+                        ) {
+                            push_cut(&mut cuts, cut);
+                        }
+                        if use_hi {
+                            push_cut(
+                                &mut cuts,
+                                midpoint_cut(
+                                    distinct_values[hi_start - 1],
+                                    distinct_values[hi_start],
+                                ),
+                            );
+                            for cut in greedy_cuts_from_distinct_values(
+                                &distinct_values[hi_start..],
+                                &counts[hi_start..],
+                                hi_budget,
+                            ) {
+                                push_cut(&mut cuts, cut);
+                            }
+                        }
+                        debug_assert!(cuts.len() < data_bin_count);
+                        return cuts;
+                    }
+                }
+            }
+        }
     }
 
     let max_bin = data_bin_count;
@@ -497,17 +601,41 @@ fn greedy_cuts_from_distinct_values(
     cuts
 }
 
+fn greedy_cuts_from_distinct_values(
+    distinct_values: &[f32],
+    counts: &[f64],
+    data_bin_count: usize,
+) -> Vec<f32> {
+    greedy_cuts_from_distinct_values_with_tail(distinct_values, counts, data_bin_count, 0, 0.0)
+}
+
 /// Greedy cut points for one unweighted feature column (sorted, NaN-free).
 ///
 /// `data_bin_count` has the same meaning as in
 /// [`quantile_cuts_from_sorted_values`].
+#[cfg(test)]
 pub(crate) fn greedy_cuts_from_sorted_values(
     sorted_values: &[f32],
     data_bin_count: usize,
 ) -> Vec<f32> {
+    greedy_cuts_from_sorted_values_with_tail(sorted_values, data_bin_count, 0.0)
+}
+
+/// Tail-aware counterpart of [`greedy_cuts_from_sorted_values`].
+pub(crate) fn greedy_cuts_from_sorted_values_with_tail(
+    sorted_values: &[f32],
+    data_bin_count: usize,
+    tail_bin_fraction: f32,
+) -> Vec<f32> {
     let (distinct_values, counts) =
         distinct_values_and_counts(sorted_values.iter().map(|value| (*value, 1.0)));
-    greedy_cuts_from_distinct_values(&distinct_values, &counts, data_bin_count)
+    greedy_cuts_from_distinct_values_with_tail(
+        &distinct_values,
+        &counts,
+        data_bin_count,
+        sorted_values.len(),
+        tail_bin_fraction,
+    )
 }
 
 /// Weighted counterpart of [`greedy_cuts_from_sorted_values`]. Rows must
@@ -515,16 +643,32 @@ pub(crate) fn greedy_cuts_from_sorted_values(
 ///
 /// Each distinct value's count is its total weight, so integer weights give
 /// the same cuts as repeating each row that many times.
+#[cfg(test)]
 pub(crate) fn greedy_cuts_from_weighted_values(
     sorted_values: &[(f32, f32)],
     data_bin_count: usize,
+) -> Vec<f32> {
+    greedy_cuts_from_weighted_values_with_tail(sorted_values, data_bin_count, 0.0)
+}
+
+/// Tail-aware counterpart of [`greedy_cuts_from_weighted_values`].
+pub(crate) fn greedy_cuts_from_weighted_values_with_tail(
+    sorted_values: &[(f32, f32)],
+    data_bin_count: usize,
+    tail_bin_fraction: f32,
 ) -> Vec<f32> {
     let (distinct_values, counts) = distinct_values_and_counts(
         sorted_values
             .iter()
             .map(|(value, weight)| (*value, f64::from(*weight))),
     );
-    greedy_cuts_from_distinct_values(&distinct_values, &counts, data_bin_count)
+    greedy_cuts_from_distinct_values_with_tail(
+        &distinct_values,
+        &counts,
+        data_bin_count,
+        sorted_values.len(),
+        tail_bin_fraction,
+    )
 }
 
 /// One candidate bin in [`greedy_log_sum_cuts_from_distinct_values`]: the
@@ -740,6 +884,7 @@ pub(crate) fn derive_dense_feature_quantile_cuts(
     max_bins: usize,
     sketch_max_rows: Option<usize>,
     sample_weights: Option<&[f32]>,
+    tail_bin_fraction: f32,
 ) -> (Vec<Vec<f32>>, Vec<String>) {
     // One slot of `max_bins` belongs to the missing-value sentinel, so quantile
     // selection may only address `max_bins - 1` data bins. Passing the full
@@ -767,7 +912,11 @@ pub(crate) fn derive_dense_feature_quantile_cuts(
             column.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
             match border_method {
                 QuantileBorderMethod::Greedy => {
-                    greedy_cuts_from_weighted_values(&column, data_bin_count)
+                    greedy_cuts_from_weighted_values_with_tail(
+                        &column,
+                        data_bin_count,
+                        tail_bin_fraction,
+                    )
                 }
                 QuantileBorderMethod::EqualFrequency => {
                     quantile_cuts_from_weighted_values(&column, data_bin_count)
@@ -792,7 +941,11 @@ pub(crate) fn derive_dense_feature_quantile_cuts(
             column.sort_unstable_by(f32::total_cmp);
             match border_method {
                 QuantileBorderMethod::Greedy => {
-                    greedy_cuts_from_sorted_values(&column, data_bin_count)
+                    greedy_cuts_from_sorted_values_with_tail(
+                        &column,
+                        data_bin_count,
+                        tail_bin_fraction,
+                    )
                 }
                 QuantileBorderMethod::EqualFrequency => {
                     quantile_cuts_from_sorted_values(&column, data_bin_count)
@@ -1678,11 +1831,13 @@ pub(crate) fn prepare_training_matrices_from_dense_values(
     strategy: ContinuousBinningStrategy,
     max_bins: usize,
     quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
     need_dense_values: bool,
     binned_layout: BinnedLayout,
     init_feature_quantile_cuts: Option<&[Vec<f32>]>,
 ) -> Result<PreparedTrainingMatrices, EngineError> {
     validate_continuous_binning_max_bins(max_bins)?;
+    validate_tail_bin_fraction(tail_bin_fraction)?;
     if quantile_sketch_max_rows == Some(0) {
         return Err(EngineError::ContractViolation(
             "quantile_sketch_max_rows must be greater than 0 when set".to_string(),
@@ -1794,6 +1949,7 @@ pub(crate) fn prepare_training_matrices_from_dense_values(
                         max_bins,
                         quantile_sketch_max_rows,
                         sample_weights.as_deref(),
+                        tail_bin_fraction,
                     )
                 };
                 ContinuousBinningMetadataInternal {
