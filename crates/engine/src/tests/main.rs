@@ -11209,13 +11209,20 @@ fn grn_strength_is_validated() {
 
 #[test]
 fn era_split_validation_and_bucketing() {
-    use alloygbm_core::{EraSplitConfig, EraSplitMode, FactorNeutralizationConfig, NeutralizationKind};
+    use alloygbm_core::{
+        DroConfig, EraSplitConfig, EraSplitMode, FactorNeutralizationConfig, LeafSolverKind,
+        NeutralizationKind,
+    };
 
     // build_era_buckets sorts chronologically and maps to 0..num_buckets.
     let (buckets, num_buckets) =
         crate::trainer::build_era_buckets(&[30, 10, 20, 10, 40], 2).expect("buckets");
     assert_eq!(num_buckets, 2);
     assert_eq!(buckets, vec![1, 0, 0, 0, 1]);
+    let (single_buckets, single_num) =
+        crate::trainer::build_era_buckets(&[30, 10, 20, 10, 40], 1).expect("single bucket");
+    assert_eq!(single_num, 1);
+    assert_eq!(single_buckets, vec![0, 0, 0, 0, 0]);
     assert!(crate::trainer::build_era_buckets(&[], 4).is_err());
 
     // Invalid config bounds and incompatible modes are rejected.
@@ -11283,9 +11290,32 @@ fn era_split_validation_and_bucketing() {
             era_split_config: Some(active(EraSplitMode::Mean)),
             ..TrainParams::default()
         },
+        TrainParams {
+            leaf_solver: LeafSolverKind::Dro,
+            dro_config: Some(DroConfig {
+                radius: 0.05,
+                ..DroConfig::default()
+            }),
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        },
     ] {
         assert!(Trainer::new(bad).is_err());
     }
+
+    // DRO with radius == 0.0 is equivalent to standard leaves and remains valid.
+    assert!(
+        Trainer::new(TrainParams {
+            leaf_solver: LeafSolverKind::Dro,
+            dro_config: Some(DroConfig {
+                radius: 0.0,
+                ..DroConfig::default()
+            }),
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        })
+        .is_ok()
+    );
 
     // Active era_split_mode requires eras or time_index.
     let mut dataset = sample_dataset();

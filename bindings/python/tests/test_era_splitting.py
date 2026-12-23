@@ -96,7 +96,11 @@ def test_classifier_binary_and_multiclass(mode: str) -> None:
 def test_ranker_with_shuffled_groups_and_eras(mode: str) -> None:
     X, _, _, _, y_rank, eras, group = _make_panel(seed=2)
     rng = np.random.default_rng(99)
-    perm = rng.permutation(len(X))
+    # Shuffle query-group order while preserving within-group row order,
+    # since rank:ndcg breaks tied initial scores by within-group position
+    # even when era_split_mode="none".
+    grp_order = rng.permutation(np.unique(group))
+    perm = np.concatenate([np.where(group == g)[0] for g in grp_order])
     extra = {"era_split_beta": -1.0} if mode == "boltzmann" else {}
 
     r_sorted = GBMRanker(
@@ -114,12 +118,17 @@ def test_ranker_with_shuffled_groups_and_eras(mode: str) -> None:
     r_perm = clone(r_sorted)
     r_perm.fit(X[perm], y_rank[perm], group=group[perm], eras=eras[perm])
 
-    preds = r_perm.predict(X)
-    assert preds.shape == (len(X),)
-    assert np.all(np.isfinite(preds))
+    preds_sorted = r_sorted.predict(X)
+    preds_perm = r_perm.predict(X)
+    assert preds_perm.shape == (len(X),)
+    assert np.all(np.isfinite(preds_perm))
+    np.testing.assert_allclose(preds_sorted, preds_perm, rtol=1e-5, atol=1e-5)
+    assert r_sorted.artifact_bytes == r_perm.artifact_bytes
 
 
 def test_auto_rounds_holdout_with_eras() -> None:
+    from alloygbm._regressor import _auto_rounds
+
     X, y_reg, _, _, _, eras, _ = _make_panel(seed=4, n_eras=12, rows_per_era=25)
     model = GBMRegressor(
         n_estimators="auto",
@@ -132,6 +141,12 @@ def test_auto_rounds_holdout_with_eras() -> None:
     model.fit(X, y_reg, eras=eras)
     assert model.rounds_completed_ >= 1
     assert np.all(np.isfinite(model.predict(X)))
+    assert model.auto_rounds_["mode"] == "holdout"
+    assert model.auto_rounds_["holdout_split"] == "latest_periods"
+    _, expected_valid = _auto_rounds.time_holdout_split(
+        eras, _auto_rounds.AUTO_VALIDATION_FRACTION
+    )
+    assert model.auto_rounds_["validation_rows"] == len(expected_valid)
 
 
 def test_determinism_repeats_and_n_jobs() -> None:
@@ -299,18 +314,24 @@ def test_validation_errors() -> None:
         with pytest.raises(ValueError):
             GBMRegressor(n_estimators=2, **bad_kwargs).fit(X, y_reg, eras=eras)
 
-    # Invalid eras shapes/dtypes
+    # Invalid eras shapes/dtypes (including mixed bool+int sequences)
     for bad_eras in (
         eras.reshape(-1, 1),
         eras[:-1],
         eras.astype(np.float32),
         np.zeros(len(X), dtype=bool),
         [True] * len(X),
+        [1] * (len(X) - 1) + [True],
+        tuple([0] * (len(X) - 1) + [False]),
     ):
         with pytest.raises(ValueError):
             GBMRegressor(n_estimators=2, era_split_mode="mean").fit(
                 X, y_reg, eras=bad_eras
             )
+    with pytest.raises(ValueError, match="boolean"):
+        GBMRegressor._validate_eras([1, True], 2)
+    with pytest.raises(ValueError, match="boolean"):
+        GBMRegressor._validate_eras((0, False, 1), 3)
 
     # Incompatible modes
     with pytest.raises(ValueError, match="linear"):
@@ -325,6 +346,21 @@ def test_validation_errors() -> None:
         GBMRegressor(n_estimators=2, era_split_mode="mean", quantized_grad=True).fit(
             X, y_reg, eras=eras
         )
+    with pytest.raises(ValueError, match="dro"):
+        GBMRegressor(
+            n_estimators=2,
+            era_split_mode="mean",
+            leaf_solver="dro",
+            dro_radius=0.05,
+        ).fit(X, y_reg, eras=eras)
+    exposures = np.ones((len(X), 1), dtype=np.float32)
+    with pytest.raises(ValueError, match="split_penalty"):
+        GBMRegressor(
+            n_estimators=2,
+            era_split_mode="mean",
+            neutralization="split_penalty",
+            factor_penalty=0.5,
+        ).fit(X, y_reg, eras=eras, factor_exposures=exposures)
     with pytest.raises(ValueError, match="vector_leaves"):
         GBMClassifier(
             n_estimators=2,
@@ -348,3 +384,47 @@ def test_validation_errors() -> None:
         era_split_mode="directional",
     ).fit(X, y_multi, group=group, eras=eras)
     assert ind.predict(X).shape == y_multi.shape
+
+
+def test_tree_growth_leaf_single_bucket_and_dro_zero() -> None:
+    X, y_reg, _, _, _, eras, _ = _make_panel(seed=8)
+
+    leaf_model = GBMRegressor(
+        n_estimators=5,
+        max_depth=3,
+        max_leaves=8,
+        tree_growth="leaf",
+        seed=4,
+        deterministic=True,
+        era_split_mode="directional_gain",
+        era_split_buckets=4,
+    ).fit(X, y_reg, eras=eras)
+    leaf_preds = leaf_model.predict(X)
+    assert leaf_preds.shape == (len(X),)
+    assert np.all(np.isfinite(leaf_preds))
+
+    one_bucket = GBMRegressor(
+        n_estimators=4,
+        max_depth=3,
+        seed=4,
+        deterministic=True,
+        era_split_mode="mean",
+        era_split_buckets=1,
+        era_split_min_eras=1,
+    ).fit(X, y_reg, eras=eras)
+    one_preds = one_bucket.predict(X)
+    assert one_preds.shape == (len(X),)
+    assert np.all(np.isfinite(one_preds))
+
+    dro_zero = GBMRegressor(
+        n_estimators=4,
+        max_depth=3,
+        seed=4,
+        deterministic=True,
+        era_split_mode="mean",
+        leaf_solver="dro",
+        dro_radius=0.0,
+    ).fit(X, y_reg, eras=eras)
+    dro_preds = dro_zero.predict(X)
+    assert dro_preds.shape == (len(X),)
+    assert np.all(np.isfinite(dro_preds))

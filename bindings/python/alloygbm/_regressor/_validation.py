@@ -837,6 +837,12 @@ class _ValidationMixin:
 
         if isinstance(eras, (str, bytes)):
             raise ValueError("eras must be a 1D integer array-like")
+        if not isinstance(eras, np.ndarray) and isinstance(eras, Sequence):
+            for i, value in enumerate(eras):
+                if isinstance(value, (bool, np.bool_)):
+                    raise ValueError(
+                        f"eras[{i}] must be an integer, not boolean {value!r}"
+                    )
         try:
             arr = np.asarray(eras)
         except (TypeError, ValueError) as exc:

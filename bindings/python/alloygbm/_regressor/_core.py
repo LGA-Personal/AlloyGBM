@@ -2029,9 +2029,19 @@ class _GBMEstimatorCore(
         mode = self._auto_rounds_mode(targets, fit_kwargs)
         if mode == _auto_rounds.MODE_HOLDOUT:
             self._check_holdout_inputs(X, targets, fit_kwargs)
-            if eras is not None:
-                self._validate_eras(eras, len(targets))
-            split = self._auto_rounds_split(targets, group, time_index)
+            validated_holdout_eras = (
+                self._validate_eras(eras, len(targets)) if eras is not None else None
+            )
+            holdout_time_index = (
+                time_index
+                if time_index is not None
+                else (
+                    validated_holdout_eras
+                    if self.era_split_mode != "none"
+                    else None
+                )
+            )
+            split = self._auto_rounds_split(targets, group, holdout_time_index)
             if split is not None and not self._split_has_weight_on_both_sides(
                 sample_weight, split
             ):
@@ -2330,6 +2340,10 @@ class _GBMEstimatorCore(
             raise ValueError(
                 "era_split_mode is not supported with quantized gradients"
             )
+        if self.leaf_solver == "dro" and float(self.dro_radius) > 0.0:
+            raise ValueError(
+                "era_split_mode is not supported with leaf_solver='dro' and dro_radius > 0"
+            )
         effective_eras = (
             validated_eras if validated_eras is not None else validated_time_index
         )
@@ -2477,7 +2491,12 @@ class _GBMEstimatorCore(
             "refit_rounds": rounds,
             "holdout_fit_seconds": holdout_seconds,
             "holdout_split": (
-                "latest_periods" if fit_kwargs["time_index"] is not None else "random"
+                "latest_periods"
+                if (
+                    fit_kwargs["time_index"] is not None
+                    or (self.era_split_mode != "none" and fit_kwargs["eras"] is not None)
+                )
+                else "random"
             ),
         }
         return self

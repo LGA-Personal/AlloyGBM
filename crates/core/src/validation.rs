@@ -200,6 +200,14 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
                 "era_split_mode is not supported with quantized gradients".to_string(),
             ));
         }
+        if params.leaf_solver == LeafSolverKind::Dro
+            && params.dro_config.is_some_and(|c| c.radius > 0.0)
+        {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with leaf_solver='dro' and dro_radius > 0"
+                    .to_string(),
+            ));
+        }
     }
 
     for &c in &params.monotone_constraints {

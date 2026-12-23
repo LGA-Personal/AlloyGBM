@@ -206,8 +206,8 @@ fn score_split_candidate(
         || pool_rc < min_rows
         || pool_lh <= 0.0
         || pool_rh <= 0.0
-        || pool_lh < min_child_hess
-        || pool_rh < min_child_hess
+        || pool_lh <= min_child_hess
+        || pool_rh <= min_child_hess
     {
         return None;
     }
@@ -483,7 +483,9 @@ pub(crate) fn best_split_era_cpu(
         node_c += tot_c[e];
     }
 
-    if node_h <= f64::from(options.min_child_hessian) || node_c < 2 * options.min_rows_per_leaf as u32 {
+    if node_h <= f64::from(options.min_child_hessian)
+        || (node_c as usize) < options.min_rows_per_leaf.saturating_mul(2)
+    {
         return Ok(None);
     }
 
