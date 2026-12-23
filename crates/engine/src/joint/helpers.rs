@@ -307,18 +307,38 @@ fn walk_tree_into_predictions_internal(
 /// and the amplification factor is applied identically to every
 /// output's gradient and hessian.
 ///
-/// Returns `Some(sampled_rows)` when GOSS is active; `None` when
+/// Returns `Some(sampled_rows)` when GOSS or MVS is active; `None` when
 /// `BoostingMode::Standard` or `BoostingMode::Dart` is in effect (the
 /// caller falls back to the existing row_subsample path).
 pub(super) fn select_joint_row_indices_for_round(
     boosting_mode: alloygbm_core::BoostingMode,
     n_rows: usize,
+    row_subsample: f32,
     seed_base: u64,
     round_index: u64,
     grads_per_output: &mut [Vec<GradientPair>],
 ) -> Option<Vec<u32>> {
     use alloygbm_core::BoostingMode as BM;
     match boosting_mode {
+        BM::Mvs { reg } => {
+            debug_assert!(!grads_per_output.is_empty(), "joint MVS requires K >= 1");
+            debug_assert!(
+                grads_per_output.iter().all(|buf| buf.len() == n_rows),
+                "every per-output gradient buffer must have length n_rows"
+            );
+            let mut refs: Vec<&mut [GradientPair]> = grads_per_output
+                .iter_mut()
+                .map(Vec::as_mut_slice)
+                .collect();
+            let selection = crate::sampling::mvs_partition_and_reweight(
+                &mut refs,
+                row_subsample,
+                reg,
+                seed_base,
+                round_index,
+            );
+            Some(selection.selected)
+        }
         BM::Goss {
             top_rate,
             other_rate,

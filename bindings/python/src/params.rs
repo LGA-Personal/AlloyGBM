@@ -222,6 +222,8 @@ pub(crate) fn build_train_params(
 ///   `dart_normalize_type`, `dart_sample_type`.  Fully supported by
 ///   the single-output trainer as of v0.9.0; multiclass softmax + DART
 ///   and DART + warm-start are still rejected (v0.10.x follow-ups).
+/// * `"mvs"` — Minimal Variance Sampling using `row_subsample` and
+///   optional `mvs_reg` (adaptive per-round estimate when `None`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_boosting_mode(
     boosting_mode: &str,
@@ -232,6 +234,7 @@ pub(crate) fn parse_boosting_mode(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
 ) -> PyResult<BoostingMode> {
     match boosting_mode {
         "standard" => Ok(alloygbm_core::BoostingMode::Standard),
@@ -286,8 +289,9 @@ pub(crate) fn parse_boosting_mode(
                 skip_drop,
             })
         }
+        "mvs" => Ok(alloygbm_core::BoostingMode::Mvs { reg: mvs_reg }),
         other => Err(PyValueError::new_err(format!(
-            "boosting_mode must be 'standard', 'goss', or 'dart', got {other:?}"
+            "boosting_mode must be 'standard', 'goss', 'dart', or 'mvs', got {other:?}"
         ))),
     }
 }

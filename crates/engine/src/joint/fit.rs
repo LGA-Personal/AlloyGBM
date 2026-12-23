@@ -577,6 +577,7 @@ fn fit_joint_inner(
             if let Some(rows) = select_joint_row_indices_for_round(
                 params.boosting_mode,
                 n_rows,
+                params.row_subsample,
                 params.seed,
                 global_round as u64,
                 &mut grads_per_output,

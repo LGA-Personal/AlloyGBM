@@ -3183,3 +3183,56 @@ fn joint_dro_radius_zero_omits_dro_metadata() {
         "radius=0 must omit dro_metadata to preserve byte-equivalence with standard"
     );
 }
+
+#[test]
+fn joint_mvs_diverges_from_standard_and_is_deterministic() {
+    use alloygbm_core::BoostingMode;
+
+    let n_rows = 200;
+    let feature_count = 1;
+    let targets_0: Vec<f32> = (0..n_rows)
+        .map(|i| if i < n_rows / 4 { -10.0 } else { 0.05 * (i % 7) as f32 })
+        .collect();
+    let targets_1: Vec<f32> = targets_0.iter().map(|&t| t * 1.5).collect();
+    let bins: Vec<u8> = (0..n_rows).map(|i| (i % 8) as u8).collect();
+    let binned_matrix = BinnedMatrix::new(n_rows, feature_count, 7, bins).expect("bm");
+
+    let run = |mode: BoostingMode, row_subsample: f32| {
+        let params = TrainParams {
+            seed: 19,
+            deterministic: true,
+            max_depth: 2,
+            min_data_in_leaf: 1,
+            lambda_l2: 0.0,
+            row_subsample,
+            boosting_mode: mode,
+            ..TrainParams::default()
+        };
+        fit_joint_multi_output(
+            &params,
+            feature_count,
+            &binned_matrix,
+            &[targets_0.clone(), targets_1.clone()],
+            None,
+            &[JointObjective::SquaredError, JointObjective::SquaredError],
+            3,
+        )
+        .expect("joint fit")
+    };
+
+    let standard = run(BoostingMode::Standard, 0.3);
+    let mvs_a = run(BoostingMode::Mvs { reg: None }, 0.3);
+    let mvs_b = run(BoostingMode::Mvs { reg: None }, 0.3);
+
+    assert!(!mvs_a.model.stumps.is_empty());
+    assert_eq!(mvs_a.model.stumps, mvs_b.model.stumps);
+    let leaf_standard = standard.model.stumps[0]
+        .multi_output_leaf_values
+        .as_ref()
+        .expect("multi-output leaf");
+    let leaf_mvs = mvs_a.model.stumps[0]
+        .multi_output_leaf_values
+        .as_ref()
+        .expect("multi-output leaf");
+    assert_ne!(leaf_standard, leaf_mvs);
+}

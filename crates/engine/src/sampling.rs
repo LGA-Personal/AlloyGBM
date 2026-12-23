@@ -198,6 +198,10 @@ pub(crate) fn sampled_row_indices(
 ///   is applied separately in the iteration loop
 ///   (`fit_iterations_with_optional_validation_summary`) before
 ///   gradient computation.  See `crates/engine/src/dart.rs`.
+/// * `BoostingMode::Mvs` — Minimal Variance Sampling (Ibragimov & Gusev,
+///   NeurIPS 2019).  Importance-samples rows using `row_subsample` and
+///   a deterministic log-spaced histogram threshold solver, reweighting
+///   selected gradients/hessians in place by `1 / p`.
 ///
 /// Returns the sorted selected and excluded row partitions for this round.
 pub(crate) fn select_row_indices_for_round(
@@ -209,6 +213,11 @@ pub(crate) fn select_row_indices_for_round(
     gradients: &mut [GradientPair],
 ) -> RoundRowSelection {
     match boosting_mode {
+        BoostingMode::Mvs { reg } => {
+            debug_assert_eq!(gradients.len(), row_count);
+            let mut planes = [gradients];
+            mvs_partition_and_reweight(&mut planes, row_subsample, reg, seed_base, round_index)
+        }
         BoostingMode::Goss {
             top_rate,
             other_rate,
@@ -301,6 +310,23 @@ pub(crate) fn select_row_indices_for_round_multiclass(
     class_gradient_buffers: &mut [Vec<GradientPair>],
 ) -> RoundRowSelection {
     match boosting_mode {
+        BoostingMode::Mvs { reg } => {
+            assert!(
+                !class_gradient_buffers.is_empty(),
+                "multiclass MVS requires at least one class gradient buffer"
+            );
+            debug_assert!(
+                class_gradient_buffers
+                    .iter()
+                    .all(|buf| buf.len() == row_count),
+                "every class gradient buffer must have length row_count"
+            );
+            let mut refs: Vec<&mut [GradientPair]> = class_gradient_buffers
+                .iter_mut()
+                .map(Vec::as_mut_slice)
+                .collect();
+            mvs_partition_and_reweight(&mut refs, row_subsample, reg, seed_base, round_index)
+        }
         BoostingMode::Goss {
             top_rate,
             other_rate,
@@ -537,6 +563,215 @@ pub(crate) fn goss_sample_indices(
         round_index,
     );
     (selection.top, selection.other, selection.amplification)
+}
+
+const MVS_HIST_BINS: usize = 1024;
+const MVS_PROB_FLOOR_RATIO: f64 = 1e-4;
+
+/// Deterministic Minimal Variance Sampling (Ibragimov & Gusev, NeurIPS 2019).
+///
+/// Assigns each row an importance weight `w_i = sqrt(sum_k (g_{i,k}^2 + lambda * h_{i,k}^2))`,
+/// solves the sampling threshold `mu` via a deterministic 1024-bin log-spaced
+/// histogram and 60-iteration bisection so `E[|selected|] ~= row_subsample * n`,
+/// draws each row independently using a stateless `mixed_hash` Bernoulli sample,
+/// and rescales selected gradients and hessians in place by `1 / p` in `f64`
+/// for unbiasedness. All passes are strictly sequential for thread-count
+/// determinism.
+pub(crate) fn mvs_partition_and_reweight(
+    planes: &mut [&mut [GradientPair]],
+    row_subsample: f32,
+    reg: Option<f32>,
+    seed_base: u64,
+    round_index: u64,
+) -> RoundRowSelection {
+    assert!(!planes.is_empty(), "MVS requires at least one gradient plane");
+    let n = planes[0].len();
+    debug_assert!(
+        planes.iter().all(|plane| plane.len() == n),
+        "every gradient plane must share length n"
+    );
+    if n == 0 {
+        return RoundRowSelection {
+            selected: Vec::new(),
+            excluded: Vec::new(),
+        };
+    }
+
+    if row_subsample >= 1.0 {
+        let all_active = (0..n).all(|i| planes.iter().any(|plane| plane[i].hess > 0.0));
+        if all_active {
+            return RoundRowSelection {
+                selected: (0..n as u32).collect(),
+                excluded: Vec::new(),
+            };
+        }
+        let mut selected = Vec::with_capacity(n);
+        let mut excluded = Vec::new();
+        for i in 0..n {
+            if planes.iter().any(|plane| plane[i].hess > 0.0) {
+                selected.push(i as u32);
+            } else {
+                excluded.push(i as u32);
+            }
+        }
+        return RoundRowSelection { selected, excluded };
+    }
+
+    if row_subsample <= 0.0 || !row_subsample.is_finite() {
+        return RoundRowSelection {
+            selected: (0..n as u32).collect(),
+            excluded: Vec::new(),
+        };
+    }
+
+    let f = f64::from(row_subsample);
+    let p_floor = MVS_PROB_FLOOR_RATIO * f;
+
+    // Sequential pass 1: global gradient/hessian squared sums for adaptive lambda.
+    let mut sum_g2 = 0.0_f64;
+    let mut sum_h2 = 0.0_f64;
+    for plane in planes.iter() {
+        for pair in plane.iter() {
+            let g = f64::from(pair.grad);
+            let h = f64::from(pair.hess);
+            sum_g2 += g * g;
+            sum_h2 += h * h;
+        }
+    }
+    if !sum_g2.is_finite() || !sum_h2.is_finite() {
+        return RoundRowSelection {
+            selected: (0..n as u32).collect(),
+            excluded: Vec::new(),
+        };
+    }
+
+    let lambda = match reg {
+        Some(r) => f64::from(r),
+        None => (sum_g2 / sum_h2.max(1e-12)).max(1e-6),
+    };
+
+    // Sequential pass 2: per-row importance weights.
+    let mut weights = vec![0.0_f64; n];
+    let mut w_min_pos = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for (i, w_slot) in weights.iter_mut().enumerate() {
+        let mut sq = 0.0_f64;
+        for plane in planes.iter() {
+            let g = f64::from(plane[i].grad);
+            let h = f64::from(plane[i].hess);
+            sq += g * g + lambda * h * h;
+        }
+        let w = sq.sqrt();
+        *w_slot = w;
+        if w > 0.0 && w < w_min_pos {
+            w_min_pos = w;
+        }
+        if w > w_max {
+            w_max = w;
+        }
+    }
+
+    let mu = if w_max > 1e-30 && w_max.is_finite() {
+        let lo_floor = w_min_pos.max(w_max * 1e-15);
+        let log_min = lo_floor.ln();
+        let raw_log_max = (w_max * (1.0 + 1e-12)).ln();
+        let log_max = if raw_log_max > log_min + 1e-12 {
+            raw_log_max
+        } else {
+            log_min + 1e-12
+        };
+        let inv_log_w = (MVS_HIST_BINS - 1) as f64 / (log_max - log_min);
+        let exp_log_min = log_min.exp();
+
+        let mut hist_cnt = [0_u64; MVS_HIST_BINS + 1];
+        let mut hist_sum = [0.0_f64; MVS_HIST_BINS + 1];
+        for &w in &weights {
+            let b = if w <= exp_log_min {
+                0
+            } else {
+                (1 + ((w.ln() - log_min) * inv_log_w) as isize).clamp(1, MVS_HIST_BINS as isize)
+                    as usize
+            };
+            hist_cnt[b] += 1;
+            hist_sum[b] += w;
+        }
+
+        let log_step = (log_max - log_min) / (MVS_HIST_BINS - 1) as f64;
+        let mut bin_w_rep = [0.0_f64; MVS_HIST_BINS + 1];
+        for (b, rep) in bin_w_rep.iter_mut().enumerate() {
+            *rep = if hist_cnt[b] > 0 {
+                hist_sum[b] / hist_cnt[b] as f64
+            } else if b == 0 {
+                0.0
+            } else {
+                (log_min + (b as f64 - 0.5) * log_step).exp()
+            };
+        }
+
+        let target = f * n as f64;
+        let eval_expected = |cand_mu: f64| -> f64 {
+            let mut total = 0.0_f64;
+            for b in 0..=MVS_HIST_BINS {
+                if hist_cnt[b] > 0 {
+                    total += hist_cnt[b] as f64 * (bin_w_rep[b] / cand_mu).clamp(p_floor, 1.0);
+                }
+            }
+            total
+        };
+
+        let mut lo = 1e-30_f64;
+        let mut hi = w_max / (f - p_floor).max(1e-12);
+        while eval_expected(hi) > target && hi < 1e200 {
+            hi *= 2.0;
+        }
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if eval_expected(mid) > target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(0.5 * (lo + hi))
+    } else {
+        None
+    };
+
+    // Sequential pass 3: stateless Bernoulli draw + unbiased 1/p reweighting.
+    let round_seed = round_seed_for(seed_base, round_index) ^ 0x4D56_5331_9E37_79B9_u64;
+    let est_selected = ((f * n as f64).ceil() as usize).min(n);
+    let mut selected = Vec::with_capacity(est_selected);
+    let mut excluded = Vec::with_capacity(n.saturating_sub(est_selected));
+    for (i, &w) in weights.iter().enumerate() {
+        let h = mixed_hash(round_seed ^ (i as u64).wrapping_mul(0xD6E8_FD50_89A4_7A4D));
+        let u = ((h >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
+        let p = match mu {
+            Some(m) if m > 0.0 => (w / m).clamp(p_floor, 1.0),
+            Some(_) => 1.0,
+            None => f,
+        };
+        if u < p {
+            selected.push(i as u32);
+            if p < 1.0 {
+                let inv_p = 1.0 / p;
+                for plane in planes.iter_mut() {
+                    plane[i].grad = (f64::from(plane[i].grad) * inv_p) as f32;
+                    plane[i].hess = (f64::from(plane[i].hess) * inv_p) as f32;
+                }
+            }
+        } else {
+            excluded.push(i as u32);
+        }
+    }
+
+    if selected.is_empty() {
+        return RoundRowSelection {
+            selected: (0..n as u32).collect(),
+            excluded: Vec::new(),
+        };
+    }
+
+    RoundRowSelection { selected, excluded }
 }
 
 #[cfg(test)]

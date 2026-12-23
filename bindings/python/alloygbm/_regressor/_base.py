@@ -29,9 +29,10 @@ _MIN_CONTINUOUS_QUANTIZED_BINS = 3
 _VALID_CONTINUOUS_BINNING_STRATEGIES = {"linear", "rank", "quantile"}
 # Per-round boosting strategies.  "standard" is the default v0.7.5
 # behaviour, "goss" (v0.8.0+) is LightGBM-style gradient-based one-side
-# sampling, "dart" (v0.9.0+) is Dropouts-meet-MART.  See
-# crates/core/src/lib.rs::BoostingMode.
-_VALID_BOOSTING_MODES = {"standard", "goss", "dart"}
+# sampling, "dart" (v0.9.0+) is Dropouts-meet-MART, "mvs" is Minimal
+# Variance Sampling (Ibragimov & Gusev, NeurIPS 2019).  See
+# crates/core/src/config.rs::BoostingMode.
+_VALID_BOOSTING_MODES = {"standard", "goss", "dart", "mvs"}
 _LINEAR_TAIL_RANK_ENV_VAR = "ALLOYGBM_EXPERIMENT_LINEAR_TAIL_RANK"
 _LINEAR_TAIL_CORE_SPAN_RATIO_ENV_VAR = "ALLOYGBM_EXPERIMENT_LINEAR_TAIL_CORE_SPAN_RATIO"
 _DEFAULT_LINEAR_TAIL_CORE_SPAN_RATIO_THRESHOLD = 0.10

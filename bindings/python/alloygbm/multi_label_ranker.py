@@ -30,7 +30,7 @@ from .ranker import (
     DEFAULT_LAMBDARANK_TRUNCATION_LEVEL,
     GBMRanker,
 )
-from ._regressor._core import _validate_n_jobs
+from ._regressor._core import _validate_mvs_reg, _validate_n_jobs
 from ._regressor._quantization import _QuantizationMixin
 from ._regressor._shap import _ShapMixin
 
@@ -458,7 +458,7 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         # the requested columns before the trainer sees them.
         "categorical_feature_indices",
         "max_cat_threshold",
-        # v0.10.3: joint boosting modes — GOSS, DART.
+        # v0.10.3: joint boosting modes — GOSS, DART; MVS.
         "boosting_mode",
         "goss_top_rate",
         "goss_other_rate",
@@ -467,6 +467,7 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         "dart_normalize_type",
         "dart_sample_type",
         "dart_skip_drop",
+        "mvs_reg",
         # v0.10.4: MorphBoost on joint trainer. `training_mode="morph"`
         # activates the MorphBoost split-gain blend + LR schedule + leaf
         # shrinkage + depth penalty. Other values ("auto", "manual") are
@@ -954,6 +955,7 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
                 if str(kw.get("boosting_mode", "standard")) == "dart"
                 else None
             ),
+            mvs_reg=_validate_mvs_reg(kw.get("mvs_reg")),
             # v0.10.3: joint warm-start.
             init_artifact_bytes=init_artifact,
             init_baselines=init_baselines,
