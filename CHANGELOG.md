@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Performance
+
+- **Safe-Rust QuickScorer CPU evaluator** (`crates/predictor`): accelerates batch `predict` / `predict_proba` (including multiclass dense paths) on eligible scalar ensembles with a feature-outer L1-tiled bitmask scan (`unsafe_code = "forbid"`, zero new dependencies). Caches are built lazily via `OnceLock` on the first batch of at least 32 rows to avoid load-time overhead for single-row, SHAP, or leaf-index callers. Delivers ~1.6–1.7x end-to-end batch speedups with bit-exact parity (`max_abs_diff = 0.0`).
+
 ### Added
 
 - Optional fit-time `time_limit` for regression and classification. A monotonic budget includes Python/native preparation and automatic-round phases; native training stops at complete-round boundaries and reports `TimeBudgetReached`. `None` preserves unrestricted model bytes.

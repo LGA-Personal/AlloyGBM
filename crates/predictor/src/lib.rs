@@ -14,6 +14,7 @@ use quickscorer::{MIN_QUICKSCORER_ROWS, QuickScorerEnsemble, eval_dense_multicla
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::sync::OnceLock;
 
 const PARALLEL_PREDICT_MIN_ROWS: usize = 256;
 const PARALLEL_PREDICT_MIN_WORK_ITEMS: usize = 16_384;
@@ -241,7 +242,7 @@ impl PostTransformKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Predictor {
     pub metadata: ModelMetadata,
     pub categorical_state: Option<CategoricalStatePayloadV1>,
@@ -254,11 +255,30 @@ pub struct Predictor {
     num_classes: Option<usize>,
     baseline_predictions: Option<Vec<f32>>,
     class_trees: Option<Vec<Vec<PredictorTree>>>,
-    /// Derived runtime caches; excluded from `PartialEq` because they contain
-    /// `f32::NAN` sentinel thresholds.
-    quickscorer: Option<QuickScorerEnsemble>,
-    class_quickscorers: Option<Vec<QuickScorerEnsemble>>,
+    /// Derived runtime caches populated lazily on the first batch of at least
+    /// `MIN_QUICKSCORER_ROWS` rows; excluded from `PartialEq` because they
+    /// contain `f32::NAN` sentinel thresholds.
+    quickscorer: OnceLock<Option<QuickScorerEnsemble>>,
+    class_quickscorers: OnceLock<Option<Vec<QuickScorerEnsemble>>>,
     post_transform: PostTransformKind,
+}
+
+impl Clone for Predictor {
+    fn clone(&self) -> Self {
+        Self {
+            metadata: self.metadata.clone(),
+            categorical_state: self.categorical_state.clone(),
+            baseline_prediction: self.baseline_prediction,
+            trees: self.trees.clone(),
+            use_float_thresholds: self.use_float_thresholds,
+            num_classes: self.num_classes,
+            baseline_predictions: self.baseline_predictions.clone(),
+            class_trees: self.class_trees.clone(),
+            quickscorer: OnceLock::new(),
+            class_quickscorers: OnceLock::new(),
+            post_transform: self.post_transform,
+        }
+    }
 }
 
 impl PartialEq for Predictor {
@@ -581,21 +601,38 @@ fn build_class_quickscorers(
 }
 
 impl Predictor {
-    fn rebuild_quickscorers(&mut self) {
-        let feature_count = self.metadata.feature_names.len();
-        if let Some(class_trees) = &self.class_trees {
-            self.quickscorer = None;
-            self.class_quickscorers =
-                build_class_quickscorers(class_trees, feature_count, self.use_float_thresholds);
-        } else {
-            self.quickscorer = QuickScorerEnsemble::try_build(
-                &self.trees,
-                feature_count,
-                self.use_float_thresholds,
-            )
-            .filter(QuickScorerEnsemble::all_single_word);
-            self.class_quickscorers = None;
-        }
+    fn reset_quickscorers(&mut self) {
+        self.quickscorer = OnceLock::new();
+        self.class_quickscorers = OnceLock::new();
+    }
+
+    fn get_or_init_quickscorer(&self) -> Option<&QuickScorerEnsemble> {
+        self.quickscorer
+            .get_or_init(|| {
+                if self.class_trees.is_some() {
+                    return None;
+                }
+                QuickScorerEnsemble::try_build(
+                    &self.trees,
+                    self.metadata.feature_names.len(),
+                    self.use_float_thresholds,
+                )
+                .filter(QuickScorerEnsemble::all_single_word)
+            })
+            .as_ref()
+    }
+
+    fn get_or_init_class_quickscorers(&self) -> Option<&[QuickScorerEnsemble]> {
+        self.class_quickscorers
+            .get_or_init(|| {
+                let class_trees = self.class_trees.as_deref()?;
+                build_class_quickscorers(
+                    class_trees,
+                    self.metadata.feature_names.len(),
+                    self.use_float_thresholds,
+                )
+            })
+            .as_deref()
     }
 
     pub fn new(metadata: ModelMetadata) -> Self {
@@ -609,8 +646,8 @@ impl Predictor {
             num_classes: None,
             baseline_predictions: None,
             class_trees: None,
-            quickscorer: None,
-            class_quickscorers: None,
+            quickscorer: OnceLock::new(),
+            class_quickscorers: OnceLock::new(),
             post_transform,
         }
     }
@@ -772,9 +809,6 @@ impl Predictor {
                 class_trees.push(trees);
             }
 
-            let class_quickscorers =
-                build_class_quickscorers(&class_trees, metadata_feature_count, false);
-
             return Ok(Self {
                 metadata,
                 categorical_state,
@@ -784,8 +818,8 @@ impl Predictor {
                 num_classes: Some(num_classes),
                 baseline_predictions: Some(baselines),
                 class_trees: Some(class_trees),
-                quickscorer: None,
-                class_quickscorers,
+                quickscorer: OnceLock::new(),
+                class_quickscorers: OnceLock::new(),
                 post_transform,
             });
         }
@@ -889,9 +923,6 @@ impl Predictor {
         }
         finalize_predictor_trees(&mut trees, metadata_feature_count)?;
 
-        let quickscorer = QuickScorerEnsemble::try_build(&trees, metadata_feature_count, false)
-            .filter(QuickScorerEnsemble::all_single_word);
-
         Ok(Self {
             metadata,
             categorical_state,
@@ -901,8 +932,8 @@ impl Predictor {
             num_classes: None,
             baseline_predictions: None,
             class_trees: None,
-            quickscorer,
-            class_quickscorers: None,
+            quickscorer: OnceLock::new(),
+            class_quickscorers: OnceLock::new(),
             post_transform,
         })
     }
@@ -958,7 +989,7 @@ impl Predictor {
             }
         }
         self.use_float_thresholds = true;
-        self.rebuild_quickscorers();
+        self.reset_quickscorers();
         Ok(())
     }
 
@@ -1003,7 +1034,7 @@ impl Predictor {
             }
         }
         self.use_float_thresholds = true;
-        self.rebuild_quickscorers();
+        self.reset_quickscorers();
         Ok(())
     }
 
@@ -1026,7 +1057,7 @@ impl Predictor {
             }
         }
         self.use_float_thresholds = true;
-        self.rebuild_quickscorers();
+        self.reset_quickscorers();
         Ok(())
     }
 
@@ -1097,7 +1128,7 @@ impl Predictor {
         }
 
         if rows.len() >= MIN_QUICKSCORER_ROWS
-            && let Some(qs) = &self.quickscorer
+            && let Some(qs) = self.get_or_init_quickscorer()
         {
             return Ok(qs.eval_rows(rows, self.baseline_prediction, self.post_transform));
         }
@@ -1148,7 +1179,7 @@ impl Predictor {
         }
 
         if row_count >= MIN_QUICKSCORER_ROWS
-            && let Some(qs) = &self.quickscorer
+            && let Some(qs) = self.get_or_init_quickscorer()
         {
             return Ok(qs.eval_dense(
                 values,
@@ -1232,7 +1263,7 @@ impl Predictor {
             )));
         }
         if row_count >= MIN_QUICKSCORER_ROWS
-            && let Some(qs) = &self.quickscorer
+            && let Some(qs) = self.get_or_init_quickscorer()
         {
             return Ok(qs.eval_dense_bytes(
                 bytes,
@@ -1540,7 +1571,7 @@ impl Predictor {
             ))
         })?;
         if row_count >= MIN_QUICKSCORER_ROWS
-            && let Some(class_qs) = &self.class_quickscorers
+            && let Some(class_qs) = self.get_or_init_class_quickscorers()
         {
             return Ok(eval_dense_multiclass(
                 class_qs,
@@ -3867,7 +3898,8 @@ mod tests {
             let artifact = build_20_tree_dart_artifact(objective);
             for mode in 0..4 {
                 let mut predictor = Predictor::from_artifact_bytes(&artifact).expect("loads");
-                assert!(predictor.quickscorer.is_some());
+                assert!(predictor.quickscorer.get().is_none());
+                assert!(predictor.get_or_init_quickscorer().is_some());
                 match mode {
                     0 => {}
                     1 => predictor
@@ -3884,7 +3916,10 @@ mod tests {
                         .convert_bin_thresholds_to_float_prebinned()
                         .expect("prebinned convert"),
                 }
-                assert!(predictor.quickscorer.is_some());
+                if mode != 0 {
+                    assert!(predictor.quickscorer.get().is_none());
+                }
+                assert!(predictor.get_or_init_quickscorer().is_some());
 
                 let expected: Vec<f32> = row_vecs
                     .iter()
@@ -3923,7 +3958,7 @@ mod tests {
     #[test]
     fn quickscorer_skips_categorical_and_linear_artifacts() {
         let cat = Predictor::from_artifact_bytes(&build_categorical_artifact()).unwrap();
-        assert!(cat.quickscorer.is_none());
+        assert!(cat.get_or_init_quickscorer().is_none());
 
         let lin = Predictor::from_artifact_bytes(
             &TrainedModel {
@@ -3957,7 +3992,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(lin.quickscorer.is_none());
+        assert!(lin.get_or_init_quickscorer().is_none());
     }
 
     fn train_eligible_multiclass_artifact(rounds: usize) -> Vec<u8> {
@@ -4013,7 +4048,10 @@ mod tests {
                     .convert_bin_thresholds_to_float_prebinned()
                     .expect("prebinned convert"),
             }
-            assert!(p.quickscorer.is_some(), "single mode {mode} eligible");
+            assert!(
+                p.get_or_init_quickscorer().is_some(),
+                "single mode {mode} eligible"
+            );
             assert_eq!(p, p, "single mode {mode} self equality");
             assert_eq!(p.clone(), p, "single mode {mode} clone equality");
         }
@@ -4060,7 +4098,11 @@ mod tests {
                     .expect("mc prebinned convert"),
             }
             assert!(
-                mc.class_quickscorers.is_some(),
+                mc.class_quickscorers.get().is_none(),
+                "multiclass mode {mode} lazy before first batch"
+            );
+            assert!(
+                mc.get_or_init_class_quickscorers().is_some(),
                 "multiclass mode {mode} eligible"
             );
             assert_eq!(mc, mc, "multiclass mode {mode} self equality");
