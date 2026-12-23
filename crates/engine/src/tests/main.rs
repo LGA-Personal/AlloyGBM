@@ -11211,9 +11211,7 @@ fn exposure_penalty_spectral_scale_orthogonal_and_duplicated() {
 
     // 4 rows, 2 orthogonal zero-mean unit-variance columns:
     // c0 = [-1, -1, 1, 1], c1 = [-1, 1, -1, 1] -> G = I_2 -> gamma = 1.05.
-    let ortho = vec![
-        -1.0_f32, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
-    ];
+    let ortho = vec![-1.0_f32, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0];
     let n_ortho = SpectralExposureNeutralizer::new(4, 2, &ortho, None, None, 1.0, &[])
         .expect("build ortho")
         .expect("active ortho");
@@ -11304,7 +11302,11 @@ fn exposure_penalty_lr_damping_and_apply_in_place_math() {
     nan_n
         .apply_in_place(&[1.0, 2.0, -2.0, 1.0], &mut nan_grads, 0.1)
         .expect("nan apply ok");
-    assert!(nan_grads.iter().all(|g| g.grad.is_finite() && g.hess.is_finite()));
+    assert!(
+        nan_grads
+            .iter()
+            .all(|g| g.grad.is_finite() && g.hess.is_finite())
+    );
 }
 
 #[test]
@@ -11405,9 +11407,8 @@ fn exposure_penalty_trainer_modes_and_omits_neutralization_metadata() {
     // Per-era + Poisson GLM + explicit factor_exposures.
     let mut glm_dataset = dataset.clone();
     glm_dataset.targets = vec![1.0, 2.0, 3.0, 4.0];
-    glm_dataset.factor_exposures = Some(
-        FactorExposureMatrix::new(4, 1, vec![-1.0, 1.0, -1.0, 1.0]).expect("exposures"),
-    );
+    glm_dataset.factor_exposures =
+        Some(FactorExposureMatrix::new(4, 1, vec![-1.0, 1.0, -1.0, 1.0]).expect("exposures"));
     let glm_params = TrainParams {
         neutralization_per_era: true,
         ..params.clone()

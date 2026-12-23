@@ -545,11 +545,7 @@ impl Trainer {
         if let Some(neutralizer) =
             build_spectral_exposure_neutralizer(&self.params, active_dataset, &cat_skip_cols)?
         {
-            neutralizer.apply_in_place(
-                &predictions,
-                &mut gradients,
-                self.params.learning_rate,
-            )?;
+            neutralizer.apply_in_place(&predictions, &mut gradients, self.params.learning_rate)?;
         }
         validate_gradient_pairs(&gradients, active_dataset.row_count())?;
 

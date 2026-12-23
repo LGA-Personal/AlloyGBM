@@ -649,7 +649,9 @@ fn fit_joint_inner(
             for (k, buf) in grads_per_output.iter_mut().enumerate() {
                 neutralizer
                     .apply_in_place(&predictions[k], buf, learning_rate)
-                    .map_err(|err| format!("exposure_penalty neutralization (output {k}): {err}"))?;
+                    .map_err(|err| {
+                        format!("exposure_penalty neutralization (output {k}): {err}")
+                    })?;
             }
         }
 

@@ -3472,8 +3472,7 @@ fn joint_exposure_penalty_shrinks_factor_exposure_smoothly() {
         .expect("fit");
         let bytes = summary.model.to_artifact_bytes().expect("bytes");
         let predictor =
-            JointPredictor::from_artifact_bytes(&bytes, summary.baselines)
-                .expect("predictor");
+            JointPredictor::from_artifact_bytes(&bytes, summary.baselines).expect("predictor");
         let mut preds_0 = Vec::with_capacity(n_rows);
         for row in 0..n_rows {
             let b0 = f32::from(binned.row_bin(row * 2));
