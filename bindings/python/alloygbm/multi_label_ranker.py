@@ -502,6 +502,7 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         "neutralization",
         "factor_neutralization_lambda",
         "factor_penalty",
+        "neutralization_per_era",
         "factor_exposure_transform",
         "tweedie_variance_power",
         "poisson_max_delta_step",
@@ -635,7 +636,33 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         # accept exposures (signals user confusion); active configs require
         # exposures (otherwise the projector / split-penalty path has no input).
         neutralization_kind = str(self._per_label_kwargs.get("neutralization", "none"))
-        if neutralization_kind != "none" and factor_exposures is None:
+        raw_per_era = self._per_label_kwargs.get("neutralization_per_era", False)
+        if not isinstance(raw_per_era, (bool, np.bool_)):
+            raise ValueError(
+                f"neutralization_per_era must be a bool, got {raw_per_era!r}"
+            )
+        neutralization_per_era = bool(raw_per_era)
+        raw_factor_penalty = self._per_label_kwargs.get("factor_penalty", 0.0)
+        if isinstance(raw_factor_penalty, (bool, np.bool_)):
+            raise ValueError("factor_penalty must be a finite number >= 0, not bool")
+        time_index = fit_kwargs.pop("time_index", None)
+        if neutralization_per_era and neutralization_kind != "exposure_penalty":
+            raise ValueError(
+                "neutralization_per_era is only valid with neutralization='exposure_penalty'"
+            )
+        if (
+            neutralization_kind == "exposure_penalty"
+            and neutralization_per_era
+            and time_index is None
+        ):
+            raise ValueError(
+                "time_index must be provided when neutralization='exposure_penalty' "
+                "and neutralization_per_era=True"
+            )
+        if (
+            neutralization_kind not in ("none", "exposure_penalty")
+            and factor_exposures is None
+        ):
             raise ValueError(
                 "factor_exposures are required when neutralization is active "
                 f"(neutralization={neutralization_kind!r})"
@@ -778,6 +805,26 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
                     f"`tree_weight` semantics differ. Use the same `boosting_mode` "
                     f"for both fits, or fit fresh without `warm_start=True`."
                 )
+            prior_nz = str(init_model._per_label_kwargs.get("neutralization", "none"))
+            if prior_nz == "exposure_penalty" or neutralization_kind == "exposure_penalty":
+                prior_fp = float(init_model._per_label_kwargs.get("factor_penalty", 0.0))
+                curr_fp = float(self._per_label_kwargs.get("factor_penalty", 0.0))
+                prior_pe = bool(init_model._per_label_kwargs.get("neutralization_per_era", False))
+                if prior_nz != neutralization_kind:
+                    raise ValueError(
+                        f"joint warm-start: neutralization mismatch — init_model used "
+                        f"{prior_nz!r}, current fit uses {neutralization_kind!r}."
+                    )
+                if prior_fp != curr_fp:
+                    raise ValueError(
+                        f"joint warm-start: factor_penalty mismatch — init_model used "
+                        f"{prior_fp!r}, current fit uses {curr_fp!r}."
+                    )
+                if prior_pe != neutralization_per_era:
+                    raise ValueError(
+                        f"joint warm-start: neutralization_per_era mismatch — init_model used "
+                        f"{prior_pe!r}, current fit uses {neutralization_per_era!r}."
+                    )
 
         # PR review (C2): joint mode must reorder rows so per-query
         # group IDs are contiguous before handing the data to the
@@ -792,6 +839,21 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
             x_arr = x_arr[sort_idx]
             y_arr = y_arr[sort_idx]
             group_arr = ids_np[sort_idx].tolist()
+
+        time_index_list: list[int] | None = None
+        if time_index is not None:
+            ti_arr = np.asarray(time_index)
+            if ti_arr.ndim != 1 or ti_arr.shape[0] != row_count:
+                raise ValueError(
+                    f"time_index must be a 1D array matching X row count {row_count}"
+                )
+            if np.issubdtype(ti_arr.dtype, np.bool_) or not np.issubdtype(
+                ti_arr.dtype, np.integer
+            ):
+                raise ValueError("time_index must contain integer era identifiers")
+            if sort_idx is not None:
+                ti_arr = ti_arr[sort_idx]
+            time_index_list = [int(v) for v in ti_arr.tolist()]
 
         # v0.10.6: factor_exposures must follow the same row order as X / y.
         # Validated against `row_count` here (post-coercion); the PyO3 bridge
@@ -980,6 +1042,8 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
                 kw.get("factor_neutralization_lambda", 1e-6)
             ),
             factor_penalty=float(kw.get("factor_penalty", 0.0)),
+            neutralization_per_era=neutralization_per_era,
+            time_index=time_index_list,
             tweedie_variance_power=(
                 float(kw["tweedie_variance_power"]) if "tweedie_variance_power" in kw else None
             ),

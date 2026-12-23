@@ -129,7 +129,12 @@ pub(super) fn effective_neutralization_config(
     // (PreTarget and PerRoundGradient don't have an analogous "off" knob —
     // ridge_lambda is a regularization hyperparameter, not an activation
     // switch — so they only collapse on `kind == None`.)
-    if cfg.kind == alloygbm_core::NeutralizationKind::SplitPenalty && cfg.split_penalty == 0.0 {
+    if matches!(
+        cfg.kind,
+        alloygbm_core::NeutralizationKind::SplitPenalty
+            | alloygbm_core::NeutralizationKind::ExposurePenalty
+    ) && cfg.split_penalty == 0.0
+    {
         return None;
     }
     Some(cfg)

@@ -240,8 +240,12 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     // exposures — so resumed training sees the same residualized target
     // stream as a fresh fit of `N + M` rounds.
     let is_linear_leaf = params.leaf_model == alloygbm_core::LeafModelKind::Linear;
+    let is_exposure_feature_only = params.neutralization_config.is_some_and(|config| {
+        config.kind == NeutralizationKind::ExposurePenalty && config.split_penalty > 0.0
+    }) && factor_exposures.is_none();
     // Dense float values are needed for categorical target encoding.  For linear-leaf
-    // training we need the raw feature values separately (see post-processing below).
+    // and feature-only exposure_penalty training we need the raw feature values
+    // separately (see post-processing below).
     let need_dense_values = !categorical_specs.is_empty();
     let mut prepared = prepare_training_matrices_from_dense_values(
         values,
@@ -260,12 +264,13 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     )?;
     prepared.dataset.factor_exposures = factor_exposures;
 
-    // For linear-leaf training the engine reads `dataset.matrix.values` as raw (float)
-    // feature values inside `build_linear_histograms_cpu`.  The preparation step above
-    // stores *bin indices* as f32 when `need_dense_values=true` (for categorical
-    // encoding), so we must replace the DatasetMatrix with the original floats here.
-    // Categorical encoding runs afterwards and will overwrite its own columns.
-    if is_linear_leaf {
+    // For linear-leaf and feature-only exposure_penalty training the engine reads
+    // `dataset.matrix.values` as raw (float) feature values.  The preparation step
+    // above stores *bin indices* as f32 when `need_dense_values=true` (for
+    // categorical encoding), so we must replace the DatasetMatrix with the original
+    // floats here.  Categorical encoding runs afterwards and will overwrite its own
+    // columns.
+    if is_linear_leaf || is_exposure_feature_only {
         prepared.dataset.matrix = DatasetMatrix::new(row_count, feature_count, values.to_vec())?;
     }
 
@@ -994,6 +999,7 @@ fn target_encoding_unknown_bins_for_python(
     neutralization="none",
     factor_neutralization_lambda=1e-6,
     factor_penalty=0.0,
+    neutralization_per_era=false,
     factor_exposure_values=None,
     factor_exposure_row_count=None,
     factor_exposure_factor_count=None,
@@ -1050,6 +1056,7 @@ pub(crate) fn train_regression_artifact(
     neutralization: &str,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
     factor_exposure_values: Option<Vec<f32>>,
     factor_exposure_row_count: Option<usize>,
     factor_exposure_factor_count: Option<usize>,
@@ -1126,6 +1133,7 @@ pub(crate) fn train_regression_artifact(
         parsed_leaf_solver,
         parsed_dro_config,
         parsed_neutralization_config,
+        neutralization_per_era,
         parsed_boosting_mode,
         tweedie_variance_power.unwrap_or(1.5),
         poisson_max_delta_step.unwrap_or(0.7),
@@ -1232,6 +1240,7 @@ pub(crate) fn train_regression_artifact(
     neutralization="none",
     factor_neutralization_lambda=1e-6,
     factor_penalty=0.0,
+    neutralization_per_era=false,
     factor_exposure_values=None,
     factor_exposure_row_count=None,
     factor_exposure_factor_count=None,
@@ -1290,6 +1299,7 @@ pub(crate) fn train_regression_artifact_dense(
     neutralization: &str,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
     factor_exposure_values: Option<Vec<f32>>,
     factor_exposure_row_count: Option<usize>,
     factor_exposure_factor_count: Option<usize>,
@@ -1366,6 +1376,7 @@ pub(crate) fn train_regression_artifact_dense(
         parsed_leaf_solver,
         parsed_dro_config,
         parsed_neutralization_config,
+        neutralization_per_era,
         parsed_boosting_mode,
         tweedie_variance_power.unwrap_or(1.5),
         poisson_max_delta_step.unwrap_or(0.7),
@@ -1495,6 +1506,7 @@ pub(crate) fn train_regression_artifact_dense(
     neutralization="none",
     factor_neutralization_lambda=1e-6,
     factor_penalty=0.0,
+    neutralization_per_era=false,
     factor_exposure_values=None,
     factor_exposure_row_count=None,
     factor_exposure_factor_count=None,
@@ -1591,6 +1603,7 @@ pub(crate) fn train_regression_artifact_with_summary(
     neutralization: &str,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
     factor_exposure_values: Option<Vec<f32>>,
     factor_exposure_row_count: Option<usize>,
     factor_exposure_factor_count: Option<usize>,
@@ -1680,6 +1693,7 @@ pub(crate) fn train_regression_artifact_with_summary(
         parsed_leaf_solver,
         parsed_dro_config,
         parsed_neutralization_config,
+        neutralization_per_era,
         parsed_boosting_mode,
         tweedie_variance_power.unwrap_or(1.5),
         poisson_max_delta_step.unwrap_or(0.7),
@@ -1919,6 +1933,7 @@ mod tests {
     neutralization="none",
     factor_neutralization_lambda=1e-6,
     factor_penalty=0.0,
+    neutralization_per_era=false,
     factor_exposure_values=None,
     factor_exposure_row_count=None,
     factor_exposure_factor_count=None,
@@ -2018,6 +2033,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     neutralization: &str,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
     factor_exposure_values: Option<Vec<f32>>,
     factor_exposure_row_count: Option<usize>,
     factor_exposure_factor_count: Option<usize>,
@@ -2107,6 +2123,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         parsed_leaf_solver,
         parsed_dro_config,
         parsed_neutralization_config,
+        neutralization_per_era,
         parsed_boosting_mode,
         tweedie_variance_power.unwrap_or(1.5),
         poisson_max_delta_step.unwrap_or(0.7),
@@ -2288,6 +2305,7 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     neutralization="none",
     factor_neutralization_lambda=1e-6,
     factor_penalty=0.0,
+    neutralization_per_era=false,
     factor_exposure_values=None,
     factor_exposure_row_count=None,
     factor_exposure_factor_count=None,
@@ -2387,6 +2405,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     neutralization: &str,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
     factor_exposure_values: Option<Vec<f32>>,
     factor_exposure_row_count: Option<usize>,
     factor_exposure_factor_count: Option<usize>,
@@ -2482,6 +2501,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         parsed_leaf_solver,
         parsed_dro_config,
         parsed_neutralization_config,
+        neutralization_per_era,
         parsed_boosting_mode,
         tweedie_variance_power.unwrap_or(1.5),
         poisson_max_delta_step.unwrap_or(0.7),

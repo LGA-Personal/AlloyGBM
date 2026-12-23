@@ -70,6 +70,24 @@ pub(crate) fn validate_neutralization_fit_contract_for_support(
         }
         return Ok(());
     };
+    if config.kind == NeutralizationKind::ExposurePenalty {
+        if let Some(exposures) = dataset.factor_exposures.as_ref()
+            && exposures.row_count != dataset.row_count()
+        {
+            return Err(EngineError::ContractViolation(format!(
+                "factor_exposures row_count {} does not match training row_count {}",
+                exposures.row_count,
+                dataset.row_count()
+            )));
+        }
+        if params.neutralization_per_era && dataset.time_index.is_none() {
+            return Err(EngineError::ContractViolation(
+                "time_index is required when neutralization='exposure_penalty' and neutralization_per_era=True"
+                    .to_string(),
+            ));
+        }
+        return Ok(());
+    }
     let exposures = dataset.factor_exposures.as_ref().ok_or_else(|| {
         EngineError::ContractViolation(
             "factor_exposures are required when neutralization is active".to_string(),
@@ -111,9 +129,10 @@ pub(crate) fn validate_warm_start_neutralization_contract(
     // for passing the same one used for the initial fit (the Python wrapper
     // surfaces this contract).  `pre_target` is idempotent under repeated
     // residualization against the same exposures so it falls under the same
-    // requirement.
+    // requirement. `exposure_penalty` permits `factor_exposures=None`
+    // (neutralizing against the training numerical features directly).
     match config.kind {
-        NeutralizationKind::None => Ok(()),
+        NeutralizationKind::None | NeutralizationKind::ExposurePenalty => Ok(()),
         NeutralizationKind::PreTarget
         | NeutralizationKind::PerRoundGradient
         | NeutralizationKind::SplitPenalty => {
@@ -151,6 +170,12 @@ pub(crate) fn gradient_neutralization_config(
             config.kind,
             NeutralizationKind::PerRoundGradient | NeutralizationKind::SplitPenalty
         )
+    })
+}
+
+pub(crate) fn has_active_exposure_penalty(params: &TrainParams) -> bool {
+    params.neutralization_config.is_some_and(|config| {
+        config.kind == NeutralizationKind::ExposurePenalty && config.split_penalty > 0.0
     })
 }
 

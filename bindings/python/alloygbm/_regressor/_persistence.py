@@ -55,6 +55,7 @@ class _PersistenceMixin:
         self._fit_neutralization = None
         self._fit_factor_neutralization_lambda = None
         self._fit_factor_penalty = None
+        self._fit_neutralization_per_era = None
 
     # ── Serialization / persistence ──────────────────────────────────────
 
@@ -106,6 +107,10 @@ class _PersistenceMixin:
             self.categorical_encoding_folds = 0
         if not hasattr(self, "_ovr_target_encoding_"):
             self._ovr_target_encoding_ = None
+        if not hasattr(self, "neutralization_per_era"):
+            self.neutralization_per_era = False
+        if not hasattr(self, "_fit_neutralization_per_era"):
+            self._fit_neutralization_per_era = None
         if not hasattr(self, "feature_bundling"):
             self.feature_bundling = "off"
         if self._is_fitted and not hasattr(self, "feature_bundling_diagnostics_"):
@@ -181,6 +186,9 @@ class _PersistenceMixin:
             "fit_neutralization": self._fit_neutralization,
             "fit_factor_neutralization_lambda": self._fit_factor_neutralization_lambda,
             "fit_factor_penalty": self._fit_factor_penalty,
+            "fit_neutralization_per_era": getattr(
+                self, "_fit_neutralization_per_era", None
+            ),
             "native_cat_mappings": (
                 {str(k): v for k, v in self._native_cat_mappings_.items()}
                 if self._native_cat_mappings_
@@ -324,6 +332,10 @@ class _PersistenceMixin:
         model._fit_factor_penalty = metadata.get(
             "fit_factor_penalty",
             model.factor_penalty,
+        )
+        model._fit_neutralization_per_era = metadata.get(
+            "fit_neutralization_per_era",
+            model.neutralization_per_era,
         )
         model._is_fitted = True
         model._native_predictor_handle = None

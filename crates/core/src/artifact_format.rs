@@ -959,6 +959,10 @@ pub fn encode_neutralization_metadata_payload(payload: &NeutralizationMetadataPa
         NeutralizationKind::PreTarget => 1,
         NeutralizationKind::PerRoundGradient => 2,
         NeutralizationKind::SplitPenalty => 3,
+        // ExposurePenalty omits the NeutralizationMetadata section to keep
+        // v1.0.0 binary artifacts forward-compatible; fall back to 0 if a
+        // caller invokes this helper directly.
+        NeutralizationKind::ExposurePenalty => 0,
     });
     buf.extend_from_slice(&payload.config.ridge_lambda.to_le_bytes());
     buf.extend_from_slice(&payload.config.split_penalty.to_le_bytes());

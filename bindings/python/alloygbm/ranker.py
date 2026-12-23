@@ -402,6 +402,7 @@ class GBMRanker(_GBMEstimatorCore):
             f"neutralization='{self.neutralization}', "
             f"factor_neutralization_lambda={self.factor_neutralization_lambda}, "
             f"factor_penalty={self.factor_penalty}, "
+            f"neutralization_per_era={self.neutralization_per_era}, "
             f"factor_exposure_transform='{self.factor_exposure_transform}', "
             f"boosting_mode='{self.boosting_mode}', "
             f"goss_top_rate={self.goss_top_rate}, "

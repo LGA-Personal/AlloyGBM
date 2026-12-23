@@ -72,6 +72,8 @@ pub fn fit_joint_multi_output(
         /*categorical_features=*/ &[],
         /*warm_start=*/ None,
         /*factor_exposures=*/ None,
+        /*raw_features=*/ None,
+        /*time_index=*/ None,
     )
 }
 
@@ -103,6 +105,42 @@ pub fn fit_joint_multi_output_with_warm_start(
         categorical_features,
         warm_start,
         factor_exposures,
+        /*raw_features=*/ None,
+        /*time_index=*/ None,
+    )
+}
+
+/// Same as [`fit_joint_multi_output_with_warm_start`] plus optional raw dense
+/// training features and era indices (`time_index`) for
+/// `NeutralizationKind::ExposurePenalty`.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_joint_multi_output_with_context(
+    params: &TrainParams,
+    feature_count: usize,
+    binned_matrix: &BinnedMatrix,
+    targets_per_output: &[Vec<f32>],
+    group_id: Option<&[u32]>,
+    per_output_objective: &[JointObjective],
+    n_estimators: usize,
+    categorical_features: &[crate::CategoricalFeatureInfo],
+    warm_start: Option<JointWarmStartState>,
+    factor_exposures: Option<&FactorExposureMatrix>,
+    raw_features: Option<&[f32]>,
+    time_index: Option<&[i64]>,
+) -> Result<JointTrainingSummary, String> {
+    fit_joint_inner(
+        params,
+        feature_count,
+        binned_matrix,
+        targets_per_output,
+        group_id,
+        per_output_objective,
+        n_estimators,
+        categorical_features,
+        warm_start,
+        factor_exposures,
+        raw_features,
+        time_index,
     )
 }
 
@@ -133,6 +171,8 @@ pub fn fit_joint_multi_output_with_categorical(
         categorical_features,
         /*warm_start=*/ None,
         /*factor_exposures=*/ None,
+        /*raw_features=*/ None,
+        /*time_index=*/ None,
     )
 }
 
@@ -154,6 +194,8 @@ fn fit_joint_inner(
     categorical_features: &[crate::CategoricalFeatureInfo],
     warm_start: Option<JointWarmStartState>,
     factor_exposures: Option<&FactorExposureMatrix>,
+    raw_features: Option<&[f32]>,
+    time_index: Option<&[i64]>,
 ) -> Result<JointTrainingSummary, String> {
     let n_outputs = targets_per_output.len();
     if per_output_objective.len() != n_outputs {
@@ -173,6 +215,58 @@ fn fit_joint_inner(
     }
     if per_output_objective.iter().any(|o| o.requires_group()) && group_id.is_none() {
         return Err("at least one objective requires group_id".to_string());
+    }
+    if let Some(times) = time_index
+        && times.len() != n_rows
+    {
+        return Err(format!(
+            "time_index length {} != n_rows {n_rows}",
+            times.len()
+        ));
+    }
+    if let Some(cfg) = params.neutralization_config {
+        if !cfg.split_penalty.is_finite() || cfg.split_penalty < 0.0 {
+            return Err("factor_penalty must be finite and >= 0".to_string());
+        }
+        if !cfg.ridge_lambda.is_finite() || cfg.ridge_lambda < 0.0 {
+            return Err("factor_neutralization_lambda must be finite and >= 0".to_string());
+        }
+        if !matches!(
+            cfg.kind,
+            alloygbm_core::NeutralizationKind::SplitPenalty
+                | alloygbm_core::NeutralizationKind::ExposurePenalty
+        ) && cfg.split_penalty != 0.0
+        {
+            return Err(
+                "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'"
+                    .to_string(),
+            );
+        }
+        if cfg.kind == alloygbm_core::NeutralizationKind::ExposurePenalty
+            && let Some(exposures) = factor_exposures
+            && exposures.row_count != n_rows
+        {
+            return Err(format!(
+                "factor_exposures row_count {} != n_rows {n_rows}",
+                exposures.row_count
+            ));
+        }
+    }
+    if params.neutralization_per_era
+        && !params
+            .neutralization_config
+            .is_some_and(|cfg| cfg.kind == alloygbm_core::NeutralizationKind::ExposurePenalty)
+    {
+        return Err(
+            "neutralization_per_era is only valid with neutralization='exposure_penalty'"
+                .to_string(),
+        );
+    }
+    if params.neutralization_per_era && time_index.is_none() {
+        return Err(
+            "time_index is required when neutralization='exposure_penalty' and neutralization_per_era=True"
+                .to_string(),
+        );
     }
 
     // v0.10.6: pre_target neutralization — residualize each per-output target
@@ -445,6 +539,21 @@ fn fit_joint_inner(
             }
             _ => None,
         };
+    let cat_skip_cols: Vec<usize> = categorical_features
+        .iter()
+        .map(|c| c.feature_index)
+        .collect();
+    let exposure_neutralizer = crate::build_spectral_exposure_neutralizer_from_parts(
+        params,
+        n_rows,
+        feature_count,
+        raw_features,
+        factor_exposures,
+        None,
+        time_index,
+        &cat_skip_cols,
+    )
+    .map_err(|err| format!("exposure_penalty neutralizer: {err}"))?;
 
     // The joint loop uses the same process-sequential profiler as the
     // single-output trainer. Snapshotting remains outside the timed regions
@@ -534,6 +643,13 @@ fn fit_joint_inner(
                 projector
                     .project_gradient_pairs_in_place_with_scratch(buf, &mut projection_scratch)
                     .map_err(|err| format!("per_round_gradient projection: {err:?}"))?;
+            }
+        }
+        if let Some(neutralizer) = &exposure_neutralizer {
+            for (k, buf) in grads_per_output.iter_mut().enumerate() {
+                neutralizer
+                    .apply_in_place(&predictions[k], buf, learning_rate)
+                    .map_err(|err| format!("exposure_penalty neutralization (output {k}): {err}"))?;
             }
         }
 
@@ -853,6 +969,7 @@ fn fit_joint_inner(
         dro_metadata: effective_dro_config(params).map(|cfg| DroMetadataPayload { config: *cfg }),
         feature_baseline: None,
         neutralization_metadata: effective_neutralization_config(params)
+            .filter(|cfg| cfg.kind != alloygbm_core::NeutralizationKind::ExposurePenalty)
             .map(|cfg| alloygbm_core::NeutralizationMetadataPayload { config: *cfg }),
     };
 

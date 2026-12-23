@@ -11204,3 +11204,319 @@ fn grn_strength_is_validated() {
         );
     }
 }
+
+#[test]
+fn exposure_penalty_spectral_scale_orthogonal_and_duplicated() {
+    use crate::factor::SpectralExposureNeutralizer;
+
+    // 4 rows, 2 orthogonal zero-mean unit-variance columns:
+    // c0 = [-1, -1, 1, 1], c1 = [-1, 1, -1, 1] -> G = I_2 -> gamma = 1.05.
+    let ortho = vec![
+        -1.0_f32, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
+    ];
+    let n_ortho = SpectralExposureNeutralizer::new(4, 2, &ortho, None, None, 1.0, &[])
+        .expect("build ortho")
+        .expect("active ortho");
+    assert_eq!(n_ortho.active_column_count(), 2);
+    assert!(
+        (n_ortho.spectral_scale() - 1.05).abs() < 1e-6,
+        "expected gamma ~= 1.05, got {}",
+        n_ortho.spectral_scale()
+    );
+
+    // Duplicating a single column k times makes lambda_max(G) = k -> gamma = 1.05 * k.
+    let mut dup_values = Vec::with_capacity(4 * 5);
+    for row in 0..4 {
+        let v = [-1.0_f32, -1.0, 1.0, 1.0][row];
+        for _ in 0..5 {
+            dup_values.push(v);
+        }
+    }
+    let n_dup = SpectralExposureNeutralizer::new(4, 5, &dup_values, None, None, 1.0, &[])
+        .expect("build dup")
+        .expect("active dup");
+    assert_eq!(n_dup.active_column_count(), 5);
+    assert!(
+        (n_dup.spectral_scale() - 5.25).abs() < 1e-4,
+        "expected gamma ~= 5.25, got {}",
+        n_dup.spectral_scale()
+    );
+}
+
+#[test]
+fn exposure_penalty_lr_damping_and_apply_in_place_math() {
+    use crate::factor::{SpectralExposureNeutralizer, exposure_penalty_hess_lambda};
+
+    let lambda = 4.0_f32;
+    assert!((exposure_penalty_hess_lambda(lambda, 0.05) - 0.075 * 4.0).abs() < 1e-6);
+    assert!((exposure_penalty_hess_lambda(lambda, 0.001) - 0.015 * 4.0).abs() < 1e-6);
+    assert!((exposure_penalty_hess_lambda(lambda, 1.0) - 4.0).abs() < 1e-12);
+
+    // Two orthogonal columns: f0 (scores aligned with f0), constant col (skipped),
+    // and one skipped categorical col via skip_cols.
+    let values = vec![
+        -1.0_f32, 7.0, 10.0, -1.0, 7.0, 20.0, 1.0, 7.0, 30.0, 1.0, 7.0, 40.0,
+    ];
+    let neutralizer = SpectralExposureNeutralizer::new(4, 3, &values, None, None, lambda, &[2])
+        .expect("build")
+        .expect("active");
+    assert_eq!(neutralizer.active_column_count(), 1);
+    assert!((neutralizer.spectral_scale() - 1.0).abs() < 1e-12);
+
+    let scores = vec![-2.0_f32, -2.0, 2.0, 2.0];
+    let mut grads = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 1.0,
+        };
+        4
+    ];
+    neutralizer
+        .apply_in_place(&scores, &mut grads, 0.05)
+        .expect("apply");
+
+    // alpha = (lambda / (1.0 * 4)) * (4 * 2.0) = 8.0; grad[i] = 8.0 * x_hat[i] = +-8.0
+    // hess_lambda = 0.075 * 4.0 = 0.3
+    for (i, g) in grads.iter().enumerate() {
+        let expected_grad = if i < 2 { -8.0_f32 } else { 8.0_f32 };
+        assert!((g.grad - expected_grad).abs() < 1e-5, "row {i}: {}", g.grad);
+        assert!((g.hess - 1.3).abs() < 1e-6, "row {i}: {}", g.hess);
+    }
+
+    // Zero lambda returns Ok(None).
+    assert!(
+        SpectralExposureNeutralizer::new(4, 3, &values, None, None, 0.0, &[])
+            .expect("zero lambda ok")
+            .is_none()
+    );
+    // NaN / inf values map to 0.0 rather than failing.
+    let nan_values = vec![f32::NAN, 1.0, -1.0, f32::INFINITY];
+    let nan_n = SpectralExposureNeutralizer::new(4, 1, &nan_values, None, None, 1.0, &[])
+        .expect("nan ok")
+        .expect("nan active");
+    let mut nan_grads = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 1.0,
+        };
+        4
+    ];
+    nan_n
+        .apply_in_place(&[1.0, 2.0, -2.0, 1.0], &mut nan_grads, 0.1)
+        .expect("nan apply ok");
+    assert!(nan_grads.iter().all(|g| g.grad.is_finite() && g.hess.is_finite()));
+}
+
+#[test]
+fn exposure_penalty_per_era_handles_rotating_factor_signs() {
+    use crate::factor::SpectralExposureNeutralizer;
+
+    // Era 0: f0 = [-1, -1, 1, 1], scores = [1, 1, -1, -1] (corr = -1)
+    // Era 1: f0 = [-1, -1, 1, 1], scores = [-1, -1, 1, 1] (corr = +1)
+    // Globally corr(scores, f0) == 0 so global penalty adds 0 to grad!
+    // Per-era penalty detects both opposite-sign exposures and pushes each era opposite its sign.
+    let values = vec![-1.0_f32, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0];
+    let scores = vec![1.0_f32, 1.0, -1.0, -1.0, -1.0, -1.0, 1.0, 1.0];
+    let eras = vec![0_i64, 0, 0, 0, 1, 1, 1, 1];
+
+    let global = SpectralExposureNeutralizer::new(8, 1, &values, None, None, 2.0, &[])
+        .expect("global")
+        .expect("global active");
+    let mut global_grads = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 1.0,
+        };
+        8
+    ];
+    global
+        .apply_in_place(&scores, &mut global_grads, 0.1)
+        .expect("global apply");
+    assert!(global_grads.iter().all(|g| g.grad.abs() < 1e-6));
+
+    let per_era = SpectralExposureNeutralizer::new(8, 1, &values, None, Some(&eras), 2.0, &[])
+        .expect("per_era")
+        .expect("per_era active");
+    let mut era_grads = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 1.0,
+        };
+        8
+    ];
+    per_era
+        .apply_in_place(&scores, &mut era_grads, 0.1)
+        .expect("era apply");
+    for i in 0..8 {
+        let expected = 2.0_f32 * scores[i];
+        assert!(
+            (era_grads[i].grad - expected).abs() < 1e-5,
+            "row {i}: expected {expected}, got {}",
+            era_grads[i].grad
+        );
+    }
+}
+
+#[test]
+fn exposure_penalty_trainer_modes_and_omits_neutralization_metadata() {
+    use alloygbm_core::{FactorNeutralizationConfig, NeutralizationKind};
+
+    let controls =
+        IterationControls::new(3, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("valid controls");
+
+    let mut dataset = sample_dataset();
+    dataset.time_index = Some(vec![0, 0, 1, 1]);
+
+    // Feature-only global regression, omitting NeutralizationMetadata section.
+    let params = TrainParams {
+        neutralization_config: Some(FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda: 1e-6,
+            split_penalty: 2.0,
+        }),
+        ..TrainParams::default()
+    };
+    let summary = Trainer::new(params.clone())
+        .expect("valid params")
+        .fit_iterations_with_summary(
+            &dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &SquaredErrorObjective,
+            controls,
+        )
+        .expect("exposure_penalty regression fit");
+    assert!(summary.model.neutralization_metadata.is_none());
+    let artifact = summary.model.to_artifact_bytes().expect("serialize");
+    let parsed = deserialize_model_artifact_v1(&artifact).expect("deserialize");
+    assert!(
+        parsed
+            .sections
+            .iter()
+            .all(|s| s.descriptor.kind != ModelSectionKind::NeutralizationMetadata)
+    );
+    assert!(
+        summary
+            .diagnostics_per_round
+            .iter()
+            .all(|d| d.neutralization_effectiveness.is_some())
+    );
+
+    // Per-era + Poisson GLM + explicit factor_exposures.
+    let mut glm_dataset = dataset.clone();
+    glm_dataset.targets = vec![1.0, 2.0, 3.0, 4.0];
+    glm_dataset.factor_exposures = Some(
+        FactorExposureMatrix::new(4, 1, vec![-1.0, 1.0, -1.0, 1.0]).expect("exposures"),
+    );
+    let glm_params = TrainParams {
+        neutralization_per_era: true,
+        ..params.clone()
+    };
+    let glm_summary = Trainer::new(glm_params)
+        .expect("valid glm params")
+        .fit_iterations_with_summary(
+            &glm_dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &PoissonObjective::default(),
+            controls,
+        )
+        .expect("exposure_penalty poisson fit");
+    assert!(glm_summary.model.neutralization_metadata.is_none());
+
+    // Multiclass softmax with exposure_penalty and factor_exposures=None.
+    let mut mc_dataset = dataset.clone();
+    mc_dataset.targets = vec![0.0, 1.0, 2.0, 1.0];
+    let mc_summary = Trainer::new(params.clone())
+        .expect("valid mc params")
+        .fit_multiclass_iterations_with_summary(
+            &mc_dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &MultiClassSoftmaxObjective::new(3).expect("3 classes"),
+            controls,
+        )
+        .expect("exposure_penalty multiclass fit");
+    assert!(!mc_summary.diagnostics_per_round.is_empty());
+
+    // Linear leaves are allowed with exposure_penalty.
+    let linear_params = TrainParams {
+        leaf_model: LeafModelKind::Linear,
+        ..params
+    };
+    Trainer::new(linear_params)
+        .expect("valid linear params")
+        .fit_iterations_with_summary(
+            &dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &SquaredErrorObjective,
+            controls,
+        )
+        .expect("exposure_penalty linear leaf fit");
+}
+
+#[test]
+fn exposure_penalty_validation_rejects_invalid_configs() {
+    use alloygbm_core::{FactorNeutralizationConfig, NeutralizationKind};
+
+    for bad_penalty in [-0.5_f32, f32::NAN, f32::INFINITY] {
+        assert!(
+            Trainer::new(TrainParams {
+                neutralization_config: Some(FactorNeutralizationConfig {
+                    kind: NeutralizationKind::ExposurePenalty,
+                    ridge_lambda: 1e-6,
+                    split_penalty: bad_penalty,
+                }),
+                ..TrainParams::default()
+            })
+            .is_err()
+        );
+    }
+
+    // neutralization_per_era requires ExposurePenalty.
+    assert!(
+        Trainer::new(TrainParams {
+            neutralization_per_era: true,
+            ..TrainParams::default()
+        })
+        .is_err()
+    );
+    assert!(
+        Trainer::new(TrainParams {
+            neutralization_config: Some(FactorNeutralizationConfig {
+                kind: NeutralizationKind::PerRoundGradient,
+                ridge_lambda: 1e-6,
+                split_penalty: 0.0,
+            }),
+            neutralization_per_era: true,
+            ..TrainParams::default()
+        })
+        .is_err()
+    );
+
+    // neutralization_per_era requires time_index on the dataset.
+    let mut dataset = sample_dataset();
+    dataset.time_index = None;
+    let controls =
+        IterationControls::new(2, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("valid controls");
+    let err = Trainer::new(TrainParams {
+        neutralization_config: Some(FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda: 1e-6,
+            split_penalty: 1.0,
+        }),
+        neutralization_per_era: true,
+        ..TrainParams::default()
+    })
+    .expect("params valid")
+    .fit_iterations_with_summary(
+        &dataset,
+        &sample_binned_matrix(),
+        &MockBackend,
+        &SquaredErrorObjective,
+        controls,
+    )
+    .expect_err("missing time_index must fail");
+    assert!(err.to_string().contains("time_index"), "{err}");
+}

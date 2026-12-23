@@ -310,6 +310,11 @@ pub struct TrainParams {
     /// Configuration for `leaf_solver == Dro`.
     pub dro_config: Option<DroConfig>,
     pub neutralization_config: Option<FactorNeutralizationConfig>,
+    /// When `true` and `neutralization_config` uses
+    /// [`crate::NeutralizationKind::ExposurePenalty`], standardize and apply
+    /// the spectral-normalized exposure penalty independently within each
+    /// `time_index` era. Defaults to `false` (global neutralization).
+    pub neutralization_per_era: bool,
     /// v0.8.0: per-round boosting strategy.  Default `Standard`
     /// preserves v0.7.5 behaviour exactly.  See [`BoostingMode`] for
     /// the GOSS / DART semantics.
@@ -423,6 +428,7 @@ impl Default for TrainParams {
             leaf_solver: LeafSolverKind::Standard,
             dro_config: None,
             neutralization_config: None,
+            neutralization_per_era: false,
             boosting_mode: BoostingMode::Standard,
             tweedie_variance_power: 1.5,
             poisson_max_delta_step: 0.7,

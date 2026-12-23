@@ -129,6 +129,8 @@ impl JointPredictorHandle {
     neutralization="none".to_string(),
     factor_neutralization_lambda=1e-6_f32,
     factor_penalty=0.0_f32,
+    neutralization_per_era=false,
+    time_index=None::<Vec<i64>>,
     tweedie_variance_power=None::<f32>,
     poisson_max_delta_step=None::<f32>,
     quantile_alpha=None::<f32>,
@@ -185,6 +187,8 @@ pub(crate) fn train_joint_multi_label_ranker(
     neutralization: String,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
+    time_index: Option<Vec<i64>>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -248,6 +252,8 @@ pub(crate) fn train_joint_multi_label_ranker(
                 neutralization,
                 factor_neutralization_lambda,
                 factor_penalty,
+                neutralization_per_era,
+                time_index,
                 tweedie_variance_power,
                 poisson_max_delta_step,
                 quantile_alpha,
@@ -307,6 +313,8 @@ fn train_joint_multi_label_ranker_in_fit_pool(
     neutralization: String,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
+    time_index: Option<Vec<i64>>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -435,10 +443,30 @@ fn train_joint_multi_label_ranker_in_fit_pool(
         factor_neutralization_lambda,
         factor_penalty,
     )?;
+    let is_exposure_penalty = parsed_neutralization_config
+        .is_some_and(|c| c.kind == alloygbm_core::NeutralizationKind::ExposurePenalty);
     let neutralization_active = parsed_neutralization_config
         .map(|c| c.kind != alloygbm_core::NeutralizationKind::None)
         .unwrap_or(false);
-    if neutralization_active && parsed_factor_exposures.is_none() {
+    if neutralization_per_era && !is_exposure_penalty {
+        return Err(PyValueError::new_err(
+            "neutralization_per_era is only valid with neutralization='exposure_penalty'",
+        ));
+    }
+    if is_exposure_penalty && neutralization_per_era && time_index.is_none() {
+        return Err(PyValueError::new_err(
+            "time_index is required when neutralization='exposure_penalty' and neutralization_per_era=True",
+        ));
+    }
+    if let Some(times) = time_index.as_ref()
+        && times.len() != row_count
+    {
+        return Err(PyValueError::new_err(format!(
+            "time_index length {} does not match X row_count {row_count}",
+            times.len()
+        )));
+    }
+    if neutralization_active && !is_exposure_penalty && parsed_factor_exposures.is_none() {
         return Err(PyValueError::new_err(
             "factor_exposures are required when neutralization is active",
         ));
@@ -473,6 +501,7 @@ fn train_joint_multi_label_ranker_in_fit_pool(
         leaf_solver: parsed_leaf_solver,
         dro_config: parsed_dro_config,
         neutralization_config: parsed_neutralization_config,
+        neutralization_per_era,
         tweedie_variance_power: tweedie_variance_power.unwrap_or(1.5),
         poisson_max_delta_step: poisson_max_delta_step.unwrap_or(0.7),
         quantile_alpha: quantile_alpha.unwrap_or(0.5),
@@ -626,6 +655,7 @@ fn train_joint_multi_label_ranker_in_fit_pool(
             .map(|m| m.config);
         let curr_effective = parsed_neutralization_config.filter(|cfg| {
             cfg.kind != alloygbm_core::NeutralizationKind::None
+                && cfg.kind != alloygbm_core::NeutralizationKind::ExposurePenalty
                 && !(cfg.kind == alloygbm_core::NeutralizationKind::SplitPenalty
                     && cfg.split_penalty == 0.0)
         });
@@ -695,7 +725,7 @@ fn train_joint_multi_label_ranker_in_fit_pool(
         None
     };
 
-    let summary = alloygbm_engine::joint::fit_joint_multi_output_with_warm_start(
+    let summary = alloygbm_engine::joint::fit_joint_multi_output_with_context(
         &params,
         feature_count,
         &prepared.binned_matrix,
@@ -706,6 +736,8 @@ fn train_joint_multi_label_ranker_in_fit_pool(
         &cat_features,
         warm_start,
         parsed_factor_exposures.as_ref(),
+        Some(&x_values),
+        time_index.as_deref(),
     )
     .map_err(PyValueError::new_err)?;
 

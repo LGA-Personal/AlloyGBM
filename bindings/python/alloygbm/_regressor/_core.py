@@ -173,6 +173,40 @@ def _validate_quantized_grad(value: object) -> bool:
     return value
 
 
+_VALID_NEUTRALIZATION_MODES = (
+    "none",
+    "pre_target",
+    "per_round_gradient",
+    "split_penalty",
+    "exposure_penalty",
+)
+
+
+def _validate_neutralization(value: object) -> str:
+    nz = str(value)
+    if nz not in _VALID_NEUTRALIZATION_MODES:
+        raise ValueError(
+            "neutralization must be 'none', 'pre_target', "
+            "'per_round_gradient', 'split_penalty', or 'exposure_penalty'"
+        )
+    return nz
+
+
+def _validate_factor_penalty(value: object) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("factor_penalty must be finite and >= 0, not bool")
+    fp = float(value)  # type: ignore[arg-type]
+    if not math.isfinite(fp) or fp < 0.0:
+        raise ValueError("factor_penalty must be finite and >= 0")
+    return fp
+
+
+def _validate_neutralization_per_era(value: object) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"neutralization_per_era must be a bool, got {value!r}")
+    return bool(value)
+
+
 def _validate_quantized_grad_bits(value: object) -> int:
     message = "quantized_grad_bits must be an int in [2, 8]"
     if isinstance(value, bool) or not isinstance(value, Integral):
@@ -270,6 +304,7 @@ class _GBMEstimatorCore(
         neutralization: str = "none",
         factor_neutralization_lambda: float = 1e-6,
         factor_penalty: float = 0.0,
+        neutralization_per_era: bool = False,
         factor_exposure_transform: str = "none",
         boosting_mode: str = "standard",
         goss_top_rate: float = 0.2,
@@ -512,32 +547,32 @@ class _GBMEstimatorCore(
             raise ValueError(
                 "leaf_solver='dro' requires leaf_model='constant'"
             )
-        if str(neutralization) not in (
-            "none",
-            "pre_target",
-            "per_round_gradient",
-            "split_penalty",
-        ):
-            raise ValueError(
-                "neutralization must be 'none', 'pre_target', "
-                "'per_round_gradient', or 'split_penalty'"
-            )
+        normalized_neutralization = _validate_neutralization(neutralization)
         if (
             not math.isfinite(float(factor_neutralization_lambda))
             or float(factor_neutralization_lambda) < 0.0
         ):
             raise ValueError("factor_neutralization_lambda must be finite and >= 0")
-        if not math.isfinite(float(factor_penalty)) or float(factor_penalty) < 0.0:
-            raise ValueError("factor_penalty must be finite and >= 0")
+        normalized_factor_penalty = _validate_factor_penalty(factor_penalty)
+        normalized_neutralization_per_era = _validate_neutralization_per_era(
+            neutralization_per_era
+        )
         if str(factor_exposure_transform) not in ("none", "center", "standardize"):
             raise ValueError(
                 "factor_exposure_transform must be 'none', 'center', or 'standardize'"
             )
-        if str(neutralization) != "split_penalty" and float(factor_penalty) != 0.0:
+        if (
+            normalized_neutralization not in ("split_penalty", "exposure_penalty")
+            and normalized_factor_penalty != 0.0
+        ):
             raise ValueError(
-                "factor_penalty is only valid with neutralization='split_penalty'"
+                "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'"
             )
-        if str(neutralization) == "split_penalty" and str(leaf_model) == "linear":
+        if normalized_neutralization_per_era and normalized_neutralization != "exposure_penalty":
+            raise ValueError(
+                "neutralization_per_era is only valid with neutralization='exposure_penalty'"
+            )
+        if normalized_neutralization == "split_penalty" and str(leaf_model) == "linear":
             raise ValueError(
                 "neutralization='split_penalty' requires leaf_model='constant'"
             )
@@ -662,9 +697,10 @@ class _GBMEstimatorCore(
         self.leaf_solver = str(leaf_solver)
         self.dro_radius = float(dro_radius)
         self.dro_metric = str(dro_metric)
-        self.neutralization = str(neutralization)
+        self.neutralization = normalized_neutralization
         self.factor_neutralization_lambda = float(factor_neutralization_lambda)
-        self.factor_penalty = float(factor_penalty)
+        self.factor_penalty = normalized_factor_penalty
+        self.neutralization_per_era = normalized_neutralization_per_era
         self.factor_exposure_transform = str(factor_exposure_transform)
         # v0.8.0+: per-round boosting strategy.  Default "standard" is
         # byte-identical to v0.7.5 behaviour.  "goss" enables
@@ -698,6 +734,7 @@ class _GBMEstimatorCore(
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
+        self._fit_neutralization_per_era: bool | None = None
         self._is_fitted = False
         self._artifact_bytes: bytes | None = None
         self._native_predictor_handle: object | None = None
@@ -766,6 +803,7 @@ class _GBMEstimatorCore(
         neutralization: str = "none",
         factor_neutralization_lambda: float = 1e-6,
         factor_penalty: float = 0.0,
+        neutralization_per_era: bool = False,
         factor_exposure_transform: str = "none",
         boosting_mode: str = "standard",
         goss_top_rate: float = 0.2,
@@ -842,6 +880,7 @@ class _GBMEstimatorCore(
         self.neutralization = neutralization
         self.factor_neutralization_lambda = factor_neutralization_lambda
         self.factor_penalty = factor_penalty
+        self.neutralization_per_era = neutralization_per_era
         self.factor_exposure_transform = factor_exposure_transform
         self.boosting_mode = boosting_mode
         self.goss_top_rate = goss_top_rate
@@ -869,6 +908,7 @@ class _GBMEstimatorCore(
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
+        self._fit_neutralization_per_era: bool | None = None
         self._is_fitted = False
         self._artifact_bytes: bytes | None = None
         self._native_predictor_handle: object | None = None
@@ -937,6 +977,7 @@ class _GBMEstimatorCore(
             f"neutralization='{self.neutralization}', "
             f"factor_neutralization_lambda={self.factor_neutralization_lambda}, "
             f"factor_penalty={self.factor_penalty}, "
+            f"neutralization_per_era={self.neutralization_per_era}, "
             f"factor_exposure_transform='{self.factor_exposure_transform}', "
             f"boosting_mode='{self.boosting_mode}', "
             f"goss_top_rate={self.goss_top_rate}, "
@@ -1018,6 +1059,7 @@ class _GBMEstimatorCore(
             "neutralization": self.neutralization,
             "factor_neutralization_lambda": self.factor_neutralization_lambda,
             "factor_penalty": self.factor_penalty,
+            "neutralization_per_era": self.neutralization_per_era,
             "factor_exposure_transform": self.factor_exposure_transform,
             "boosting_mode": self.boosting_mode,
             "goss_top_rate": self.goss_top_rate,
@@ -1098,6 +1140,7 @@ class _GBMEstimatorCore(
             "neutralization",
             "factor_neutralization_lambda",
             "factor_penalty",
+            "neutralization_per_era",
             "factor_exposure_transform",
             "boosting_mode",
             "goss_top_rate",
@@ -1131,22 +1174,13 @@ class _GBMEstimatorCore(
             "neutralization" in params
             or "factor_neutralization_lambda" in params
             or "factor_penalty" in params
+            or "neutralization_per_era" in params
             or "factor_exposure_transform" in params
             or "leaf_model" in params
         ):
-            candidate_neutralization = str(
+            candidate_neutralization = _validate_neutralization(
                 params.get("neutralization", self.neutralization)
             )
-            if candidate_neutralization not in (
-                "none",
-                "pre_target",
-                "per_round_gradient",
-                "split_penalty",
-            ):
-                raise ValueError(
-                    "neutralization must be 'none', 'pre_target', "
-                    "'per_round_gradient', or 'split_penalty'"
-                )
             candidate_factor_neutralization_lambda = float(
                 params.get(
                     "factor_neutralization_lambda",
@@ -1158,14 +1192,12 @@ class _GBMEstimatorCore(
                 or candidate_factor_neutralization_lambda < 0.0
             ):
                 raise ValueError("factor_neutralization_lambda must be finite and >= 0")
-            candidate_factor_penalty = float(
+            candidate_factor_penalty = _validate_factor_penalty(
                 params.get("factor_penalty", self.factor_penalty)
             )
-            if (
-                not math.isfinite(candidate_factor_penalty)
-                or candidate_factor_penalty < 0.0
-            ):
-                raise ValueError("factor_penalty must be finite and >= 0")
+            candidate_neutralization_per_era = _validate_neutralization_per_era(
+                params.get("neutralization_per_era", self.neutralization_per_era)
+            )
             candidate_factor_exposure_transform = str(
                 params.get("factor_exposure_transform", self.factor_exposure_transform)
             )
@@ -1179,11 +1211,18 @@ class _GBMEstimatorCore(
                 )
             candidate_leaf_model = str(params.get("leaf_model", self.leaf_model))
             if (
-                candidate_neutralization != "split_penalty"
+                candidate_neutralization not in ("split_penalty", "exposure_penalty")
                 and candidate_factor_penalty != 0.0
             ):
                 raise ValueError(
-                    "factor_penalty is only valid with neutralization='split_penalty'"
+                    "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'"
+                )
+            if (
+                candidate_neutralization_per_era
+                and candidate_neutralization != "exposure_penalty"
+            ):
+                raise ValueError(
+                    "neutralization_per_era is only valid with neutralization='exposure_penalty'"
                 )
             if (
                 candidate_neutralization == "split_penalty"
@@ -1602,13 +1641,7 @@ class _GBMEstimatorCore(
             self.dro_metric = dm
 
         if "neutralization" in params:
-            nz = str(params["neutralization"])
-            if nz not in ("none", "pre_target", "per_round_gradient", "split_penalty"):
-                raise ValueError(
-                    "neutralization must be 'none', 'pre_target', "
-                    "'per_round_gradient', or 'split_penalty'"
-                )
-            self.neutralization = nz
+            self.neutralization = _validate_neutralization(params["neutralization"])
 
         if "factor_neutralization_lambda" in params:
             fnl = float(params["factor_neutralization_lambda"])
@@ -1617,10 +1650,12 @@ class _GBMEstimatorCore(
             self.factor_neutralization_lambda = fnl
 
         if "factor_penalty" in params:
-            fp = float(params["factor_penalty"])
-            if not math.isfinite(fp) or fp < 0.0:
-                raise ValueError("factor_penalty must be finite and >= 0")
-            self.factor_penalty = fp
+            self.factor_penalty = _validate_factor_penalty(params["factor_penalty"])
+
+        if "neutralization_per_era" in params:
+            self.neutralization_per_era = _validate_neutralization_per_era(
+                params["neutralization_per_era"]
+            )
 
         if "factor_exposure_transform" in params:
             fet = str(params["factor_exposure_transform"])
@@ -1736,9 +1771,16 @@ class _GBMEstimatorCore(
             raise ValueError(
                 "leaf_solver='dro' requires leaf_model='constant'"
             )
-        if self.neutralization != "split_penalty" and self.factor_penalty != 0.0:
+        if (
+            self.neutralization not in ("split_penalty", "exposure_penalty")
+            and self.factor_penalty != 0.0
+        ):
             raise ValueError(
-                "factor_penalty is only valid with neutralization='split_penalty'"
+                "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'"
+            )
+        if self.neutralization_per_era and self.neutralization != "exposure_penalty":
+            raise ValueError(
+                "neutralization_per_era is only valid with neutralization='exposure_penalty'"
             )
         if self.neutralization == "split_penalty" and self.leaf_model == "linear":
             raise ValueError(
@@ -2388,6 +2430,7 @@ class _GBMEstimatorCore(
                 init_lambda,
                 init_penalty,
                 origin="init_model",
+                init_per_era=init_model._fitted_neutralization_per_era(),
             )
             self._raise_if_neutralized_warm_start_contract(
                 init_neutralization, factor_exposures
@@ -2419,6 +2462,7 @@ class _GBMEstimatorCore(
                 fit_lambda,
                 fit_penalty,
                 origin="warm_start",
+                init_per_era=self._fitted_neutralization_per_era(),
             )
             self._raise_if_neutralized_warm_start_contract(
                 fit_neutralization, factor_exposures
@@ -2720,6 +2764,15 @@ class _GBMEstimatorCore(
             raise ValueError(
                 "eval_time_index must be provided when categorical_time_aware=True and eval_set is used"
             )
+        if (
+            self.neutralization == "exposure_penalty"
+            and self.neutralization_per_era
+            and validated_time_index is None
+        ):
+            raise ValueError(
+                "time_index must be provided when neutralization='exposure_penalty' "
+                "and neutralization_per_era=True"
+            )
 
         import numpy as np
         targets_bytes = np.asarray(targets, dtype=np.float32).tobytes() if dense_training_bytes_payload is not None else None
@@ -2868,6 +2921,7 @@ class _GBMEstimatorCore(
                     neutralization=self.neutralization,
                     factor_neutralization_lambda=self.factor_neutralization_lambda,
                     factor_penalty=self.factor_penalty,
+                    neutralization_per_era=self.neutralization_per_era,
                     factor_exposure_values=factor_exposure_values,
                     factor_exposure_row_count=(
                         factor_exposure_row_count
@@ -3040,6 +3094,7 @@ class _GBMEstimatorCore(
                 neutralization=self.neutralization,
                 factor_neutralization_lambda=self.factor_neutralization_lambda,
                 factor_penalty=self.factor_penalty,
+                neutralization_per_era=self.neutralization_per_era,
                 factor_exposure_values=factor_exposure_values,
                 factor_exposure_row_count=(
                     factor_exposure_row_count if factor_exposure_values is not None else None
@@ -3160,6 +3215,7 @@ class _GBMEstimatorCore(
                 neutralization=self.neutralization,
                 factor_neutralization_lambda=self.factor_neutralization_lambda,
                 factor_penalty=self.factor_penalty,
+                neutralization_per_era=self.neutralization_per_era,
                 factor_exposure_values=factor_exposure_values,
                 factor_exposure_row_count=(
                     factor_exposure_row_count if factor_exposure_values is not None else None
@@ -3701,6 +3757,7 @@ class _GBMEstimatorCore(
                 neutralization=self.neutralization,
                 factor_neutralization_lambda=self.factor_neutralization_lambda,
                 factor_penalty=self.factor_penalty,
+                neutralization_per_era=self.neutralization_per_era,
                 factor_exposure_values=factor_exposure_values,
                 factor_exposure_row_count=(
                     factor_exposure_row_count if factor_exposure_values is not None else None
@@ -3786,6 +3843,7 @@ class _GBMEstimatorCore(
                 neutralization=self.neutralization,
                 factor_neutralization_lambda=self.factor_neutralization_lambda,
                 factor_penalty=self.factor_penalty,
+                neutralization_per_era=self.neutralization_per_era,
                 factor_exposure_values=factor_exposure_values,
                 factor_exposure_row_count=(
                     factor_exposure_row_count if factor_exposure_values is not None else None

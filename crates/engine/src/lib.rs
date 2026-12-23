@@ -41,7 +41,10 @@ pub(crate) use morph_state::MorphTreeContext;
 pub use morph_state::{MorphState, resolve_lr_schedule};
 
 mod factor;
-pub(crate) use factor::FactorProjector;
+pub(crate) use factor::{
+    FactorProjector, build_spectral_exposure_neutralizer,
+    build_spectral_exposure_neutralizer_from_parts,
+};
 
 mod split_options;
 pub use split_options::{

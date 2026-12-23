@@ -466,6 +466,7 @@ fn fixture_params() -> TrainParams {
         leaf_solver: alloygbm_core::LeafSolverKind::Standard,
         dro_config: None,
         neutralization_config: None,
+        neutralization_per_era: false,
         boosting_mode: alloygbm_core::BoostingMode::Standard,
         tweedie_variance_power: 1.5,
         poisson_max_delta_step: 0.7,

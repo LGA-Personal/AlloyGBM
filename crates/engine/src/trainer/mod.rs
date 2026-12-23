@@ -34,8 +34,9 @@ pub(crate) use tree_build::{
 pub(crate) use tree_build::{subtract_histogram_bundle, subtract_histogram_bundle_into};
 pub(crate) use validate::{
     compute_feature_means_from_matrix, factor_split_context_for_node,
-    gradient_neutralization_config, prepare_pre_target_training_dataset, target_variance,
-    validate_gradient_pair_length, validate_gradient_pairs, validate_neutralization_fit_contract,
+    gradient_neutralization_config, has_active_exposure_penalty,
+    prepare_pre_target_training_dataset, target_variance, validate_gradient_pair_length,
+    validate_gradient_pairs, validate_neutralization_fit_contract,
     validate_neutralization_fit_contract_for_support, validate_partition_cover,
     validate_training_alignment, validate_warm_start_neutralization_contract,
 };
@@ -519,6 +520,20 @@ impl Trainer {
                 config.ridge_lambda,
             )?
             .project_gradient_pairs_in_place(&mut gradients)?;
+        }
+        let cat_skip_cols: Vec<usize> = self
+            .categorical_features
+            .iter()
+            .map(|c| c.feature_index)
+            .collect();
+        if let Some(neutralizer) =
+            build_spectral_exposure_neutralizer(&self.params, active_dataset, &cat_skip_cols)?
+        {
+            neutralizer.apply_in_place(
+                &predictions,
+                &mut gradients,
+                self.params.learning_rate,
+            )?;
         }
         validate_gradient_pairs(&gradients, active_dataset.row_count())?;
 
@@ -1206,6 +1221,13 @@ impl Trainer {
         } else {
             None
         };
+        let cat_skip_cols: Vec<usize> = self
+            .categorical_features
+            .iter()
+            .map(|c| c.feature_index)
+            .collect();
+        let exposure_neutralizer =
+            build_spectral_exposure_neutralizer(&self.params, dataset, &cat_skip_cols)?;
 
         // Initialize K prediction arrays — from warm-start or fresh.
         // `warm_ema_stats` captures the optional MorphBoost EMA
@@ -1534,19 +1556,27 @@ impl Trainer {
                     &dataset.targets,
                     dataset.sample_weights.as_deref(),
                 )?;
-                for mut tmp_buf in all_class_gradients {
+                for (class_k, mut tmp_buf) in all_class_gradients.into_iter().enumerate() {
                     if multiclass_hessian == alloygbm_core::MulticlassHessian::AbsResidual {
                         apply_abs_residual_hessian(&mut tmp_buf);
                     }
-                    let original_norm = if gradient_projector.is_some() {
-                        Some(gradient_l2_norm_only(&tmp_buf))
-                    } else {
-                        None
-                    };
+                    let original_norm =
+                        if gradient_projector.is_some() || exposure_neutralizer.is_some() {
+                            Some(gradient_l2_norm_only(&tmp_buf))
+                        } else {
+                            None
+                        };
                     if let Some(projector) = &gradient_projector {
                         projector.project_gradient_pairs_in_place_with_scratch(
                             &mut tmp_buf,
                             &mut projection_scratch,
+                        )?;
+                    }
+                    if let Some(neutralizer) = &exposure_neutralizer {
+                        neutralizer.apply_in_place(
+                            &class_predictions[class_k],
+                            &mut tmp_buf,
+                            self.params.learning_rate,
                         )?;
                     }
                     class_gradient_buffers.push(tmp_buf);
@@ -2577,6 +2607,7 @@ impl Trainer {
             && self.params.lambda_l1 == 0.0
             && self.params.monotone_constraints.iter().all(|&c| c == 0)
             && gradient_neutralization_config(&self.params).is_none()
+            && !has_active_exposure_penalty(&self.params)
         {
             crate::env::experiment_binary_leaf_newton_steps()
                 .unwrap_or(controls.auto_leaf_newton_steps)
@@ -2663,6 +2694,13 @@ impl Trainer {
         } else {
             None
         };
+        let cat_skip_cols: Vec<usize> = self
+            .categorical_features
+            .iter()
+            .map(|c| c.feature_index)
+            .collect();
+        let exposure_neutralizer =
+            build_spectral_exposure_neutralizer(&self.params, active_dataset, &cat_skip_cols)?;
         let sampling_seed_base = sampling_seed_base(self.params.seed, self.params.deterministic);
         resolve_split_noise(&mut controls, &self.params, sampling_seed_base);
         let split_resolution = split_selection_options_with_controls(
@@ -3048,15 +3086,23 @@ impl Trainer {
             // effectiveness can be reported alongside the post-projection
             // gradient stats below.  Only allocated when a per-round
             // projection is actually configured for this fit.
-            let original_gradient_norm = if gradient_projector.is_some() {
-                Some(gradient_l2_norm_only(&gradient_buffer))
-            } else {
-                None
-            };
+            let original_gradient_norm =
+                if gradient_projector.is_some() || exposure_neutralizer.is_some() {
+                    Some(gradient_l2_norm_only(&gradient_buffer))
+                } else {
+                    None
+                };
             if let Some(projector) = &gradient_projector {
                 projector.project_gradient_pairs_in_place_with_scratch(
                     &mut gradient_buffer,
                     &mut projection_scratch,
+                )?;
+            }
+            if let Some(neutralizer) = &exposure_neutralizer {
+                neutralizer.apply_in_place(
+                    &predictions,
+                    &mut gradient_buffer,
+                    self.params.learning_rate,
                 )?;
             }
             let grn_lambda = grn_round_lambda(
@@ -3729,6 +3775,7 @@ impl Trainer {
         if experiment_leaf_refinement_enabled()
             && objective.supports_leaf_refinement()
             && gradient_neutralization_config(&self.params).is_none()
+            && !has_active_exposure_penalty(&self.params)
         {
             // Leaf refinement re-solves leaves against targets, so skip it for
             // per-round factor-neutralized gradients until refinement can apply
