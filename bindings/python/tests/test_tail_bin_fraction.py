@@ -131,9 +131,17 @@ def test_rust_and_python_mirror_quantile_cuts_match_exactly(tail_frac: float, di
 def test_invalid_tail_bin_fraction_raises_value_error(bad):
     X = np.linspace(0.0, 1.0, 40, dtype=np.float32).reshape(-1, 1)
     y = X[:, 0]
+    y_bin = (y > 0.5).astype(np.int32)
+    group = np.repeat(np.arange(4), 10).astype(np.int64)
 
     with pytest.raises(ValueError, match="tail_bin_fraction"):
         GBMRegressor(n_estimators=1, tail_bin_fraction=bad).fit(X, y)
+
+    with pytest.raises(ValueError, match="tail_bin_fraction"):
+        GBMClassifier(n_estimators=1, tail_bin_fraction=bad).fit(X, y_bin)
+
+    with pytest.raises(ValueError, match="tail_bin_fraction"):
+        GBMRanker(n_estimators=1, tail_bin_fraction=bad).fit(X, y, group=group)
 
     with pytest.raises(ValueError, match="tail_bin_fraction"):
         MultiLabelGBMRanker(tail_bin_fraction=bad)
@@ -146,6 +154,29 @@ def test_invalid_tail_bin_fraction_raises_value_error(bad):
     m_reg.set_params(tail_bin_fraction=bad)
     with pytest.raises(ValueError, match="tail_bin_fraction"):
         m_reg.fit(X, y)
+
+
+@pytest.mark.parametrize("bad", [-0.01, 0.51, float("nan"), float("inf"), float("-inf")])
+def test_joint_native_bridge_rejects_invalid_tail_bin_fraction(bad: float):
+    X = np.linspace(0.0, 1.0, 12, dtype=np.float32)
+    y = [float(i % 2) for i in range(12)]
+    with pytest.raises(ValueError, match="tail_bin_fraction"):
+        train_joint_multi_label_ranker(
+            X.tolist(),
+            12,
+            1,
+            [y, y],
+            2,
+            ["queryrmse", "queryrmse"],
+            [0] * 6 + [1] * 6,
+            1,
+            0.1,
+            0,
+            2,
+            1,
+            0.0,
+            tail_bin_fraction=bad,
+        )
 
 
 def test_end_to_end_estimators_pickle_save_clone_and_set_params():
@@ -188,11 +219,20 @@ def test_end_to_end_estimators_pickle_save_clone_and_set_params():
             assert loaded.tail_bin_fraction == 0.2
             np.testing.assert_allclose(loaded.predict(X), preds)
 
+            # Re-setting to an equal value (different object identity) keeps fitted state.
+            est.set_params(tail_bin_fraction=float("0.2"))
+            assert est._is_fitted
+
             # Changing tail_bin_fraction invalidates fitted state.
             est.set_params(tail_bin_fraction=0.1)
             assert not est._is_fitted
 
-        # MultiLabelGBMRanker independent + joint
+        # int 0 equal to default float 0.0 keeps fitted state.
+        m_zero = GBMRegressor(n_estimators=3, learning_rate=0.1, max_depth=2, seed=5).fit(X, y_reg)
+        m_zero.set_params(tail_bin_fraction=0)
+        assert m_zero._is_fitted
+
+        # MultiLabelGBMRanker independent + joint (pickle + save_model/load_model)
         for mode in ("independent", "joint"):
             ml = MultiLabelGBMRanker(
                 n_estimators=4,
@@ -210,6 +250,146 @@ def test_end_to_end_estimators_pickle_save_clone_and_set_params():
             ml_unpickled = pickle.loads(pickle.dumps(ml))
             assert ml_unpickled.tail_bin_fraction == 0.2
             np.testing.assert_allclose(ml_unpickled.predict(X), preds)
+
+            ml_path = Path(tmpdir) / f"ml_{mode}.mlrk"
+            ml.save_model(str(ml_path))
+            ml_loaded = MultiLabelGBMRanker.load_model(str(ml_path))
+            assert ml_loaded.tail_bin_fraction == 0.2
+            np.testing.assert_allclose(ml_loaded.predict(X), preds)
+
+
+def test_spike_min_max_and_center_preserve_full_budget_and_mirror():
+    min_spike = np.concatenate(
+        [np.zeros(49_500, dtype=np.float32), np.arange(1, 501, dtype=np.float32)]
+    )
+    max_spike = np.concatenate(
+        [np.arange(-500, 0, dtype=np.float32), np.zeros(49_500, dtype=np.float32)]
+    )
+    center_spike = np.concatenate(
+        [
+            np.arange(-200, 0, dtype=np.float32),
+            np.zeros(49_600, dtype=np.float32),
+            np.arange(1, 201, dtype=np.float32),
+        ]
+    )
+
+    for name, col in (
+        ("min_spike", min_spike),
+        ("max_spike", max_spike),
+        ("center_spike", center_spike),
+    ):
+        X = col.reshape(-1, 1)
+        y = np.zeros(len(col), dtype=np.float32)
+        model = GBMRegressor(
+            n_estimators=1,
+            learning_rate=0.1,
+            max_depth=2,
+            continuous_binning_strategy="quantile",
+            continuous_binning_max_bins=256,
+            tail_bin_fraction=0.2,
+            seed=0,
+        ).fit(X, y)
+        rust_cuts = model._continuous_feature_quantile_cuts[0]
+        py_cuts = GBMRegressor._derive_dense_feature_quantile_cuts(
+            col.tolist(), len(col), 1, 256, tail_bin_fraction=0.2
+        )[0]
+        assert len(rust_cuts) == 254, f"{name}: expected 254 cuts, got {len(rust_cuts)}"
+        assert all(a < b for a, b in zip(rust_cuts, rust_cuts[1:]))
+        assert py_cuts == rust_cuts
+
+
+def test_boundary_cases_nan_rows_and_mirror_parity():
+    cases = [
+        # (name, column, max_bins, tail_bin_fraction)
+        (
+            "min_bins_max_tail",
+            (np.arange(100, dtype=np.float32) ** 2 * 0.1 + 0.125),
+            17,
+            0.5,
+        ),
+        (
+            "exact_100_rows",
+            np.linspace(0.25, 99.25, 100, dtype=np.float32),
+            17,
+            0.2,
+        ),
+        (
+            "tail_bins_clamp_one",
+            np.linspace(0.25, 999.25, 1000, dtype=np.float32),
+            256,
+            1e-6,
+        ),
+        (
+            "nans_drop_below_100",
+            np.concatenate(
+                [
+                    np.linspace(0.25, 98.25, 99, dtype=np.float32),
+                    np.full(21, np.nan, dtype=np.float32),
+                ]
+            ),
+            17,
+            0.5,
+        ),
+    ]
+    for name, col, max_bins, tail_frac in cases:
+        X = col.reshape(-1, 1)
+        y = np.zeros(len(col), dtype=np.float32)
+        model = GBMRegressor(
+            n_estimators=1,
+            learning_rate=0.1,
+            max_depth=2,
+            continuous_binning_strategy="quantile",
+            continuous_binning_max_bins=max_bins,
+            tail_bin_fraction=tail_frac,
+            seed=0,
+        ).fit(X, y)
+        rust_cuts = model._continuous_feature_quantile_cuts[0]
+        py_cuts = GBMRegressor._derive_dense_feature_quantile_cuts(
+            col.tolist(), len(col), 1, max_bins, tail_bin_fraction=tail_frac
+        )[0]
+        assert len(rust_cuts) <= max_bins - 2, f"{name}: too many cuts"
+        assert all(a < b for a, b in zip(rust_cuts, rust_cuts[1:])), f"{name}: unsorted"
+        assert py_cuts == rust_cuts, f"{name}: Rust/Python mirror mismatch"
+
+
+@pytest.mark.parametrize(
+    "env_var",
+    [
+        "ALLOYGBM_EXPERIMENT_EQUAL_FREQUENCY_BINS",
+        "ALLOYGBM_EXPERIMENT_GREEDY_LOG_SUM_BINS",
+    ],
+)
+def test_experimental_border_methods_unaffected_by_tail_bin_fraction(monkeypatch, env_var: str):
+    monkeypatch.setenv(env_var, "1")
+    col = _tail_distributions()["skewed"]
+    X = col.reshape(-1, 1)
+    y = np.linspace(0.0, 1.0, len(col), dtype=np.float32)
+
+    base = GBMRegressor(
+        n_estimators=1,
+        learning_rate=0.1,
+        max_depth=2,
+        continuous_binning_max_bins=256,
+        tail_bin_fraction=0.0,
+        seed=0,
+    ).fit(X, y)
+    tail = GBMRegressor(
+        n_estimators=1,
+        learning_rate=0.1,
+        max_depth=2,
+        continuous_binning_max_bins=256,
+        tail_bin_fraction=0.2,
+        seed=0,
+    ).fit(X, y)
+
+    assert tail._continuous_feature_quantile_cuts == base._continuous_feature_quantile_cuts
+    py_base = GBMRegressor._derive_dense_feature_quantile_cuts(
+        col.tolist(), len(col), 1, 256, tail_bin_fraction=0.0
+    )
+    py_tail = GBMRegressor._derive_dense_feature_quantile_cuts(
+        col.tolist(), len(col), 1, 256, tail_bin_fraction=0.2
+    )
+    assert py_tail == py_base
 
 
 @pytest.mark.parametrize("estimator_cls", [GBMRegressor, GBMClassifier, GBMRanker])

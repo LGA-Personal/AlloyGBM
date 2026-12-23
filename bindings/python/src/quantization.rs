@@ -484,31 +484,70 @@ pub(crate) fn greedy_cuts_from_distinct_values_with_tail(
 
             let mut hi_start = distinct_count;
             let mut hi_cnt = 0.0_f64;
-            while hi_start > lo_end + 1 && hi_cnt < tail_mass {
+            while hi_start > 1 && hi_cnt < tail_mass {
                 hi_start -= 1;
                 hi_cnt += counts[hi_start];
             }
 
-            let use_lo = lo_end >= 2 && lo_end < distinct_count - 1 && lo_cnt > 0.0;
-            let use_hi = hi_start > if use_lo { lo_end } else { 0 }
-                && (distinct_count - hi_start) >= 2
-                && hi_cnt > 0.0;
+            let use_lo = lo_end >= 2 && lo_end < distinct_count && lo_cnt > 0.0;
+            let use_hi = hi_start >= 1 && (distinct_count - hi_start) >= 2 && hi_cnt > 0.0;
+            let tails_overlap = use_lo && use_hi && lo_end >= hi_start;
 
-            if use_lo || use_hi {
+            if (use_lo || use_hi) && !tails_overlap {
                 let mid_start = if use_lo { lo_end } else { 0 };
                 let mid_end = if use_hi { hi_start } else { distinct_count };
                 if mid_end > mid_start {
-                    let lo_budget = if use_lo { tail_bins.min(lo_end) } else { 0 };
-                    let hi_budget = if use_hi {
+                    let mut lo_budget = if use_lo { tail_bins.min(lo_end) } else { 0 };
+                    let mut hi_budget = if use_hi {
                         tail_bins.min(distinct_count - hi_start)
                     } else {
                         0
                     };
-                    let mid_budget = data_bin_count.saturating_sub(lo_budget + hi_budget);
-                    let mid_cnt = total
-                        - (if use_lo { lo_cnt } else { 0.0 })
-                        - (if use_hi { hi_cnt } else { 0.0 });
-                    if mid_budget >= 2 && mid_cnt > 0.0 {
+                    let mut mid_budget = data_bin_count.saturating_sub(lo_budget + hi_budget);
+                    let mid_distinct = mid_end - mid_start;
+                    if mid_distinct < mid_budget {
+                        let mut surplus = mid_budget - mid_distinct;
+                        mid_budget = mid_distinct;
+                        let lo_cap = if use_lo {
+                            lo_end.saturating_sub(lo_budget)
+                        } else {
+                            0
+                        };
+                        let hi_cap = if use_hi {
+                            (distinct_count - hi_start).saturating_sub(hi_budget)
+                        } else {
+                            0
+                        };
+                        if use_lo && use_hi {
+                            let half = surplus / 2;
+                            let rem = surplus % 2;
+                            let (lo_want, hi_want) = if hi_cap > lo_cap {
+                                (half, half + rem)
+                            } else {
+                                (half + rem, half)
+                            };
+                            let add_lo = lo_want.min(lo_cap);
+                            let add_hi = hi_want.min(hi_cap);
+                            lo_budget += add_lo;
+                            hi_budget += add_hi;
+                            surplus -= add_lo + add_hi;
+                            if surplus > 0 {
+                                let extra_lo = surplus.min(lo_cap - add_lo);
+                                lo_budget += extra_lo;
+                                surplus -= extra_lo;
+                            }
+                            if surplus > 0 {
+                                let extra_hi = surplus.min(hi_cap - add_hi);
+                                hi_budget += extra_hi;
+                            }
+                        } else if use_lo {
+                            lo_budget += surplus.min(lo_cap);
+                        } else {
+                            hi_budget += surplus.min(hi_cap);
+                        }
+                    }
+                    let mid_cnt: f64 = counts[mid_start..mid_end].iter().sum();
+                    if mid_budget >= 1 && mid_cnt > 0.0 {
                         let mut cuts = Vec::with_capacity(data_bin_count - 1);
                         let push_cut = |cuts: &mut Vec<f32>, val: f32| {
                             if cuts.last().is_none_or(|&prev| prev < val) {

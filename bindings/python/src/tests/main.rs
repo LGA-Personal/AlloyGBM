@@ -1620,3 +1620,97 @@ fn validate_tail_bin_fraction_rejects_out_of_range_and_non_finite() {
     .expect_err("invalid tail_bin_fraction must fail before binning");
     assert!(err.to_string().contains("tail_bin_fraction"), "{err}");
 }
+
+#[test]
+fn tail_bin_fraction_preserves_full_budget_on_99_percent_min_and_max_spikes() {
+    // 99% zeros at min + 500 distinct positive values (total 50_000 rows, 501 distinct).
+    let mut min_spike = vec![0.0_f32; 49_500];
+    min_spike.extend((1..=500).map(|i| i as f32));
+    // Mirror: 500 distinct negative values + 99% zeros at max.
+    let mut max_spike: Vec<f32> = (-500..=-1).map(|i| i as f32).collect();
+    max_spike.extend(std::iter::repeat_n(0.0_f32, 49_500));
+
+    let cuts_min =
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(&min_spike, 255, 0.2);
+    let cuts_max =
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(&max_spike, 255, 0.2);
+
+    assert_eq!(cuts_min.len(), 254, "min spike collapsed bin budget");
+    assert_eq!(cuts_max.len(), 254, "max spike collapsed bin budget");
+    assert!(cuts_min.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(cuts_max.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(cuts_min[0], 0.5_f32);
+    assert_eq!(cuts_max[cuts_max.len() - 1], -0.5_f32);
+}
+
+#[test]
+fn tail_bin_fraction_reclaims_surplus_on_two_sided_spike_and_skips_overlap() {
+    // Single central zero spike with 200 distinct negatives and 200 distinct positives.
+    let mut center_spike: Vec<f32> = (-200..=-1).map(|i| i as f32).collect();
+    center_spike.extend(std::iter::repeat_n(0.0_f32, 49_600));
+    center_spike.extend((1..=200).map(|i| i as f32));
+    let cuts =
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(&center_spike, 255, 0.2);
+    assert_eq!(cuts.len(), 254);
+    assert!(cuts.windows(2).all(|pair| pair[0] < pair[1]));
+
+    // Overlapping tails: massive spike at index 150 causes lo_end >= hi_start.
+    let distinct: Vec<f32> = (0..301).map(|i| i as f32).collect();
+    let mut counts = vec![1.0_f64; 301];
+    counts[150] = 10_000.0;
+    let overlap_tail = crate::quantization::greedy_cuts_from_distinct_values_with_tail(
+        &distinct, &counts, 255, 10_300, 0.2,
+    );
+    let overlap_base = crate::quantization::greedy_cuts_from_distinct_values_with_tail(
+        &distinct, &counts, 255, 10_300, 0.0,
+    );
+    assert_eq!(overlap_tail, overlap_base);
+}
+
+#[test]
+fn tail_bin_fraction_boundary_cases_and_nan_row_threshold() {
+    // max_bins=17 (data_bin_count=16) with tail_bin_fraction=0.5 -> tail_bins=4.
+    let values_100: Vec<f32> = (0..100).map(|i| (i as f32).powi(2) * 0.1 + 0.125).collect();
+    let cuts_16_tail =
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(&values_100, 16, 0.5);
+    assert!(cuts_16_tail.len() <= 15);
+    assert!(cuts_16_tail.windows(2).all(|pair| pair[0] < pair[1]));
+
+    // Exact row_count=100 boundary activates tail mode (whereas 99 skips it).
+    let values_100_base =
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(&values_100, 16, 0.0);
+    assert_ne!(
+        cuts_16_tail, values_100_base,
+        "row_count=100 and data_bin_count=16 should activate tail refinement"
+    );
+
+    // tail_bins=1 clamp with tiny positive tail_bin_fraction (1e-6).
+    let values_1k: Vec<f32> = (0..1_000).map(|i| i as f32 + 0.25).collect();
+    let cuts_tiny =
+        crate::quantization::greedy_cuts_from_sorted_values_with_tail(&values_1k, 255, 1e-6);
+    assert!(cuts_tiny.len() <= 254);
+    assert!(cuts_tiny.windows(2).all(|pair| pair[0] < pair[1]));
+
+    // 120 total rows with 21 NaNs leaves 99 non-NaN rows -> tail refinement skipped.
+    let mut with_nans: Vec<f32> = (0..99).map(|i| i as f32 + 0.25).collect();
+    with_nans.extend(std::iter::repeat_n(f32::NAN, 21));
+    let (nan_tail, _) = crate::quantization::derive_dense_feature_quantile_cuts(
+        &with_nans,
+        with_nans.len(),
+        1,
+        17,
+        None,
+        None,
+        0.5,
+    );
+    let (nan_base, _) = crate::quantization::derive_dense_feature_quantile_cuts(
+        &with_nans,
+        with_nans.len(),
+        1,
+        17,
+        None,
+        None,
+        0.0,
+    );
+    assert_eq!(nan_tail, nan_base);
+}

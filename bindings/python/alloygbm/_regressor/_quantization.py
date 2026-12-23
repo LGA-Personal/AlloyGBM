@@ -478,17 +478,18 @@ class _QuantizationMixin:
 
                 hi_start = distinct_count
                 hi_cnt = 0.0
-                while hi_start > lo_end + 1 and hi_cnt < tail_mass:
+                while hi_start > 1 and hi_cnt < tail_mass:
                     hi_start -= 1
                     hi_cnt += counts[hi_start]
 
-                use_lo = lo_end >= 2 and lo_end < distinct_count - 1 and lo_cnt > 0.0
+                use_lo = lo_end >= 2 and lo_end < distinct_count and lo_cnt > 0.0
                 use_hi = (
-                    hi_start > (lo_end if use_lo else 0)
+                    hi_start >= 1
                     and (distinct_count - hi_start) >= 2
                     and hi_cnt > 0.0
                 )
-                if use_lo or use_hi:
+                tails_overlap = use_lo and use_hi and lo_end >= hi_start
+                if (use_lo or use_hi) and not tails_overlap:
                     mid_start = lo_end if use_lo else 0
                     mid_end = hi_start if use_hi else distinct_count
                     if mid_end > mid_start:
@@ -499,12 +500,41 @@ class _QuantizationMixin:
                             else 0
                         )
                         mid_budget = max(data_bin_count - (lo_budget + hi_budget), 0)
-                        mid_cnt = (
-                            total
-                            - (lo_cnt if use_lo else 0.0)
-                            - (hi_cnt if use_hi else 0.0)
-                        )
-                        if mid_budget >= 2 and mid_cnt > 0.0:
+                        mid_distinct = mid_end - mid_start
+                        if mid_distinct < mid_budget:
+                            surplus = mid_budget - mid_distinct
+                            mid_budget = mid_distinct
+                            lo_cap = max(lo_end - lo_budget, 0) if use_lo else 0
+                            hi_cap = (
+                                max((distinct_count - hi_start) - hi_budget, 0)
+                                if use_hi
+                                else 0
+                            )
+                            if use_lo and use_hi:
+                                half = surplus // 2
+                                rem = surplus % 2
+                                if hi_cap > lo_cap:
+                                    lo_want, hi_want = half, half + rem
+                                else:
+                                    lo_want, hi_want = half + rem, half
+                                add_lo = min(lo_want, lo_cap)
+                                add_hi = min(hi_want, hi_cap)
+                                lo_budget += add_lo
+                                hi_budget += add_hi
+                                surplus -= add_lo + add_hi
+                                if surplus > 0:
+                                    extra_lo = min(surplus, lo_cap - add_lo)
+                                    lo_budget += extra_lo
+                                    surplus -= extra_lo
+                                if surplus > 0:
+                                    extra_hi = min(surplus, hi_cap - add_hi)
+                                    hi_budget += extra_hi
+                            elif use_lo:
+                                lo_budget += min(surplus, lo_cap)
+                            else:
+                                hi_budget += min(surplus, hi_cap)
+                        mid_cnt = sum(counts[mid_start:mid_end])
+                        if mid_budget >= 1 and mid_cnt > 0.0:
                             cuts: list[float] = []
 
                             def push_cut(val: float) -> None:

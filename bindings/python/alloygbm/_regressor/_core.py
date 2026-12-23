@@ -1804,7 +1804,7 @@ class _GBMEstimatorCore(
                 if (
                     self._is_fitted
                     and name in fitted_sensitive_params
-                    and getattr(self, name) is not value
+                    and getattr(self, name) != value
                 ):
                     invalidate_fitted_state = True
                 setattr(self, name, value)
