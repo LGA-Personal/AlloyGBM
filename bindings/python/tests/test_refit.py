@@ -241,6 +241,37 @@ def test_native_hard_leaf_refit_matches_numpy():
     assert lb == pytest.approx(la, rel=1e-3)
 
 
+def test_native_squared_leaf_refit_matches_conjugate_gradients():
+    X, y = _regression(n=400)
+    model = GBMRegressor(n_estimators=20, seed=0).fit(X, y)
+    s = TreeStructure.from_model(model)
+    matrix = model._predictor_input_matrix(X)
+    z = s.leaf_matrix(matrix)
+    for lam in (0.3, 10.0):
+        exact = refit_leaf_values(s, z, y, "squared", lam, backend="numpy")
+        native = refit_leaf_values(s, z, y, "squared", lam, matrix=matrix, backend="auto")
+        np.testing.assert_allclose(native, exact, atol=1e-4)
+
+
+def test_warm_started_leaf_refits_reach_the_same_optimum():
+    X, y = _classification(n=300, k=3)
+    model = GBMClassifier(n_estimators=8, seed=0).fit(X, y)
+    s = TreeStructure.from_model(model)
+    matrix = model._predictor_input_matrix(X)
+    z = s.leaf_matrix(matrix)
+    y_enc = y.astype(float)
+    cold = refit_leaf_values(s, z, y_enc, "softmax", 1.0, matrix=matrix)
+    start = refit_leaf_values(s, z, y_enc, "softmax", 30.0, matrix=matrix)
+    warm = refit_leaf_values(s, z, y_enc, "softmax", 1.0, matrix=matrix, init=start)
+    np.testing.assert_allclose(warm, cold, atol=1e-3)
+    def soft(init=None):
+        ensemble = SoftEnsemble(s, feature_scales(matrix), 0.2, train_thresholds=False)
+        return ensemble.fit(matrix, y_enc, "softmax", 1.0, z=z, init=init).leaf_value
+
+    soft_cold, soft_warm = soft(), soft(cold)
+    np.testing.assert_allclose(soft_warm, soft_cold, atol=1e-3)
+
+
 def test_refit_estimator_pickles_and_predicts_the_same():
     import pickle
 

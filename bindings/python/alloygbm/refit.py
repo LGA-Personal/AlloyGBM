@@ -27,12 +27,14 @@ Supported objectives: squared error, binary log-loss and multiclass softmax.
 Categorical splits and missing values are routed hard (as in the booster);
 linear leaves are not supported.
 
-The soft passes and the soft leaf refit run in the Rust engine
-(``alloygbm_predictor::soft``, L-BFGS over row blocks in parallel; set
-``RAYON_NUM_THREADS`` to limit threads), as do hard refits for log loss and
-softmax. Squared-error hard refits use exact conjugate gradients in scipy,
-and ``train_thresholds=True`` runs in numpy. ``backend="numpy"`` forces the
-reference implementation.
+The soft passes and every leaf refit, soft or hard, run in the Rust engine
+(``alloygbm_predictor::soft``; set ``RAYON_NUM_THREADS`` to limit threads).
+A refit routes the training rows once, stores each row's leaf weights, and
+runs L-BFGS preconditioned by the Hessian diagonal over them. The settings
+search warm-starts each refit from its neighbour on the lambda and
+temperature path (the leaf refit is convex, so this saves iterations without
+changing the optimum). ``train_thresholds=True`` runs in numpy, and
+``backend="numpy"`` forces the reference implementation.
 """
 
 from __future__ import annotations
@@ -343,7 +345,9 @@ def refit_leaf_values(
 
     When ``matrix`` (the rows in predictor space) is given and the model has
     the native engine, the refit runs in Rust (L-BFGS from the boosted values);
-    otherwise in numpy/scipy (exact conjugate gradients for squared error).
+    otherwise in numpy/scipy (conjugate gradients for squared error).
+    ``init`` is a warm start; the problem is convex, so it only changes how
+    many iterations the solver needs.
     """
     v0 = structure.leaf_value
     if not math.isfinite(lam):
@@ -352,14 +356,14 @@ def refit_leaf_values(
     base = np.broadcast_to(structure.baselines, (z.shape[0], structure.output_count))
     out = structure.leaf_output
     pen = lam * leaf_penalty_weights(z, w, penalty)
-    # Squared error is solved exactly by conjugate gradients on the sparse leaf
-    # matrix; log loss and softmax use the engine's hard walk + L-BFGS.
-    native = objective != "squared" or backend == "native"
-    if native and matrix is not None and init is None and structure.use_native(backend, matrix):
+    # The engine (preconditioned L-BFGS on the stored routing) handles every
+    # objective; without it, squared error uses conjugate gradients on the
+    # sparse leaf matrix and the others scipy's L-BFGS-B.
+    if matrix is not None and structure.use_native(backend, matrix):
         values, _, _ = structure.native.soft_refit_leaves(
             np.ascontiguousarray(matrix), np.asarray(y, np.float64), w, objective,
             structure.hard_inv_tau(), np.asarray(v0, np.float64), np.asarray(pen, np.float64),
-            int(max_iter), 0.0,
+            int(max_iter), 0.0, None if init is None else np.asarray(init, np.float64),
         )
         return np.asarray(values)
     if objective == "squared":
@@ -628,8 +632,13 @@ class SoftEnsemble:
         max_iter: int = 100,
         penalty: str = "leaf_size",
         z=None,
+        init: np.ndarray | None = None,
     ) -> "SoftEnsemble":
-        """Tune leaf values and thresholds jointly (L-BFGS on the full batch)."""
+        """Tune leaf values and thresholds jointly (L-BFGS on the full batch).
+
+        ``init`` warm-starts the leaf values (the leaf-only refit is convex,
+        so it only changes the number of iterations).
+        """
         from scipy.optimize import minimize
 
         s = self.structure
@@ -640,21 +649,25 @@ class SoftEnsemble:
         # the number of training rows that reach its node.
         z = s.leaf_matrix(matrix) if z is None else z
         leaf_w = leaf_penalty_weights(z, w, penalty)
-        if penalty == "uniform":
-            node_w = np.ones(s.n_nodes)
-        else:
-            node_w = np.maximum(np.asarray((s.m_left + s.m_right) @ np.asarray(z.T @ w, float)), 1.0)
         pen_v = lam * leaf_w
-        pen_t = lam_t * node_w
-        train_t = self.trainable
+        if init is not None:
+            self.leaf_value = np.asarray(init, dtype=np.float64).copy()
         if not self.train_thresholds and self._native_ok(matrix, self.threshold):
             values, n_iter, _ = s.native.soft_refit_leaves(
                 np.ascontiguousarray(matrix), np.asarray(y, np.float64), w, objective, self.inv_tau(),
                 np.asarray(v0, np.float64), np.asarray(pen_v, np.float64), int(max_iter), self.prune,
+                None if init is None else np.asarray(self.leaf_value, np.float64),
             )
             self.leaf_value = np.asarray(values)
             self.n_iter_ = int(n_iter)
             return self
+        # Threshold weights (rows reaching each node) only matter on this path.
+        if penalty == "uniform":
+            node_w = np.ones(s.n_nodes)
+        else:
+            node_w = np.maximum(np.asarray((s.m_left + s.m_right) @ np.asarray(z.T @ w, float)), 1.0)
+        pen_t = lam_t * node_w
+        train_t = self.trainable
 
         def fun(theta: np.ndarray):
             v = theta[:n_leaves]
@@ -800,9 +813,12 @@ class _RefitBase:
         return list(grid)
 
     def _apply(
-        self, structure, matrix, y_enc, objective, candidate, sample_weight, z=None, scale=None
+        self, structure, matrix, y_enc, objective, candidate, sample_weight, z=None, scale=None, init=None
     ) -> dict:
-        """Fit one candidate on ``matrix``; returns a picklable state for :meth:`_predict_state`."""
+        """Fit one candidate on ``matrix``; returns a picklable state for :meth:`_predict_state`.
+
+        ``init`` warm-starts the leaf values of a "leaves" or "soft" candidate.
+        """
         kind, lam, temp = candidate
         if kind == "base":
             return {"kind": "hard", "leaf_value": structure.leaf_value.copy()}
@@ -811,7 +827,7 @@ class _RefitBase:
             if kind == "leaves":
                 values = refit_leaf_values(
                     structure, z, y_enc, objective, lam, max_iter=self.max_iter,
-                    sample_weight=sample_weight, matrix=matrix, backend=self.backend,
+                    sample_weight=sample_weight, matrix=matrix, backend=self.backend, init=init,
                 )
             else:
                 values = refit_tree_scales(
@@ -825,7 +841,7 @@ class _RefitBase:
                 backend=self.backend,
             ).fit(
                 matrix, y_enc, objective, lam, max_iter=min(self.max_iter, 100), z=z,
-                sample_weight=sample_weight,
+                sample_weight=sample_weight, init=init,
             )
             return {
                 "kind": "soft", "leaf_value": soft.leaf_value, "threshold": soft.threshold,
@@ -900,22 +916,32 @@ class _RefitBase:
                 f"{inner_structure.n_leaves} leaves exceed max_refit_leaves={self.max_refit_leaves}"
             )
 
-        def _score(cand):
+        def _score(cand, init=None):
             state = self._apply(
-                inner_structure, m_train, y_tr, objective, cand, w_train, z=z_train, scale=scale
+                inner_structure, m_train, y_tr, objective, cand, w_train, z=z_train, scale=scale, init=init
             )
-            scores[cand] = _mean_loss(objective, self._predict_state(inner_structure, m_val, state), y_va)
+            score = _mean_loss(objective, self._predict_state(inner_structure, m_val, state), y_va)
+            return score, state["leaf_value"]
 
         hard_kind = "trees" if self.mode == "trees" else "leaves"
         lams = [] if self.skipped_reason_ else self._lambda_grid()
-        for lam in lams:
-            _score((hard_kind, lam, None))
+        # Leaf refits are convex, so each one warm-starts from its neighbour:
+        # strongest shrinkage first (closest to the boosted values), then down.
+        hard_scores, hard_values, prev = {}, {}, None
+        for lam in sorted(lams, reverse=True):
+            cand = (hard_kind, lam, None)
+            hard_scores[cand], hard_values[lam] = _score(cand, init=prev if hard_kind == "leaves" else None)
+            prev = hard_values[lam]
+        for lam in lams:  # keep the grid's order for ties
+            scores[(hard_kind, lam, None)] = hard_scores[(hard_kind, lam, None)]
         if self.mode == "soft" and lams:
             # Soft refits are costly: reuse the best hard-refit strength.
             hard = {k: v for k, v in scores.items() if k[0] == "leaves"}
             lam_star = min(hard, key=hard.get)[1] if min(hard.values()) < scores[base_key] else max(lams)
+            prev = hard_values[lam_star]
             for temp in self.temperatures:
-                _score(("soft", lam_star, float(temp)))
+                cand = ("soft", lam_star, float(temp))
+                scores[cand], prev = _score(cand, init=prev)
         base_score = scores[base_key]
         best = min(scores, key=scores.get)
         if best[0] != "base" and scores[best] > base_score * (1.0 - self.min_improvement):
