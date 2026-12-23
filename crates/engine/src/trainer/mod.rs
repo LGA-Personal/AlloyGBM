@@ -518,9 +518,7 @@ impl Trainer {
             .as_deref()
             .or(dataset.time_index.as_deref())
             .ok_or_else(|| {
-                EngineError::InvalidConfig(
-                    "era_split_mode requires eras or time_index".to_string(),
-                )
+                EngineError::InvalidConfig("era_split_mode requires eras or time_index".to_string())
             })?;
         if eras.len() != dataset.row_count() {
             return Err(EngineError::InvalidConfig(format!(
@@ -1215,13 +1213,14 @@ impl Trainer {
         validate_neutralization_fit_contract_for_support(&self.params, dataset, false)?;
         validate_warm_start_neutralization_contract(&self.params, warm_start.is_some(), dataset)?;
         let era_state = self.resolve_era_buckets(dataset)?;
-        let era_tree_ctx = era_state
-            .as_ref()
-            .map(|(buckets, num_buckets, config)| EraTreeContext {
-                era_buckets: buckets.as_slice(),
-                num_buckets: *num_buckets,
-                config: *config,
-            });
+        let era_tree_ctx =
+            era_state
+                .as_ref()
+                .map(|(buckets, num_buckets, config)| EraTreeContext {
+                    era_buckets: buckets.as_slice(),
+                    num_buckets: *num_buckets,
+                    config: *config,
+                });
         let vector_leaves =
             self.params.multiclass_strategy == alloygbm_core::MulticlassStrategy::VectorLeaves;
         if vector_leaves {
@@ -2723,13 +2722,14 @@ impl Trainer {
         };
         let active_dataset = owned_dataset.as_ref().unwrap_or(dataset);
         let era_state = self.resolve_era_buckets(active_dataset)?;
-        let era_tree_ctx = era_state
-            .as_ref()
-            .map(|(buckets, num_buckets, config)| EraTreeContext {
-                era_buckets: buckets.as_slice(),
-                num_buckets: *num_buckets,
-                config: *config,
-            });
+        let era_tree_ctx =
+            era_state
+                .as_ref()
+                .map(|(buckets, num_buckets, config)| EraTreeContext {
+                    era_buckets: buckets.as_slice(),
+                    num_buckets: *num_buckets,
+                    config: *config,
+                });
         let fit_contract =
             self.evaluate_fit_contract_on_active_dataset(active_dataset, objective)?;
         let gradient_projector = if let Some(config) = gradient_neutralization_config(&self.params)

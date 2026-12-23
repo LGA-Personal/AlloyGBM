@@ -5,9 +5,7 @@
 //! node-level parallelism in `build_tree_level_wise` never spawns nested Rayon
 //! work, and accumulation order is strictly deterministic across `n_jobs`.
 
-use alloygbm_core::{
-    BinColumn, EraSplitMode, HistogramBundle, NodeStats, SplitCandidate,
-};
+use alloygbm_core::{BinColumn, EraSplitMode, HistogramBundle, NodeStats, SplitCandidate};
 use alloygbm_engine::{
     CategoricalFeatureInfo, EngineError, EngineResult, EraSplitContext, SplitNoise,
     SplitSelectionOptions,
@@ -212,10 +210,11 @@ fn score_split_candidate(
         return None;
     }
 
-    let pool_gain =
-        leaf_gain(pool_lg, pool_lh, l1, l2) + leaf_gain(pool_rg, pool_rh, l1, l2)
-            - totals.node_parent_gain;
-    if !pool_gain.is_finite() || pool_gain <= 0.0 || pool_gain <= f64::from(era_context.min_split_gain)
+    let pool_gain = leaf_gain(pool_lg, pool_lh, l1, l2) + leaf_gain(pool_rg, pool_rh, l1, l2)
+        - totals.node_parent_gain;
+    if !pool_gain.is_finite()
+        || pool_gain <= 0.0
+        || pool_gain <= f64::from(era_context.min_split_gain)
     {
         return None;
     }
@@ -375,7 +374,13 @@ fn fill_era_feature_histogram(
                 let slot = map_bin(u16::from(col[row]))?;
                 let bucket = era_context.era_buckets[row] as usize;
                 let gp = era_context.gradients[row];
-                scratch.add_sample(slot, bucket, num_buckets, f64::from(gp.grad), f64::from(gp.hess));
+                scratch.add_sample(
+                    slot,
+                    bucket,
+                    num_buckets,
+                    f64::from(gp.grad),
+                    f64::from(gp.hess),
+                );
             }
         }
         Some(BinColumn::U16(col)) => {
@@ -384,7 +389,13 @@ fn fill_era_feature_histogram(
                 let slot = map_bin(col[row])?;
                 let bucket = era_context.era_buckets[row] as usize;
                 let gp = era_context.gradients[row];
-                scratch.add_sample(slot, bucket, num_buckets, f64::from(gp.grad), f64::from(gp.hess));
+                scratch.add_sample(
+                    slot,
+                    bucket,
+                    num_buckets,
+                    f64::from(gp.grad),
+                    f64::from(gp.hess),
+                );
             }
         }
         None => {
@@ -393,14 +404,24 @@ fn fill_era_feature_histogram(
                 let slot = map_bin(bm.bin_at(row, feature_index))?;
                 let bucket = era_context.era_buckets[row] as usize;
                 let gp = era_context.gradients[row];
-                scratch.add_sample(slot, bucket, num_buckets, f64::from(gp.grad), f64::from(gp.hess));
+                scratch.add_sample(
+                    slot,
+                    bucket,
+                    num_buckets,
+                    f64::from(gp.grad),
+                    f64::from(gp.hess),
+                );
             }
         }
     }
     Ok(())
 }
 
-fn build_cat_bitset(num_categories: usize, categories: &[(u16, f64, f64, u32)], prefix_end: usize) -> Vec<u8> {
+fn build_cat_bitset(
+    num_categories: usize,
+    categories: &[(u16, f64, f64, u32)],
+    prefix_end: usize,
+) -> Vec<u8> {
     let mut bitset = vec![0_u8; num_categories.div_ceil(8)];
     for &(bin_id, _, _, _) in &categories[..=prefix_end] {
         let byte_idx = (bin_id / 8) as usize;

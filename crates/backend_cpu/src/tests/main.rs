@@ -4761,11 +4761,14 @@ fn era_splitting_prefers_persistent_feature_over_regime_spike() {
         for r in 0..rows_per_era {
             let f0 = if (r % 2) == 0 { 0_u8 } else { 1_u8 };
             let f1 = if ((r / 2) % 2) == 0 { 0_u8 } else { 1_u8 };
-            let y = (if f0 == 1 { f0_eff } else { -f0_eff })
-                + (if f1 == 1 { f1_eff } else { -f1_eff });
+            let y =
+                (if f0 == 1 { f0_eff } else { -f0_eff }) + (if f1 == 1 { f1_eff } else { -f1_eff });
             bins.push(f0);
             bins.push(f1);
-            gradients.push(GradientPair { grad: -y, hess: 1.0 });
+            gradients.push(GradientPair {
+                grad: -y,
+                hess: 1.0,
+            });
             eras.push(era as u8);
         }
     }
@@ -4870,16 +4873,26 @@ fn era_splitting_handles_categorical_and_missing_values() {
     for era in 0..4_u8 {
         for r in 0..10_usize {
             let cat = (r % 4) as u8;
-            let num = if r == 9 { MISSING_BIN_U8 } else { (r % 2) as u8 };
-            let y = if cat == 0 || cat == 2 { 3.0_f32 } else { -3.0_f32 }
-                + if num == 1 || num == MISSING_BIN_U8 {
-                    1.0_f32
-                } else {
-                    -1.0_f32
-                };
+            let num = if r == 9 {
+                MISSING_BIN_U8
+            } else {
+                (r % 2) as u8
+            };
+            let y = if cat == 0 || cat == 2 {
+                3.0_f32
+            } else {
+                -3.0_f32
+            } + if num == 1 || num == MISSING_BIN_U8 {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
             bins.push(cat);
             bins.push(num);
-            gradients.push(GradientPair { grad: -y, hess: 1.0 });
+            gradients.push(GradientPair {
+                grad: -y,
+                hess: 1.0,
+            });
             eras.push(era);
         }
     }
@@ -4927,7 +4940,12 @@ fn era_splitting_handles_categorical_and_missing_values() {
 
     // Numeric-only with missing values learns default_left=false when missing aligns with bin 1.
     let num_only_hist = CpuBackend
-        .build_histograms(&matrix, &gradients, &node, &[FeatureTile::new(1, 2).unwrap()])
+        .build_histograms(
+            &matrix,
+            &gradients,
+            &node,
+            &[FeatureTile::new(1, 2).unwrap()],
+        )
         .expect("num hist");
     let num_split = CpuBackend
         .best_split_era(
@@ -5073,4 +5091,3 @@ fn era_splitting_end_to_end_level_leaf_multiclass_and_determinism() {
         .expect("multiclass era split fit");
     assert_eq!(mc_summary.rounds_completed, 4);
 }
-

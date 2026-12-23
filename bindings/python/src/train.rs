@@ -11,8 +11,8 @@ use crate::params::{
     build_train_params, parse_boosting_mode, parse_dro_config, parse_era_split_config,
     parse_factor_exposure_matrix, parse_leaf_model, parse_leaf_solver,
     parse_morph_config_from_pydict, parse_multiclass_hessian, parse_multiclass_sketch,
-    parse_multiclass_strategy, parse_neutralization_config, parse_training_policy, parse_tree_growth,
-    validate_neutralization_leaf_model,
+    parse_multiclass_strategy, parse_neutralization_config, parse_training_policy,
+    parse_tree_growth, validate_neutralization_leaf_model,
 };
 use crate::pyclasses::{
     NativeFeatureBundlingDiagnostics, NativeResolvedTrainingPolicy, NativeTrainingResult,

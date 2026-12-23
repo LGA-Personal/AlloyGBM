@@ -11333,6 +11333,8 @@ fn era_split_validation_and_bucketing() {
         1,
     )
     .expect_err("missing eras and time_index must error");
-    assert!(err.to_string().contains("era_split_mode requires eras or time_index"));
+    assert!(
+        err.to_string()
+            .contains("era_split_mode requires eras or time_index")
+    );
 }
-
