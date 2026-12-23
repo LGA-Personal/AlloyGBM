@@ -33,9 +33,13 @@
   7.7% over 22 regression datasets (10.7% at 600 rows, 4.3% at 6,000;
   CatBoost's defaults 11.4%) and log loss 4.6% over 18 classification
   datasets (all 18 better; CatBoost 3.1%). One dataset got worse by more
-  than 0.1% (friedman3 at 6,000 rows, +3.4%). Fitting costs roughly
-  25-250x a plain fit (mostly the settings search) and soft prediction
-  2.5-4.5x plain prediction. Opt-in and not exported at top level; the
+  than 0.1% (friedman3 at 6,000 rows, +3.4%). On main with the new
+  regression defaults the regression gain is 7.5% (CatBoost 7.7%).
+  Fitting costs roughly 3-20x a plain fit and soft prediction 2-4x plain
+  prediction: each refit routes the rows once and reuses the stored leaf
+  weights, L-BFGS is preconditioned by the Hessian diagonal, and the
+  settings search warm-starts along its path (same picks, 3-17x faster
+  than the first version). Opt-in and not exported at top level; the
   soft passes and leaf refit run in a new `alloygbm_predictor::soft`
   module, and `Predictor::tree_arrays()` exports the fitted trees as flat
   arrays.
