@@ -1550,7 +1550,11 @@ fn tail_bin_fraction_weighted_cuts_are_scale_invariant() {
         .collect();
     let weights_f32: Vec<f32> = (0..2_000).map(|i| 1.0 + (i % 7) as f32 * 0.5).collect();
     let weights_f64: Vec<f64> = weights_f32.iter().map(|&w| f64::from(w)).collect();
-    let base: Vec<(f32, f32)> = values.iter().copied().zip(weights_f32.iter().copied()).collect();
+    let base: Vec<(f32, f32)> = values
+        .iter()
+        .copied()
+        .zip(weights_f32.iter().copied())
+        .collect();
 
     let expected = crate::quantization::greedy_cuts_from_weighted_values_with_tail(&base, 255, 0.2);
     assert!(expected.len() <= 254);

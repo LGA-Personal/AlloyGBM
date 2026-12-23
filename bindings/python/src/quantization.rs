@@ -447,6 +447,15 @@ fn midpoint_cut(lower: f32, upper: f32) -> f32 {
 /// binds, because a bin always holds at least one row, so it is dropped
 /// here: that keeps unweighted results identical to LightGBM while making
 /// weighted cuts invariant to rescaling the weights.
+/// `tail_bin_fraction` (in `[0.0, 0.5]`, default `0.0`) controls the share of
+/// the **data-bin budget** allocated to the extreme lower and upper tails, NOT
+/// the fraction of rows treated as tail. The tail mass itself is fixed at 2%
+/// of total weight per side; up to `tail_bin_fraction / 2` of
+/// `data_bin_count` is reserved for each side (with unused middle-section
+/// budget reclaimed on heavily spiked columns). Allocating extra bins to the
+/// tails removes resolution from the bulk and can hurt accuracy when the
+/// target signal lies mostly in the middle of the distribution (e.g.,
+/// Student-t features with bulk signal).
 pub(crate) fn greedy_cuts_from_distinct_values_with_tail(
     distinct_values: &[f32],
     counts: &[f64],
@@ -950,13 +959,11 @@ pub(crate) fn derive_dense_feature_quantile_cuts(
             }
             column.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
             match border_method {
-                QuantileBorderMethod::Greedy => {
-                    greedy_cuts_from_weighted_values_with_tail(
-                        &column,
-                        data_bin_count,
-                        tail_bin_fraction,
-                    )
-                }
+                QuantileBorderMethod::Greedy => greedy_cuts_from_weighted_values_with_tail(
+                    &column,
+                    data_bin_count,
+                    tail_bin_fraction,
+                ),
                 QuantileBorderMethod::EqualFrequency => {
                     quantile_cuts_from_weighted_values(&column, data_bin_count)
                 }
@@ -979,13 +986,11 @@ pub(crate) fn derive_dense_feature_quantile_cuts(
             }
             column.sort_unstable_by(f32::total_cmp);
             match border_method {
-                QuantileBorderMethod::Greedy => {
-                    greedy_cuts_from_sorted_values_with_tail(
-                        &column,
-                        data_bin_count,
-                        tail_bin_fraction,
-                    )
-                }
+                QuantileBorderMethod::Greedy => greedy_cuts_from_sorted_values_with_tail(
+                    &column,
+                    data_bin_count,
+                    tail_bin_fraction,
+                ),
                 QuantileBorderMethod::EqualFrequency => {
                     quantile_cuts_from_sorted_values(&column, data_bin_count)
                 }

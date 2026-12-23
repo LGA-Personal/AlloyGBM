@@ -4,6 +4,15 @@
 
 ### Added
 
+- **Tail-aware 8-bit quantile binning (`tail_bin_fraction`, default `0.0`).**
+  Reserves up to `tail_bin_fraction` (in `[0.0, 0.5]`) of the data-bin budget
+  for the extreme lower and upper 2% tails (fixed 2% tail mass per side) under
+  `continuous_binning_strategy="quantile"`, keeping total bins within
+  `continuous_binning_max_bins` (`u8` storage unchanged at 256). Improves
+  tail-sensitive heavy-tailed regression and imbalanced classification, while
+  reducing bulk resolution when signal lives in the middle of the distribution
+  (see `docs/benchmarks/tail_bin_fraction_v1.md`). Default `0.0` is
+  byte-identical to before.
 - Optional fit-time `time_limit` for regression and classification. A monotonic budget includes Python/native preparation and automatic-round phases; native training stops at complete-round boundaries and reports `TimeBudgetReached`. `None` preserves unrestricted model bytes.
 
 - **Prediction intervals: `alloygbm.conformal.LoBoost` and `SplitConformal`.**
