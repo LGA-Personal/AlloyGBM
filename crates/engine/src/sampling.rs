@@ -719,20 +719,36 @@ pub(crate) fn mvs_partition_and_reweight(
             total
         };
 
-        let mut lo = 1e-30_f64;
+        let lo = (w_min_pos * 0.5).clamp(f64::MIN_POSITIVE, 1e-30_f64);
         let mut hi = w_max / (f - p_floor).max(1e-12);
+        if !hi.is_finite() {
+            hi = f64::MAX * 0.5;
+        }
         while eval_expected(hi) > target && hi < 1e200 {
-            hi *= 2.0;
-        }
-        for _ in 0..60 {
-            let mid = 0.5 * (lo + hi);
-            if eval_expected(mid) > target {
-                lo = mid;
-            } else {
-                hi = mid;
+            let next_hi = hi * 2.0;
+            if !next_hi.is_finite() {
+                break;
             }
+            hi = next_hi;
         }
-        Some(0.5 * (lo + hi))
+        let mut log_lo = lo.ln();
+        let mut log_hi = hi.ln();
+        if eval_expected(log_lo.exp()) <= target {
+            Some(lo)
+        } else if eval_expected(log_hi.exp()) >= target {
+            Some(hi)
+        } else {
+            for _ in 0..64 {
+                let log_mid = 0.5 * (log_lo + log_hi);
+                let mid = log_mid.exp();
+                if eval_expected(mid) > target {
+                    log_lo = log_mid;
+                } else {
+                    log_hi = log_mid;
+                }
+            }
+            Some((0.5 * (log_lo + log_hi)).exp())
+        }
     } else {
         None
     };

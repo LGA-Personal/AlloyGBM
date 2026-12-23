@@ -3236,3 +3236,90 @@ fn joint_mvs_diverges_from_standard_and_is_deterministic() {
         .expect("multi-output leaf");
     assert_ne!(leaf_standard, leaf_mvs);
 }
+
+#[test]
+fn joint_mvs_validates_reg_and_supports_full_subsample_and_explicit_reg() {
+    use alloygbm_core::BoostingMode;
+
+    let n_rows = 120;
+    let feature_count = 1;
+    let targets_0: Vec<f32> = (0..n_rows)
+        .map(|i| if i < n_rows / 3 { -5.0 } else { 0.1 * (i % 5) as f32 })
+        .collect();
+    let targets_1: Vec<f32> = targets_0.iter().map(|&t| -t).collect();
+    let bins: Vec<u8> = (0..n_rows).map(|i| (i % 6) as u8).collect();
+    let binned_matrix = BinnedMatrix::new(n_rows, feature_count, 5, bins).expect("bm");
+
+    for bad_reg in [-1.0_f32, f32::NAN, f32::INFINITY] {
+        let params = TrainParams {
+            boosting_mode: BoostingMode::Mvs { reg: Some(bad_reg) },
+            ..TrainParams::default()
+        };
+        let err = fit_joint_multi_output(
+            &params,
+            feature_count,
+            &binned_matrix,
+            &[targets_0.clone(), targets_1.clone()],
+            None,
+            &[JointObjective::SquaredError, JointObjective::SquaredError],
+            2,
+        )
+        .expect_err("invalid mvs_reg must fail on direct joint call");
+        assert!(err.contains("mvs_reg"), "unexpected error: {err}");
+    }
+
+    let full_std = fit_joint_multi_output(
+        &TrainParams {
+            seed: 5,
+            row_subsample: 1.0,
+            max_depth: 2,
+            min_data_in_leaf: 1,
+            boosting_mode: BoostingMode::Standard,
+            ..TrainParams::default()
+        },
+        feature_count,
+        &binned_matrix,
+        &[targets_0.clone(), targets_1.clone()],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        2,
+    )
+    .expect("standard full fit");
+    let full_mvs = fit_joint_multi_output(
+        &TrainParams {
+            seed: 5,
+            row_subsample: 1.0,
+            max_depth: 2,
+            min_data_in_leaf: 1,
+            boosting_mode: BoostingMode::Mvs { reg: None },
+            ..TrainParams::default()
+        },
+        feature_count,
+        &binned_matrix,
+        &[targets_0.clone(), targets_1.clone()],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        2,
+    )
+    .expect("mvs full fit");
+    assert_eq!(full_std.model.stumps, full_mvs.model.stumps);
+
+    let explicit_reg = fit_joint_multi_output(
+        &TrainParams {
+            seed: 5,
+            row_subsample: 0.4,
+            max_depth: 2,
+            min_data_in_leaf: 1,
+            boosting_mode: BoostingMode::Mvs { reg: Some(1.0) },
+            ..TrainParams::default()
+        },
+        feature_count,
+        &binned_matrix,
+        &[targets_0, targets_1],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        2,
+    )
+    .expect("mvs explicit reg fit");
+    assert!(!explicit_reg.model.stumps.is_empty());
+}

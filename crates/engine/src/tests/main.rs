@@ -11508,3 +11508,217 @@ fn mvs_single_output_and_multiclass_end_to_end() {
     assert!(!mc_a.model.class_stumps.is_empty());
     assert_eq!(mc_a.model.class_stumps, mc_b.model.class_stumps);
 }
+
+#[test]
+fn mvs_extreme_heavy_tail_and_degenerate_inputs() {
+    // Case 1: 1 outlier row w=1e20, 999 rows w=1.0, f=0.5.
+    let n = 1_000_usize;
+    let rounds = 50_usize;
+    let huge_tail: Vec<GradientPair> = (0..n)
+        .map(|i| GradientPair {
+            grad: if i == 0 { 1e20 } else { 1.0 },
+            hess: 0.0,
+        })
+        .collect();
+    let mut huge_total = 0_usize;
+    for r in 0..rounds {
+        let mut buf = huge_tail.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: Some(0.0) },
+            n,
+            0.5,
+            0x0005_EED1,
+            r as u64,
+            &mut buf,
+        );
+        assert_eq!(sel.selected[0], 0, "huge outlier must always be selected");
+        assert_eq!(buf[0].grad, huge_tail[0].grad, "huge outlier must be unscaled");
+        huge_total += sel.selected.len();
+    }
+    let huge_mean = huge_total as f64 / rounds as f64;
+    assert!(
+        (huge_mean - 500.0).abs() / 500.0 < 0.05,
+        "expected mean selected near 500 for 1e20 tail, got {huge_mean:.2}"
+    );
+
+    // Case 2: 1 outlier row w=1.0, 999 rows w=1e-20, f=0.5.
+    let tiny_tail: Vec<GradientPair> = (0..n)
+        .map(|i| GradientPair {
+            grad: if i == 0 { 1.0 } else { 1e-20 },
+            hess: 0.0,
+        })
+        .collect();
+    let mut tiny_total = 0_usize;
+    for r in 0..rounds {
+        let mut buf = tiny_tail.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: Some(0.0) },
+            n,
+            0.5,
+            0x0005_EED2,
+            r as u64,
+            &mut buf,
+        );
+        assert_eq!(sel.selected[0], 0, "outlier must always be selected");
+        assert_eq!(buf[0].grad, tiny_tail[0].grad, "outlier must be unscaled");
+        tiny_total += sel.selected.len();
+    }
+    let tiny_mean = tiny_total as f64 / rounds as f64;
+    assert!(
+        (tiny_mean - 500.0).abs() / 500.0 < 0.05,
+        "expected mean selected near 500 for 1e-20 tail, got {tiny_mean:.2}"
+    );
+
+    // Case 3: w_max == w_min_pos (all equal positive weights).
+    let equal_base = vec![
+        GradientPair {
+            grad: 2.5,
+            hess: 1.0,
+        };
+        1_000
+    ];
+    let mut equal_total = 0_usize;
+    for r in 0..rounds {
+        let mut buf = equal_base.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: None },
+            equal_base.len(),
+            0.4,
+            0x0005_EED3,
+            r as u64,
+            &mut buf,
+        );
+        equal_total += sel.selected.len();
+    }
+    let equal_mean = equal_total as f64 / rounds as f64;
+    assert!(
+        (equal_mean - 400.0).abs() / 400.0 < 0.05,
+        "expected mean selected near 400 for equal weights, got {equal_mean:.2}"
+    );
+
+    // Case 4: n == 0.
+    let mut empty_buf: Vec<GradientPair> = Vec::new();
+    let empty_sel = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        0,
+        0.5,
+        1,
+        0,
+        &mut empty_buf,
+    );
+    assert!(empty_sel.selected.is_empty());
+    assert!(empty_sel.excluded.is_empty());
+
+    // Case 5: non-finite grad/hess returns all rows unmutated without panicking.
+    let non_finite_base = vec![
+        GradientPair {
+            grad: f32::NAN,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: 1.0,
+            hess: f32::INFINITY,
+        },
+        GradientPair {
+            grad: -1.0,
+            hess: 1.0,
+        },
+    ];
+    let mut nf_buf = non_finite_base.clone();
+    let nf_sel = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        non_finite_base.len(),
+        0.5,
+        1,
+        0,
+        &mut nf_buf,
+    );
+    assert_eq!(nf_sel.selected, vec![0, 1, 2]);
+    assert!(nf_sel.excluded.is_empty());
+    assert!(nf_buf[0].grad.is_nan());
+    assert_eq!(nf_buf[1].hess, f32::INFINITY);
+    assert_eq!(nf_buf[2], non_finite_base[2]);
+}
+
+#[test]
+fn mvs_multiclass_shares_mask_and_is_unbiased() {
+    let n = 1_500_usize;
+    let k = 3_usize;
+    let row_subsample = 0.35_f32;
+    let rounds = 200_usize;
+    let base: Vec<Vec<GradientPair>> = (0..k)
+        .map(|c| {
+            (0..n)
+                .map(|i| {
+                    let phase = (i as f32) * 0.041 + (c as f32) * 1.1;
+                    let scale = if i % 40 == c { 6.0 } else { 1.0 };
+                    GradientPair {
+                        grad: scale * (phase.sin() + 0.3),
+                        hess: 0.4 + ((i + c) % 5) as f32 * 0.25,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let true_grad_sums: Vec<f64> = base
+        .iter()
+        .map(|plane| plane.iter().map(|p| f64::from(p.grad)).sum())
+        .collect();
+    let true_hess_sums: Vec<f64> = base
+        .iter()
+        .map(|plane| plane.iter().map(|p| f64::from(p.hess)).sum())
+        .collect();
+
+    let mut total_selected = 0_usize;
+    let mut grad_sums = vec![0.0_f64; k];
+    let mut hess_sums = vec![0.0_f64; k];
+    for r in 0..rounds {
+        let mut buffers = base.clone();
+        let sel = select_row_indices_for_round_multiclass(
+            BoostingMode::Mvs { reg: None },
+            n,
+            row_subsample,
+            0xC1A5_5EED,
+            r as u64,
+            &mut buffers,
+        );
+        assert!(sel.selected.is_sorted());
+        assert!(sel.excluded.is_sorted());
+        assert_eq!(sel.selected.len() + sel.excluded.len(), n);
+        total_selected += sel.selected.len();
+        for &idx in &sel.selected {
+            let i = idx as usize;
+            let ref_ratio = buffers[0][i].hess / base[0][i].hess;
+            for c in 0..k {
+                let c_ratio = buffers[c][i].hess / base[c][i].hess;
+                assert!(
+                    (c_ratio - ref_ratio).abs() < 1e-4,
+                    "shared MVS mask must apply identical 1/p ratio across classes"
+                );
+                grad_sums[c] += f64::from(buffers[c][i].grad);
+                hess_sums[c] += f64::from(buffers[c][i].hess);
+            }
+        }
+    }
+
+    let mean_selected = total_selected as f64 / rounds as f64;
+    let target_selected = f64::from(row_subsample) * n as f64;
+    assert!(
+        (mean_selected - target_selected).abs() / target_selected < 0.02,
+        "mean_selected={mean_selected:.2}, target={target_selected:.2}"
+    );
+    for c in 0..k {
+        let mean_g = grad_sums[c] / rounds as f64;
+        let mean_h = hess_sums[c] / rounds as f64;
+        assert!(
+            (mean_g - true_grad_sums[c]).abs() / true_grad_sums[c].abs() < 0.02,
+            "class {c}: mean_g={mean_g:.4}, true={:.4}",
+            true_grad_sums[c]
+        );
+        assert!(
+            (mean_h - true_hess_sums[c]).abs() / true_hess_sums[c].abs() < 0.02,
+            "class {c}: mean_h={mean_h:.4}, true={:.4}",
+            true_hess_sums[c]
+        );
+    }
+}

@@ -174,6 +174,13 @@ fn fit_joint_inner(
     if per_output_objective.iter().any(|o| o.requires_group()) && group_id.is_none() {
         return Err("at least one objective requires group_id".to_string());
     }
+    if let alloygbm_core::BoostingMode::Mvs { reg: Some(r) } = params.boosting_mode
+        && (!r.is_finite() || r < 0.0)
+    {
+        return Err(format!(
+            "boosting_mode='mvs' requires mvs_reg >= 0 and finite, got {r}"
+        ));
+    }
 
     // v0.10.6: pre_target neutralization — residualize each per-output target
     // through the factor exposures BEFORE baselines are computed.

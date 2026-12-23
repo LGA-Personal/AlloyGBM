@@ -169,6 +169,9 @@ def test_mvs_ranker_and_multi_label_ranker(tmp_path):
         ml_path = tmp_path / f"mvs_ml_{mode}.alloy"
         ml.save_model(str(ml_path))
         loaded_ml = MultiLabelGBMRanker.load_model(str(ml_path))
+        loaded_params = loaded_ml.get_params()
+        assert loaded_params["boosting_mode"] == "mvs"
+        assert loaded_params["mvs_reg"] == (0.2 if mode == "joint" else None)
         np.testing.assert_allclose(ml_preds, np.asarray(loaded_ml.predict(X), dtype=np.float64))
 
         unpickled_ml = pickle.loads(pickle.dumps(ml))
@@ -317,3 +320,28 @@ def test_mvs_accuracy_sanity_vs_baseline_and_uniform():
     uniform_rmse = float(rmse(y_te, np.asarray(uniform.predict(X_te), dtype=np.float64)))
     assert mvs_rmse < baseline_rmse * 0.45, f"mvs={mvs_rmse:.4f}, baseline={baseline_rmse:.4f}"
     assert mvs_rmse <= uniform_rmse * 1.15, f"mvs={mvs_rmse:.4f}, uniform={uniform_rmse:.4f}"
+
+
+def test_mvs_feature_combinations():
+    X, y = _regression_data(n_rows=800, n_features=6, seed=101)
+
+    for label, kwargs in (
+        ("auto_rounds", dict(n_estimators="auto", max_depth=4)),
+        ("linear_leaf", dict(n_estimators=10, max_depth=3, leaf_model="linear")),
+        ("quantile", dict(n_estimators=12, max_depth=4, objective="quantile", quantile_alpha=0.8)),
+        ("morph", dict(n_estimators=12, max_depth=4, training_mode="morph", morph_rate=0.2)),
+        ("reg_zero", dict(n_estimators=12, max_depth=4, mvs_reg=0.0)),
+    ):
+        model = GBMRegressor(
+            boosting_mode="mvs",
+            row_subsample=0.4,
+            seed=31,
+            deterministic=True,
+            **kwargs,
+        ).fit(X, y)
+        preds = np.asarray(model.predict(X), dtype=np.float64)
+        assert preds.shape == (len(X),), label
+        assert np.all(np.isfinite(preds)), label
+        if label == "reg_zero":
+            assert model.mvs_reg == 0.0
+
