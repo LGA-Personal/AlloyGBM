@@ -586,31 +586,8 @@ impl SoftForest {
         prune: f64,
     ) -> Result<(f64, Vec<f64>), String> {
         self.check_inputs(n_rows, n_features, rows, leaf_values, inv_tau, prune)?;
-        if targets.len() != n_rows || weights.len() != n_rows {
-            return Err("targets and weights must have one entry per row".to_string());
-        }
+        self.check_objective(n_rows, targets, weights, objective)?;
         let k = self.output_count;
-        match objective {
-            SoftObjective::Squared | SoftObjective::Logistic if k != 1 => {
-                return Err(
-                    "squared and logistic objectives need a single-output model".to_string()
-                );
-            }
-            SoftObjective::Softmax => {
-                if k < 2 {
-                    return Err("softmax needs a multi-output model".to_string());
-                }
-                if targets
-                    .iter()
-                    .any(|&y| !(y >= 0.0 && (y as usize) < k && y.fract() == 0.0))
-                {
-                    return Err(
-                        "softmax targets must be class indices below output_count".to_string()
-                    );
-                }
-            }
-            _ => {}
-        }
         let n_leaves = self.n_leaves();
         let chunk_rows = 4 * BLOCK;
         if inv_tau.iter().all(|t| t.is_infinite()) {
@@ -705,6 +682,42 @@ impl SoftForest {
             );
         Ok((loss, grad))
     }
+
+    /// Checks targets and weights against the objective and output count.
+    fn check_objective(
+        &self,
+        n_rows: usize,
+        targets: &[f64],
+        weights: &[f64],
+        objective: SoftObjective,
+    ) -> Result<(), String> {
+        if targets.len() != n_rows || weights.len() != n_rows {
+            return Err("targets and weights must have one entry per row".to_string());
+        }
+        let k = self.output_count;
+        match objective {
+            SoftObjective::Squared | SoftObjective::Logistic if k != 1 => {
+                return Err(
+                    "squared and logistic objectives need a single-output model".to_string()
+                );
+            }
+            SoftObjective::Softmax => {
+                if k < 2 {
+                    return Err("softmax needs a multi-output model".to_string());
+                }
+                if targets
+                    .iter()
+                    .any(|&y| !(y >= 0.0 && (y as usize) < k && y.fract() == 0.0))
+                {
+                    return Err(
+                        "softmax targets must be class indices below output_count".to_string()
+                    );
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 impl SoftForest {
@@ -761,6 +774,358 @@ impl SoftForest {
     }
 }
 
+/// The routing of a fixed set of rows through a [`SoftForest`] at fixed
+/// temperatures: for each row, the leaves it reaches and with what weight.
+///
+/// Raw scores are linear in the leaf values (`raw = baseline + W v`), and the
+/// routing does not depend on them. Building `W` once lets every L-BFGS
+/// evaluation be two sparse passes instead of a fresh tree traversal with a
+/// sigmoid per node. Entries keep the traversal's order; scores match
+/// [`SoftForest::predict_raw`] up to rounding (single-output rows are summed
+/// with four partial sums).
+#[derive(Debug, Clone)]
+pub struct Routing {
+    n_rows: usize,
+    n_leaves: usize,
+    /// Rows in blocks of [`ROUTING_CHUNK_ROWS`], each stored as it was built
+    /// (no concatenation, so building never holds two copies).
+    chunks: Vec<RoutingChunk>,
+}
+
+#[derive(Debug, Clone)]
+struct RoutingChunk {
+    /// `offsets[j]..offsets[j + 1]` indexes the chunk's row `j`.
+    offsets: Vec<u32>,
+    leaf: Vec<u32>,
+    weight: Vec<f32>,
+}
+
+const ROUTING_CHUNK_ROWS: usize = 4 * BLOCK;
+
+/// Default cap on stored routing entries (8 bytes each, so 1 GiB).
+pub const DEFAULT_MAX_ROUTING_ENTRIES: usize = 1 << 27;
+
+impl Routing {
+    pub fn n_rows(&self) -> usize {
+        self.n_rows
+    }
+
+    /// Stored `(row, leaf)` entries.
+    pub fn n_entries(&self) -> usize {
+        self.chunks.iter().map(|c| c.leaf.len()).sum()
+    }
+
+    /// Row `i`'s leaves and weights.
+    #[inline]
+    fn row(&self, i: usize) -> (&[u32], &[f32]) {
+        let chunk = &self.chunks[i / ROUTING_CHUNK_ROWS];
+        let j = i % ROUTING_CHUNK_ROWS;
+        let (lo, hi) = (chunk.offsets[j] as usize, chunk.offsets[j + 1] as usize);
+        (&chunk.leaf[lo..hi], &chunk.weight[lo..hi])
+    }
+}
+
+impl SoftForest {
+    /// Route `rows` once (soft where `inv_tau` is finite, hard elsewhere).
+    /// Returns `Ok(None)` when more than `max_entries` entries would be
+    /// needed; callers then fall back to the streaming methods.
+    pub fn routing(
+        &self,
+        rows: &[f32],
+        n_rows: usize,
+        n_features: usize,
+        inv_tau: &[f32],
+        prune: f64,
+        max_entries: usize,
+    ) -> Result<Option<Routing>, String> {
+        let probe = vec![0.0; self.n_leaves()];
+        self.check_inputs(n_rows, n_features, rows, &probe, inv_tau, prune)?;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let used = AtomicUsize::new(0);
+        let over = AtomicBool::new(false);
+        let hard = inv_tau.iter().all(|t| t.is_infinite());
+        let pos_inv_tau = if hard {
+            Vec::new()
+        } else {
+            self.positional_inv_tau(inv_tau)
+        };
+        let chunk_rows = ROUTING_CHUNK_ROWS;
+        let parts: Vec<RoutingChunk> = (0..n_rows.div_ceil(chunk_rows))
+            .into_par_iter()
+            .map(|chunk| {
+                let start = chunk * chunk_rows;
+                let stop = (start + chunk_rows).min(n_rows);
+                let mut counts = Vec::with_capacity(stop - start + 1);
+                counts.push(0_u32);
+                let mut leaves = Vec::new();
+                let mut weights = Vec::new();
+                if over.load(Ordering::Relaxed) || n_features == 0 {
+                    counts.resize(stop - start + 1, 0);
+                    return RoutingChunk {
+                        offsets: counts,
+                        leaf: leaves,
+                        weight: weights,
+                    };
+                }
+                if hard {
+                    for i in start..stop {
+                        let row = &rows[i * n_features..(i + 1) * n_features];
+                        self.hard_leaves(row, |leaf| {
+                            leaves.push(leaf as u32);
+                            weights.push(1.0);
+                        });
+                        counts.push(leaves.len() as u32);
+                    }
+                } else {
+                    let mut scratch = BlockScratch::default();
+                    let mut reached: Vec<u32> = Vec::new();
+                    let mut reached_weights: Vec<f32> = Vec::new();
+                    let mut block_start = start;
+                    while block_start < stop {
+                        let block_stop = (block_start + BLOCK).min(stop);
+                        let b = block_stop - block_start;
+                        reached.clear();
+                        reached_weights.clear();
+                        self.for_each_leaf_block(
+                            &rows[block_start * n_features..block_stop * n_features],
+                            b,
+                            n_features,
+                            &pos_inv_tau,
+                            prune,
+                            &mut scratch,
+                            |leaf, w| {
+                                reached.push(leaf as u32);
+                                reached_weights.extend_from_slice(w);
+                            },
+                        );
+                        for j in 0..b {
+                            for (index, &leaf) in reached.iter().enumerate() {
+                                let w = reached_weights[index * b + j];
+                                if w != 0.0 {
+                                    leaves.push(leaf);
+                                    weights.push(w);
+                                }
+                            }
+                            counts.push(leaves.len() as u32);
+                        }
+                        block_start = block_stop;
+                    }
+                }
+                if used.fetch_add(leaves.len(), Ordering::Relaxed) + leaves.len() > max_entries {
+                    over.store(true, Ordering::Relaxed);
+                }
+                leaves.shrink_to_fit();
+                weights.shrink_to_fit();
+                RoutingChunk {
+                    offsets: counts,
+                    leaf: leaves,
+                    weight: weights,
+                }
+            })
+            .collect();
+        if over.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        Ok(Some(Routing {
+            n_rows,
+            n_leaves: self.n_leaves(),
+            chunks: parts,
+        }))
+    }
+
+    fn check_routing(&self, routing: &Routing, leaf_values: &[f64]) -> Result<(), String> {
+        if routing.n_leaves != self.n_leaves() {
+            return Err("routing was built for another forest".to_string());
+        }
+        if leaf_values.len() != self.n_leaves() {
+            return Err(format!(
+                "expected {} leaf values, got {}",
+                self.n_leaves(),
+                leaf_values.len()
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn routed_raw(&self, routing: &Routing, i: usize, leaf_values: &[f64], raw: &mut [f64]) {
+        let k = self.output_count;
+        let (leaves, weights) = routing.row(i);
+        if k == 1 {
+            // Four partial sums break the add latency chain.
+            let mut acc = [0.0_f64; 4];
+            let mut chunks = leaves.chunks_exact(4).zip(weights.chunks_exact(4));
+            for (l, w) in &mut chunks {
+                for j in 0..4 {
+                    acc[j] += f64::from(w[j]) * leaf_values[l[j] as usize];
+                }
+            }
+            let tail = leaves.len() - leaves.len() % 4;
+            let mut total = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+            for (l, w) in leaves[tail..].iter().zip(&weights[tail..]) {
+                total += f64::from(*w) * leaf_values[*l as usize];
+            }
+            raw[0] = self.baselines[0] + total;
+            return;
+        }
+        raw.copy_from_slice(&self.baselines[..k]);
+        for (&leaf, &w) in leaves.iter().zip(weights) {
+            let leaf = leaf as usize;
+            raw[self.leaf_output[leaf] as usize] += f64::from(w) * leaf_values[leaf];
+        }
+    }
+
+    /// `grad[leaf] += scale[output] * weight` over row `i`'s entries.
+    #[inline]
+    fn routed_scatter(&self, routing: &Routing, i: usize, scale: &[f64], grad: &mut [f64]) {
+        let (leaves, weights) = routing.row(i);
+        if self.output_count == 1 {
+            let c = scale[0];
+            for (&leaf, &w) in leaves.iter().zip(weights) {
+                grad[leaf as usize] += c * f64::from(w);
+            }
+        } else {
+            for (&leaf, &w) in leaves.iter().zip(weights) {
+                let leaf = leaf as usize;
+                grad[leaf] += scale[self.leaf_output[leaf] as usize] * f64::from(w);
+            }
+        }
+    }
+
+    /// Raw scores from a stored routing ([`Self::predict_raw`] on the rows and
+    /// temperatures it was built from, up to rounding).
+    pub fn routed_predict_raw(
+        &self,
+        routing: &Routing,
+        leaf_values: &[f64],
+    ) -> Result<Vec<f64>, String> {
+        self.check_routing(routing, leaf_values)?;
+        let k = self.output_count;
+        let mut out = vec![0.0; routing.n_rows * k];
+        out.par_chunks_mut(k)
+            .enumerate()
+            .for_each(|(i, raw)| self.routed_raw(routing, i, leaf_values, raw));
+        Ok(out)
+    }
+
+    /// [`Self::loss_and_gradient`] from a stored routing.
+    pub fn routed_loss_and_gradient(
+        &self,
+        routing: &Routing,
+        targets: &[f64],
+        weights: &[f64],
+        objective: SoftObjective,
+        leaf_values: &[f64],
+    ) -> Result<(f64, Vec<f64>), String> {
+        self.check_routing(routing, leaf_values)?;
+        self.check_objective(routing.n_rows, targets, weights, objective)?;
+        Ok(self.routed_loss_and_gradient_unchecked(
+            routing,
+            targets,
+            weights,
+            objective,
+            leaf_values,
+        ))
+    }
+
+    /// Diagonal of the loss Hessian in the leaf values at `leaf_values`
+    /// (Gauss-Newton for softmax: `p_k (1 - p_k)` per output).
+    fn routed_hessian_diagonal(
+        &self,
+        routing: &Routing,
+        weights: &[f64],
+        objective: SoftObjective,
+        leaf_values: &[f64],
+    ) -> Vec<f64> {
+        let k = self.output_count;
+        let n_leaves = self.n_leaves();
+        (0..routing.n_rows)
+            .into_par_iter()
+            .with_min_len(4 * BLOCK)
+            .fold(
+                || (vec![0.0; n_leaves], vec![0.0; k], vec![0.0; k]),
+                |(mut diag, mut raw, mut h), i| {
+                    self.routed_raw(routing, i, leaf_values, &mut raw);
+                    match objective {
+                        SoftObjective::Squared => h[0] = 1.0,
+                        SoftObjective::Logistic => {
+                            let p = sigmoid(raw[0]);
+                            h[0] = p * (1.0 - p);
+                        }
+                        SoftObjective::Softmax => {
+                            let m = raw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            let mut total = 0.0;
+                            for (hk, &rk) in h.iter_mut().zip(&raw) {
+                                *hk = (rk - m).exp();
+                                total += *hk;
+                            }
+                            for hk in h.iter_mut() {
+                                let p = *hk / total;
+                                *hk = p * (1.0 - p);
+                            }
+                        }
+                    }
+                    let w = weights[i];
+                    let (leaves, entry_weights) = routing.row(i);
+                    for (&leaf, &r) in leaves.iter().zip(entry_weights) {
+                        let leaf = leaf as usize;
+                        let r = f64::from(r);
+                        diag[leaf] += w * r * r * h[self.leaf_output[leaf] as usize];
+                    }
+                    (diag, raw, h)
+                },
+            )
+            .map(|(diag, _, _)| diag)
+            .reduce(
+                || vec![0.0; n_leaves],
+                |mut a, b| {
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x += y;
+                    }
+                    a
+                },
+            )
+    }
+
+    fn routed_loss_and_gradient_unchecked(
+        &self,
+        routing: &Routing,
+        targets: &[f64],
+        weights: &[f64],
+        objective: SoftObjective,
+        leaf_values: &[f64],
+    ) -> (f64, Vec<f64>) {
+        let k = self.output_count;
+        let n_leaves = self.n_leaves();
+        (0..routing.n_rows)
+            .into_par_iter()
+            .with_min_len(4 * BLOCK)
+            .fold(
+                || (0.0, vec![0.0; n_leaves], vec![0.0; k], vec![0.0; k]),
+                |(mut loss, mut grad, mut raw, mut g), i| {
+                    self.routed_raw(routing, i, leaf_values, &mut raw);
+                    let w = weights[i];
+                    loss += w * loss_and_raw_gradient(objective, &raw, targets[i], &mut g);
+                    for gk in g.iter_mut() {
+                        *gk *= w;
+                    }
+                    self.routed_scatter(routing, i, &g, &mut grad);
+                    (loss, grad, raw, g)
+                },
+            )
+            .map(|(loss, grad, _, _)| (loss, grad))
+            .reduce(
+                || (0.0, vec![0.0; n_leaves]),
+                |(la, mut ga), (lb, gb)| {
+                    for (a, b) in ga.iter_mut().zip(gb) {
+                        *a += b;
+                    }
+                    (la + lb, ga)
+                },
+            )
+    }
+}
+
 /// Unweighted loss of one row; writes d loss / d raw into `g`.
 #[inline]
 fn loss_and_raw_gradient(objective: SoftObjective, raw: &[f64], y: f64, g: &mut [f64]) -> f64 {
@@ -801,7 +1166,11 @@ fn loss_and_raw_gradient(objective: SoftObjective, raw: &[f64], y: f64, g: &mut 
 
 /// Refit all leaf values jointly with soft (or, where `inv_tau` is infinite,
 /// hard) routing: `min loss + 1/2 sum_l penalty_l (v_l - prior_l)^2`, from
-/// `prior` as the starting point.
+/// `start` (default `prior`). The problem is convex in the leaf values, so a
+/// warm start only changes how many iterations it takes.
+///
+/// The routing is built once and reused by every evaluation when it fits in
+/// [`DEFAULT_MAX_ROUTING_ENTRIES`]; otherwise each evaluation re-traverses.
 #[allow(clippy::too_many_arguments)]
 pub fn refit_leaf_values(
     forest: &SoftForest,
@@ -816,35 +1185,115 @@ pub fn refit_leaf_values(
     penalty: &[f64],
     max_iter: usize,
     prune: f64,
+    start: Option<&[f64]>,
 ) -> Result<RefitResult, String> {
+    check_refit_vectors(forest, prior, penalty, start)?;
+    // Validate once; the closures below then cannot fail.
+    forest.check_inputs(n_rows, n_features, rows, prior, inv_tau, prune)?;
+    forest.check_objective(n_rows, targets, weights, objective)?;
+    let routing = forest.routing(
+        rows,
+        n_rows,
+        n_features,
+        inv_tau,
+        prune,
+        DEFAULT_MAX_ROUTING_ENTRIES,
+    )?;
+    if let Some(routing) = routing {
+        return refit_leaf_values_routed(
+            forest, &routing, targets, weights, objective, prior, penalty, max_iter, start,
+        );
+    }
+    let evaluate = |x: &[f64]| -> (f64, Vec<f64>) {
+        forest
+            .loss_and_gradient(
+                rows, n_rows, n_features, targets, weights, objective, x, inv_tau, prune,
+            )
+            .expect("inputs validated")
+    };
+    Ok(penalised_lbfgs(
+        evaluate, prior, penalty, max_iter, start, None,
+    ))
+}
+
+/// [`refit_leaf_values`] on a stored [`Routing`].
+#[allow(clippy::too_many_arguments)]
+pub fn refit_leaf_values_routed(
+    forest: &SoftForest,
+    routing: &Routing,
+    targets: &[f64],
+    weights: &[f64],
+    objective: SoftObjective,
+    prior: &[f64],
+    penalty: &[f64],
+    max_iter: usize,
+    start: Option<&[f64]>,
+) -> Result<RefitResult, String> {
+    check_refit_vectors(forest, prior, penalty, start)?;
+    forest.check_routing(routing, prior)?;
+    forest.check_objective(routing.n_rows, targets, weights, objective)?;
+    let evaluate = |x: &[f64]| -> (f64, Vec<f64>) {
+        forest.routed_loss_and_gradient_unchecked(routing, targets, weights, objective, x)
+    };
+    let x0 = start.unwrap_or(prior);
+    let diag = forest.routed_hessian_diagonal(routing, weights, objective, x0);
+    Ok(penalised_lbfgs(
+        evaluate,
+        prior,
+        penalty,
+        max_iter,
+        start,
+        Some(diag),
+    ))
+}
+
+fn check_refit_vectors(
+    forest: &SoftForest,
+    prior: &[f64],
+    penalty: &[f64],
+    start: Option<&[f64]>,
+) -> Result<(), String> {
     let n_leaves = forest.n_leaves();
     if prior.len() != n_leaves || penalty.len() != n_leaves {
         return Err(format!("prior and penalty must have {n_leaves} entries"));
     }
-    // Validate once; the closure below then cannot fail.
-    forest.loss_and_gradient(
-        rows, n_rows, n_features, targets, weights, objective, prior, inv_tau, prune,
-    )?;
+    if start.is_some_and(|x| x.len() != n_leaves || x.iter().any(|v| !v.is_finite())) {
+        return Err(format!("start must have {n_leaves} finite entries"));
+    }
+    Ok(())
+}
+
+fn penalised_lbfgs<F: Fn(&[f64]) -> (f64, Vec<f64>)>(
+    loss_and_gradient: F,
+    prior: &[f64],
+    penalty: &[f64],
+    max_iter: usize,
+    start: Option<&[f64]>,
+    loss_diag: Option<Vec<f64>>,
+) -> RefitResult {
     let evaluate = |x: &[f64]| -> (f64, Vec<f64>) {
-        let (loss, mut grad) = forest
-            .loss_and_gradient(
-                rows, n_rows, n_features, targets, weights, objective, x, inv_tau, prune,
-            )
-            .expect("inputs validated");
+        let (loss, mut grad) = loss_and_gradient(x);
         let mut penalty_term = 0.0;
-        for l in 0..n_leaves {
+        for l in 0..prior.len() {
             let d = x[l] - prior[l];
             penalty_term += 0.5 * penalty[l] * d * d;
             grad[l] += penalty[l] * d;
         }
         (loss + penalty_term, grad)
     };
-    let (leaf_values, iterations, objective_value) = lbfgs(prior.to_vec(), max_iter, evaluate);
-    Ok(RefitResult {
+    let x0 = start.unwrap_or(prior).to_vec();
+    let diag = loss_diag.map(|d| {
+        d.iter()
+            .zip(penalty)
+            .map(|(h, p)| (h + p).max(1e-12))
+            .collect::<Vec<f64>>()
+    });
+    let (leaf_values, iterations, objective) = lbfgs(x0, max_iter, diag.as_deref(), evaluate);
+    RefitResult {
         leaf_values,
         iterations,
-        objective: objective_value,
-    })
+        objective,
+    }
 }
 
 /// Minimise a smooth function with L-BFGS (memory 10, backtracking Armijo
@@ -854,6 +1303,7 @@ pub fn refit_leaf_values(
 fn lbfgs<F: FnMut(&[f64]) -> (f64, Vec<f64>)>(
     mut x: Vec<f64>,
     max_iter: usize,
+    diag: Option<&[f64]>,
     mut evaluate: F,
 ) -> (Vec<f64>, usize, f64) {
     const MEMORY: usize = 10;
@@ -880,12 +1330,27 @@ fn lbfgs<F: FnMut(&[f64]) -> (f64, Vec<f64>)>(
                 *qj -= alpha[i] * yj;
             }
         }
-        let gamma = match (s_hist.last(), y_hist.last()) {
-            (Some(s), Some(y)) => dot(s, y) / dot(y, y).max(f64::MIN_POSITIVE),
-            _ => 1.0 / g.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0),
-        };
-        for qj in q.iter_mut() {
-            *qj *= gamma;
+        if let Some(diag) = diag {
+            // Initial inverse Hessian gamma * D^-1, D the Hessian diagonal at
+            // the start; gamma rescales it to the latest curvature pair.
+            let gamma = match (s_hist.last(), y_hist.last()) {
+                (Some(s), Some(y)) => {
+                    let ydy: f64 = y.iter().zip(diag).map(|(yj, dj)| yj * yj / dj).sum();
+                    dot(s, y) / ydy.max(f64::MIN_POSITIVE)
+                }
+                _ => 1.0,
+            };
+            for (qj, dj) in q.iter_mut().zip(diag) {
+                *qj *= gamma / dj;
+            }
+        } else {
+            let gamma = match (s_hist.last(), y_hist.last()) {
+                (Some(s), Some(y)) => dot(s, y) / dot(y, y).max(f64::MIN_POSITIVE),
+                _ => 1.0 / g.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0),
+            };
+            for qj in q.iter_mut() {
+                *qj *= gamma;
+            }
         }
         for i in 0..s_hist.len() {
             let beta = rho_hist[i] * dot(&y_hist[i], &q);
@@ -1183,6 +1648,7 @@ mod tests {
             &vec![1e9; prior.len()],
             100,
             0.0,
+            None,
         )
         .unwrap();
         for (a, b) in stiff.leaf_values.iter().zip(&prior) {
@@ -1201,6 +1667,7 @@ mod tests {
             &vec![1e-3; prior.len()],
             200,
             0.0,
+            None,
         )
         .unwrap();
         assert!(loss_at(&loose.leaf_values) < loss_at(&prior));
@@ -1246,6 +1713,98 @@ mod tests {
                     .predict_raw(&rows, n, 2, &values, &inv_tau, bad_prune)
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn stored_routing_matches_streaming_passes() {
+        let (rows, n) = toy_rows();
+        for output_count in [1, 3] {
+            let forest = SoftForest::from_tree_arrays(&toy_arrays(output_count)).unwrap();
+            let values: Vec<f64> = (0..forest.n_leaves())
+                .map(|l| 0.3 * l as f64 - 1.0)
+                .collect();
+            let targets: Vec<f64> = (0..n).map(|i| (i % output_count.max(2)) as f64).collect();
+            let weights: Vec<f64> = (0..n).map(|i| 1.0 + 0.1 * i as f64).collect();
+            let objective = if output_count == 1 {
+                SoftObjective::Logistic
+            } else {
+                SoftObjective::Softmax
+            };
+            for tau in [f32::INFINITY, 2.0, 0.5] {
+                let inv_tau = vec![tau; forest.n_nodes()];
+                let routing = forest
+                    .routing(&rows, n, 2, &inv_tau, 1e-7, usize::MAX)
+                    .unwrap()
+                    .unwrap();
+                let a = forest
+                    .predict_raw(&rows, n, 2, &values, &inv_tau, 1e-7)
+                    .unwrap();
+                let b = forest.routed_predict_raw(&routing, &values).unwrap();
+                for (x, y) in a.iter().zip(&b) {
+                    assert!((x - y).abs() < 1e-12 * x.abs().max(1.0));
+                }
+                let (la, ga) = forest
+                    .loss_and_gradient(
+                        &rows, n, 2, &targets, &weights, objective, &values, &inv_tau, 1e-7,
+                    )
+                    .unwrap();
+                let (lb, gb) = forest
+                    .routed_loss_and_gradient(&routing, &targets, &weights, objective, &values)
+                    .unwrap();
+                assert!((la - lb).abs() < 1e-9 * la.abs().max(1.0));
+                for (x, y) in ga.iter().zip(&gb) {
+                    assert!((x - y).abs() < 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn routing_respects_the_entry_budget_and_warm_start_reaches_the_same_optimum() {
+        let forest = SoftForest::from_tree_arrays(&toy_arrays(1)).unwrap();
+        let (rows, n) = toy_rows();
+        let inv_tau = vec![1.0_f32; forest.n_nodes()];
+        assert!(
+            forest
+                .routing(&rows, n, 2, &inv_tau, 0.0, 3)
+                .unwrap()
+                .is_none()
+        );
+        let targets: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin()).collect();
+        let weights = vec![1.0; n];
+        let prior = forest.initial_leaf_values().to_vec();
+        let penalty = vec![0.5; prior.len()];
+        let refit = |start: Option<&[f64]>| {
+            refit_leaf_values(
+                &forest,
+                &rows,
+                n,
+                2,
+                &targets,
+                &weights,
+                SoftObjective::Squared,
+                &inv_tau,
+                &prior,
+                &penalty,
+                500,
+                0.0,
+                start,
+            )
+            .unwrap()
+        };
+        let cold = refit(None);
+        let warm = refit(Some(&cold.leaf_values));
+        // Same optimum up to the optimiser's stopping tolerance.
+        assert!(warm.iterations <= 2);
+        assert!(warm.objective <= cold.objective + 1e-12);
+        for (a, b) in cold.leaf_values.iter().zip(&warm.leaf_values) {
+            assert!((a - b).abs() < 1e-4);
+        }
+        let other_start = vec![0.0; prior.len()];
+        let from_zero = refit(Some(&other_start));
+        for (a, b) in cold.leaf_values.iter().zip(&from_zero.leaf_values) {
+            assert!((a - b).abs() < 1e-4);
         }
     }
 
