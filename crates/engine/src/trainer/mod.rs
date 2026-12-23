@@ -63,6 +63,7 @@ use vector_leaf_build::{
 pub struct Trainer {
     params: TrainParams,
     categorical_features: Vec<CategoricalFeatureInfo>,
+    neutralization_skip_cols: Vec<usize>,
     fit_time_limit: Option<std::time::Duration>,
 }
 
@@ -436,6 +437,7 @@ impl Trainer {
         Ok(Self {
             params,
             categorical_features: Vec::new(),
+            neutralization_skip_cols: Vec::new(),
             fit_time_limit: None,
         })
     }
@@ -466,6 +468,24 @@ impl Trainer {
     pub fn with_categorical_features(mut self, features: Vec<CategoricalFeatureInfo>) -> Self {
         self.categorical_features = features;
         self
+    }
+
+    /// Exclude additional feature indices (such as target-encoded categorical
+    /// columns) from feature-only `exposure_penalty` neutralization.
+    pub fn with_neutralization_skip_cols(mut self, skip_cols: Vec<usize>) -> Self {
+        self.neutralization_skip_cols = skip_cols;
+        self
+    }
+
+    fn exposure_skip_cols(&self) -> Vec<usize> {
+        let mut cols = self.neutralization_skip_cols.clone();
+        for cat in &self.categorical_features {
+            if !cols.contains(&cat.feature_index) {
+                cols.push(cat.feature_index);
+            }
+        }
+        cols.sort_unstable();
+        cols
     }
 
     pub fn params(&self) -> &TrainParams {
@@ -521,11 +541,7 @@ impl Trainer {
             )?
             .project_gradient_pairs_in_place(&mut gradients)?;
         }
-        let cat_skip_cols: Vec<usize> = self
-            .categorical_features
-            .iter()
-            .map(|c| c.feature_index)
-            .collect();
+        let cat_skip_cols = self.exposure_skip_cols();
         if let Some(neutralizer) =
             build_spectral_exposure_neutralizer(&self.params, active_dataset, &cat_skip_cols)?
         {
@@ -1221,11 +1237,7 @@ impl Trainer {
         } else {
             None
         };
-        let cat_skip_cols: Vec<usize> = self
-            .categorical_features
-            .iter()
-            .map(|c| c.feature_index)
-            .collect();
+        let cat_skip_cols = self.exposure_skip_cols();
         let exposure_neutralizer =
             build_spectral_exposure_neutralizer(&self.params, dataset, &cat_skip_cols)?;
 
@@ -2694,11 +2706,7 @@ impl Trainer {
         } else {
             None
         };
-        let cat_skip_cols: Vec<usize> = self
-            .categorical_features
-            .iter()
-            .map(|c| c.feature_index)
-            .collect();
+        let cat_skip_cols = self.exposure_skip_cols();
         let exposure_neutralizer =
             build_spectral_exposure_neutralizer(&self.params, active_dataset, &cat_skip_cols)?;
         let sampling_seed_base = sampling_seed_base(self.params.seed, self.params.deterministic);
@@ -3279,7 +3287,9 @@ impl Trainer {
                 break;
             }
 
-            if let Some(alpha) = objective.quantile_alpha() {
+            if let Some(alpha) = objective.quantile_alpha()
+                && !has_active_exposure_penalty(&self.params)
+            {
                 let morph_scale_context = morph_state
                     .as_ref()
                     .map(|ms| (ms, effective_round_index, total_iterations));

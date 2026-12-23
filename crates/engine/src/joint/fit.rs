@@ -770,14 +770,16 @@ fn fit_joint_inner(
             break;
         }
 
-        crate::refine_joint_quantile_leaves(
-            &mut round_result.stumps,
-            binned_matrix,
-            &predictions,
-            &effective_targets,
-            per_output_objective,
-        )
-        .map_err(|e| e.to_string())?;
+        if !crate::has_active_exposure_penalty(params) {
+            crate::refine_joint_quantile_leaves(
+                &mut round_result.stumps,
+                binned_matrix,
+                &predictions,
+                &effective_targets,
+                per_output_objective,
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
         rounds_completed += 1;
 

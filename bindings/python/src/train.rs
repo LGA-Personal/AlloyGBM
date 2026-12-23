@@ -581,8 +581,18 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     if remaining.is_some_and(|limit| limit <= 0.0) {
         return Err(EngineError::TimeLimitExceeded);
     }
+    let mut neutralization_skip_cols: Vec<usize> = categorical_specs
+        .iter()
+        .map(|spec| spec.feature_index)
+        .collect();
+    for cat in &native_cat_infos {
+        if !neutralization_skip_cols.contains(&cat.feature_index) {
+            neutralization_skip_cols.push(cat.feature_index);
+        }
+    }
     let trainer = Trainer::new(params)?
         .with_categorical_features(native_cat_infos.clone())
+        .with_neutralization_skip_cols(neutralization_skip_cols)
         .with_fit_time_limit_seconds(remaining)?;
     let backend = CpuBackend;
     let native_start = Instant::now();

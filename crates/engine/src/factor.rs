@@ -498,8 +498,8 @@ fn standardize_column_into(
     for (k, &wk) in local_weights.iter().enumerate().take(slice_len) {
         let vk = f64::from(values[row_at(k) * col_count + col]);
         if wk > 0.0 && vk.is_finite() {
-            let z = (vk - mean) * inv_std;
-            out.push(if z.is_finite() { z as f32 } else { 0.0 });
+            let z_f32 = ((vk - mean) * inv_std) as f32;
+            out.push(if z_f32.is_finite() { z_f32 } else { 0.0 });
         } else {
             out.push(0.0);
         }

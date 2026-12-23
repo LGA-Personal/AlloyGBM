@@ -558,3 +558,255 @@ def test_exposure_penalty_persistence_clone_set_params_and_warm_start():
         seed=5,
     ).fit(X, y, init_model=model, time_index=eras)
     assert np.all(np.isfinite(continued.predict(X)))
+
+
+def test_exposure_penalty_skips_target_encoded_categorical_columns():
+    rng = np.random.default_rng(303)
+    n = 480
+    f0 = rng.normal(size=n)
+    x1 = rng.uniform(-1.0, 1.0, size=n)
+    y = (2.0 * f0 + np.sin(3.0 * x1) + rng.normal(scale=0.1, size=n)).astype(np.float32)
+
+    # High-cardinality categorical strongly correlated with f0 / y.
+    buckets = np.clip(np.digitize(f0, np.linspace(-2.5, 2.5, 19)), 0, 19)
+    cats_correlated = [f"cat_{int(b)}" for b in buckets]
+    cats_constant = ["cat_0"] * n
+
+    # Numeric placeholder column 2 is overwritten by target encoding when max_cat_threshold=0.
+    X = np.column_stack([f0, x1, np.zeros(n)]).astype(np.float32)
+
+    common = dict(
+        n_estimators=30,
+        max_depth=3,
+        learning_rate=0.05,
+        lambda_l2=1.0,
+        min_data_in_leaf=5,
+        training_policy="manual",
+        categorical_feature_indices=[2],
+        max_cat_threshold=0,
+        # Prevent splits on column 2 so any prediction difference can only come
+        # from SpectralExposureNeutralizer reading column 2's encoded bin IDs.
+        feature_weights=[1.0, 1.0, 0.0],
+        neutralization="exposure_penalty",
+        factor_penalty=10.0,
+        seed=13,
+        deterministic=True,
+    )
+    m_te = GBMRegressor(**common).fit(X, y, categorical_feature_values_list=[cats_correlated])
+    m_const = GBMRegressor(**common).fit(X, y, categorical_feature_values_list=[cats_constant])
+    np.testing.assert_array_equal(m_te.predict(X), m_const.predict(X))
+    assert m_te.artifact_bytes == m_const.artifact_bytes
+
+    # Confirm numerical factor exposure still shrinks when target-encoded cat is present.
+    m_none = GBMRegressor(
+        n_estimators=40,
+        max_depth=3,
+        learning_rate=0.05,
+        lambda_l2=1.0,
+        min_data_in_leaf=5,
+        training_policy="manual",
+        categorical_feature_indices=[2],
+        max_cat_threshold=0,
+        neutralization="none",
+        seed=13,
+        deterministic=True,
+    ).fit(X, y, categorical_feature_values_list=[cats_correlated])
+    m_pen = GBMRegressor(
+        n_estimators=40,
+        max_depth=3,
+        learning_rate=0.05,
+        lambda_l2=1.0,
+        min_data_in_leaf=5,
+        training_policy="manual",
+        categorical_feature_indices=[2],
+        max_cat_threshold=0,
+        neutralization="exposure_penalty",
+        factor_penalty=20.0,
+        seed=13,
+        deterministic=True,
+    ).fit(X, y, categorical_feature_values_list=[cats_correlated])
+    assert _abs_corr(m_pen.predict(X), f0) < _abs_corr(m_none.predict(X), f0)
+
+
+def test_exposure_penalty_quantile_shrinks_exposure():
+    X, y, F, f0, _ = _synthetic_alpha_data(n_rows=600, seed=55)
+    corrs = {}
+    for penalty in (0.0, 2.0, 20.0):
+        model = GBMRegressor(
+            objective="quantile",
+            quantile_alpha=0.5,
+            n_estimators=60,
+            max_depth=4,
+            learning_rate=0.05,
+            lambda_l2=1.0,
+            min_data_in_leaf=5,
+            training_policy="manual",
+            neutralization="exposure_penalty",
+            factor_penalty=penalty,
+            seed=7,
+            deterministic=True,
+        )
+        model.fit(X, y, factor_exposures=F)
+        preds = model.predict(X)
+        assert np.all(np.isfinite(preds))
+        corrs[penalty] = _abs_corr(preds, f0)
+    assert corrs[2.0] < corrs[0.0], corrs
+    assert corrs[20.0] < corrs[2.0], corrs
+
+
+def test_exposure_penalty_with_exact_feature_bundling():
+    rng = np.random.default_rng(71)
+    n = 400
+    f0 = rng.uniform(0.0, 1.0, size=n)
+    x1 = rng.uniform(0.0, 1.0, size=n)
+    # 6 mutually exclusive one-hot columns (~83% zeros each) so EFB bundles them cleanly.
+    width = 6
+    sparse = np.zeros((n, width), dtype=np.float32)
+    active = np.arange(n) % width
+    sparse[np.arange(n), active] = 1.0
+    X = np.column_stack([f0, x1, sparse]).astype(np.float32)
+    y = (2.0 * f0 + np.sin(3.0 * x1) + 0.1 * (active - 2.5)).astype(np.float32)
+
+    m_none = GBMRegressor(
+        n_estimators=30,
+        max_depth=3,
+        learning_rate=0.05,
+        training_policy="manual",
+        feature_bundling="exact",
+        neutralization="none",
+        seed=9,
+        deterministic=True,
+    ).fit(X, y)
+    m_off = GBMRegressor(
+        n_estimators=30,
+        max_depth=3,
+        learning_rate=0.05,
+        training_policy="manual",
+        feature_bundling="off",
+        neutralization="exposure_penalty",
+        factor_penalty=15.0,
+        seed=9,
+        deterministic=True,
+    ).fit(X, y)
+    m_pen = GBMRegressor(
+        n_estimators=30,
+        max_depth=3,
+        learning_rate=0.05,
+        training_policy="manual",
+        feature_bundling="exact",
+        neutralization="exposure_penalty",
+        factor_penalty=15.0,
+        seed=9,
+        deterministic=True,
+    ).fit(X, y)
+    assert m_pen.feature_bundling_diagnostics_["active"] is True
+    assert m_pen.feature_bundling_diagnostics_["bundle_count"] >= 1
+    assert 14 not in _parse_section_kinds(m_pen.artifact_bytes)
+    np.testing.assert_allclose(m_pen.predict(X), m_off.predict(X), rtol=1e-5, atol=1e-5)
+    assert _abs_corr(m_pen.predict(X), f0) < _abs_corr(m_none.predict(X), f0)
+
+
+def test_exposure_penalty_weighted_zero_rows_and_nans_feature_only():
+    X, y, _, f0, _ = _synthetic_alpha_data(n_rows=400, seed=88)
+    rng = np.random.default_rng(89)
+    X_nan = X.copy()
+    X_nan[rng.random(X_nan.shape) < 0.05] = np.nan
+    weights = rng.uniform(0.5, 2.0, size=len(y)).astype(np.float32)
+    weights[::10] = 0.0
+
+    m1 = GBMRegressor(
+        n_estimators=30,
+        max_depth=3,
+        learning_rate=0.05,
+        training_policy="manual",
+        neutralization="exposure_penalty",
+        factor_penalty=15.0,
+        seed=11,
+        deterministic=True,
+        n_jobs=1,
+    ).fit(X_nan, y, sample_weight=weights)
+    m4 = GBMRegressor(
+        n_estimators=30,
+        max_depth=3,
+        learning_rate=0.05,
+        training_policy="manual",
+        neutralization="exposure_penalty",
+        factor_penalty=15.0,
+        seed=11,
+        deterministic=True,
+        n_jobs=4,
+    ).fit(X_nan, y, sample_weight=weights)
+    assert m1.artifact_bytes == m4.artifact_bytes
+    preds = m1.predict(X_nan)
+    assert np.all(np.isfinite(preds))
+
+    m_none = GBMRegressor(
+        n_estimators=30,
+        max_depth=3,
+        learning_rate=0.05,
+        training_policy="manual",
+        neutralization="none",
+        seed=11,
+        deterministic=True,
+    ).fit(X_nan, y, sample_weight=weights)
+    pos = weights > 0.0
+    assert _abs_corr(preds[pos], f0[pos]) < _abs_corr(m_none.predict(X_nan)[pos], f0[pos])
+
+
+def test_joint_exposure_penalty_save_load_and_warm_start_per_era_mismatch():
+    X, y, _, _, _ = _synthetic_alpha_data(n_rows=120, seed=97)
+    y_multi = np.column_stack([y, -0.5 * y]).astype(np.float32)
+    eras = np.repeat(np.arange(4, dtype=np.int64), 30)
+
+    model = MultiLabelGBMRanker(
+        multi_label_mode="joint",
+        ranking_objective="squared_error",
+        n_estimators=8,
+        max_depth=3,
+        learning_rate=0.1,
+        neutralization="exposure_penalty",
+        factor_penalty=5.0,
+        neutralization_per_era=True,
+        seed=19,
+    ).fit(X, y_multi, time_index=eras)
+    preds = model.predict(X)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = str(Path(tmp) / "joint_exposure.alloy")
+        model.save_model(path)
+        loaded = MultiLabelGBMRanker.load_model(path)
+        np.testing.assert_allclose(loaded.predict(X), preds)
+        assert loaded._per_label_kwargs["neutralization"] == "exposure_penalty"
+        assert loaded._per_label_kwargs["neutralization_per_era"] is True
+        assert 14 not in _parse_section_kinds(loaded._joint_artifact_bytes)
+
+        with pytest.raises(ValueError, match="neutralization_per_era"):
+            MultiLabelGBMRanker(
+                multi_label_mode="joint",
+                ranking_objective="squared_error",
+                n_estimators=4,
+                max_depth=3,
+                learning_rate=0.1,
+                neutralization="exposure_penalty",
+                factor_penalty=5.0,
+                neutralization_per_era=False,
+                warm_start=True,
+                init_model=loaded,
+                seed=19,
+            ).fit(X, y_multi)
+
+        resumed = MultiLabelGBMRanker(
+            multi_label_mode="joint",
+            ranking_objective="squared_error",
+            n_estimators=4,
+            max_depth=3,
+            learning_rate=0.1,
+            neutralization="exposure_penalty",
+            factor_penalty=5.0,
+            neutralization_per_era=True,
+            warm_start=True,
+            init_model=loaded,
+            seed=19,
+        ).fit(X, y_multi, time_index=eras)
+        assert resumed.predict(X).shape == (len(X), 2)
+        assert np.all(np.isfinite(resumed.predict(X)))

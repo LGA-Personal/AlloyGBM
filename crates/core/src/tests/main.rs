@@ -1809,15 +1809,20 @@ fn neutralization_metadata_rejects_bad_version() {
 
 #[test]
 fn neutralization_metadata_rejects_bad_kind() {
-    let mut bytes = encode_neutralization_metadata_payload(&NeutralizationMetadataPayload {
-        config: FactorNeutralizationConfig {
-            kind: NeutralizationKind::PerRoundGradient,
-            ridge_lambda: 1e-6,
-            split_penalty: 0.0,
-        },
-    });
-    bytes[2] = 99; // bogus kind byte
-    assert!(decode_neutralization_metadata_payload(&bytes).is_err());
+    for bad_kind in [4_u8, 99_u8] {
+        let mut bytes = encode_neutralization_metadata_payload(&NeutralizationMetadataPayload {
+            config: FactorNeutralizationConfig {
+                kind: NeutralizationKind::PerRoundGradient,
+                ridge_lambda: 1e-6,
+                split_penalty: 0.0,
+            },
+        });
+        bytes[2] = bad_kind;
+        assert!(
+            decode_neutralization_metadata_payload(&bytes).is_err(),
+            "kind byte {bad_kind} must be rejected"
+        );
+    }
 }
 
 #[test]
