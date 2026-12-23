@@ -290,6 +290,11 @@ impl SoftForest {
         self.leaf_output.len()
     }
 
+    /// Trees with at least one node.
+    pub fn n_trees(&self) -> usize {
+        self.roots.len()
+    }
+
     pub fn output_count(&self) -> usize {
         self.output_count
     }
@@ -512,6 +517,34 @@ impl SoftForest {
                 node = child as usize;
             }
         }
+    }
+
+    /// The leaf each row reaches in each (non-empty) tree with hard routing,
+    /// row-major `n_rows x n_trees`, in the soft forest's leaf numbering.
+    pub fn hard_leaf_indices(
+        &self,
+        rows: &[f32],
+        n_rows: usize,
+        n_features: usize,
+    ) -> Result<Vec<u32>, String> {
+        let probe = vec![0.0; self.n_leaves()];
+        let hard = vec![f32::INFINITY; self.n_nodes()];
+        self.check_inputs(n_rows, n_features, rows, &probe, &hard, 0.0)?;
+        let n_trees = self.roots.len();
+        let mut out = vec![0_u32; n_rows * n_trees];
+        if n_trees == 0 {
+            return Ok(out);
+        }
+        out.par_chunks_mut(n_trees)
+            .zip(rows.par_chunks(n_features.max(1)))
+            .for_each(|(leaves, row)| {
+                let mut t = 0;
+                self.hard_leaves(row, |leaf| {
+                    leaves[t] = leaf as u32;
+                    t += 1;
+                });
+            });
+        Ok(out)
     }
 
     /// Raw scores, row-major `n_rows x output_count`.
@@ -1805,6 +1838,25 @@ mod tests {
         let from_zero = refit(Some(&other_start));
         for (a, b) in cold.leaf_values.iter().zip(&from_zero.leaf_values) {
             assert!((a - b).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn hard_leaf_indices_match_hard_prediction() {
+        let forest = SoftForest::from_tree_arrays(&toy_arrays(1)).unwrap();
+        let (rows, n) = toy_rows();
+        let values: Vec<f64> = (0..forest.n_leaves()).map(|l| l as f64).collect();
+        let leaves = forest.hard_leaf_indices(&rows, n, 2).unwrap();
+        let hard = vec![f32::INFINITY; forest.n_nodes()];
+        let raw = forest
+            .predict_raw(&rows, n, 2, &values, &hard, 0.0)
+            .unwrap();
+        for i in 0..n {
+            let total: f64 = leaves[i * 2..(i + 1) * 2]
+                .iter()
+                .map(|&l| values[l as usize])
+                .sum();
+            assert!((raw[i] - forest.baselines[0] - total).abs() < 1e-9);
         }
     }
 

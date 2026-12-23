@@ -221,6 +221,9 @@ class TreeStructure:
 
     def leaf_indices(self, matrix: np.ndarray) -> np.ndarray:
         """Global leaf index per row and (non-empty) tree, ``(n, n_trees)``."""
+        native = getattr(self.native, "soft_leaf_indices", None)
+        if callable(native) and matrix.dtype == np.float32:
+            return np.asarray(native(np.ascontiguousarray(matrix)), dtype=np.int64)
         n = matrix.shape[0]
         current = np.broadcast_to(self.roots, (n, self.n_trees)).copy()
         leaves = np.full((n, self.n_trees), -1, dtype=np.int64)
@@ -242,10 +245,13 @@ class TreeStructure:
 
         leaves = self.leaf_indices(matrix)
         n = matrix.shape[0]
-        rows = np.repeat(np.arange(n), self.n_trees)
-        return sparse.csr_array(
-            (np.ones(leaves.size), (rows, leaves.ravel())), shape=(n, self.n_leaves)
+        # One entry per (row, tree), so the CSR arrays can be built directly.
+        indptr = np.arange(n + 1, dtype=np.int64) * self.n_trees
+        z = sparse.csr_array(
+            (np.ones(leaves.size), leaves.ravel(), indptr), shape=(n, self.n_leaves)
         )
+        z.sort_indices()
+        return z
 
     def value_matrix(self, values: np.ndarray) -> np.ndarray:
         """Leaf values laid out ``(n_leaves, output_count)`` for ``Z @ V``."""

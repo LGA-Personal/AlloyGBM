@@ -461,6 +461,25 @@ impl NativePredictorHandle {
         PyArray1::from_vec(py, raw).reshape([n_rows, k])
     }
 
+    /// Hard-routed leaf per row and (non-empty) tree, `(n_rows, n_trees)`,
+    /// numbered like the soft forest's leaves.
+    fn soft_leaf_indices<'py>(
+        &self,
+        py: Python<'py>,
+        matrix: PyReadonlyArray2<f32>,
+    ) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        let forest = self.soft_forest()?;
+        let (n_rows, n_features) = (matrix.shape()[0], matrix.shape()[1]);
+        let rows = matrix
+            .as_slice()
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("matrix must be C-contiguous"))?;
+        let n_trees = forest.n_trees();
+        let leaves = py
+            .detach(|| forest.hard_leaf_indices(rows, n_rows, n_features))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        PyArray1::from_vec(py, leaves).reshape([n_rows, n_trees])
+    }
+
     /// Jointly refit every leaf value (soft routing as in `soft_predict_raw`):
     /// minimise `loss + 1/2 sum penalty * (v - prior)^2` with L-BFGS from
     /// `start` (default `prior`). `objective` is "squared", "logistic" or

@@ -241,6 +241,19 @@ def test_native_hard_leaf_refit_matches_numpy():
     assert lb == pytest.approx(la, rel=1e-3)
 
 
+def test_native_leaf_indices_match_numpy():
+    X, y = _classification(n=300, k=3)
+    model = GBMClassifier(n_estimators=8, seed=0).fit(X, y)
+    s = TreeStructure.from_model(model)
+    matrix = model._predictor_input_matrix(X)
+    native = s.leaf_indices(matrix)
+    handle, s.native = s.native, None
+    try:
+        np.testing.assert_array_equal(native, s.leaf_indices(matrix))
+    finally:
+        s.native = handle
+
+
 def test_native_squared_leaf_refit_matches_conjugate_gradients():
     X, y = _regression(n=400)
     model = GBMRegressor(n_estimators=20, seed=0).fit(X, y)
