@@ -241,7 +241,7 @@ impl PostTransformKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Predictor {
     pub metadata: ModelMetadata,
     pub categorical_state: Option<CategoricalStatePayloadV1>,
@@ -254,9 +254,25 @@ pub struct Predictor {
     num_classes: Option<usize>,
     baseline_predictions: Option<Vec<f32>>,
     class_trees: Option<Vec<Vec<PredictorTree>>>,
+    /// Derived runtime caches; excluded from `PartialEq` because they contain
+    /// `f32::NAN` sentinel thresholds.
     quickscorer: Option<QuickScorerEnsemble>,
     class_quickscorers: Option<Vec<QuickScorerEnsemble>>,
     post_transform: PostTransformKind,
+}
+
+impl PartialEq for Predictor {
+    fn eq(&self, other: &Self) -> bool {
+        self.metadata == other.metadata
+            && self.categorical_state == other.categorical_state
+            && self.baseline_prediction == other.baseline_prediction
+            && self.trees == other.trees
+            && self.use_float_thresholds == other.use_float_thresholds
+            && self.num_classes == other.num_classes
+            && self.baseline_predictions == other.baseline_predictions
+            && self.class_trees == other.class_trees
+            && self.post_transform == other.post_transform
+    }
 }
 
 /// Determine if a prediction row goes left at a tree node.
@@ -3942,5 +3958,164 @@ mod tests {
         )
         .unwrap();
         assert!(lin.quickscorer.is_none());
+    }
+
+    fn train_eligible_multiclass_artifact(rounds: usize) -> Vec<u8> {
+        use alloygbm_engine::{MultiClassSoftmaxObjective, Trainer};
+
+        let dataset = multiclass_fixture_dataset();
+        let binned_matrix = multiclass_fixture_binned_matrix();
+        let mut params = fixture_params();
+        params.max_depth = 2;
+        let trainer = Trainer::new(params).unwrap();
+        let backend = CpuBackend;
+        let obj = MultiClassSoftmaxObjective::new(3).unwrap();
+        let controls = trainer
+            .iteration_controls_for_policy(
+                &dataset,
+                &binned_matrix,
+                rounds,
+                alloygbm_engine::TrainingPolicyMode::Manual,
+            )
+            .unwrap();
+        trainer
+            .fit_multiclass_iterations_with_summary(
+                &dataset,
+                &binned_matrix,
+                &backend,
+                &obj,
+                controls,
+            )
+            .unwrap()
+            .model
+            .to_artifact_bytes()
+            .unwrap()
+    }
+
+    #[test]
+    fn quickscorer_predictor_partial_eq_single_and_multiclass() {
+        let single_artifact = build_20_tree_dart_artifact("squared_error");
+        for mode in 0..4 {
+            let mut p = Predictor::from_artifact_bytes(&single_artifact).expect("single loads");
+            match mode {
+                0 => {}
+                1 => p
+                    .convert_bin_thresholds_to_float(&[-5.0, 0.0, -2.0], &[12.0, 8.0, 4.0], 254)
+                    .expect("linear convert"),
+                2 => p
+                    .convert_bin_thresholds_to_float_quantile(&[
+                        vec![-2.0, -0.5, 0.0, 1.5, 3.0, 5.0],
+                        vec![0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
+                        vec![-1.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+                    ])
+                    .expect("quantile convert"),
+                _ => p
+                    .convert_bin_thresholds_to_float_prebinned()
+                    .expect("prebinned convert"),
+            }
+            assert!(p.quickscorer.is_some(), "single mode {mode} eligible");
+            assert_eq!(p, p, "single mode {mode} self equality");
+            assert_eq!(p.clone(), p, "single mode {mode} clone equality");
+        }
+
+        let mc_artifact = train_eligible_multiclass_artifact(20);
+        let mc_rows: Vec<f32> = (0..40)
+            .flat_map(|r| {
+                let f0 = if r % 9 == 0 {
+                    f32::NAN
+                } else if r % 13 == 0 {
+                    -0.0
+                } else if r % 17 == 0 {
+                    f32::INFINITY
+                } else {
+                    (r % 10) as f32 * 0.5 - 1.0
+                };
+                let f1 = if r % 7 == 0 {
+                    f32::NAN
+                } else if r % 11 == 0 {
+                    f32::NEG_INFINITY
+                } else {
+                    (r % 6) as f32
+                };
+                [f0, f1]
+            })
+            .collect();
+        let mc_row_vecs: Vec<Vec<f32>> = mc_rows.chunks(2).map(<[f32]>::to_vec).collect();
+
+        for mode in 0..4 {
+            let mut mc = Predictor::from_artifact_bytes(&mc_artifact).expect("multiclass loads");
+            match mode {
+                0 => {}
+                1 => mc
+                    .convert_bin_thresholds_to_float(&[-2.0, 0.0], &[6.0, 6.0], 254)
+                    .expect("mc linear convert"),
+                2 => mc
+                    .convert_bin_thresholds_to_float_quantile(&[
+                        vec![-1.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+                        vec![0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
+                    ])
+                    .expect("mc quantile convert"),
+                _ => mc
+                    .convert_bin_thresholds_to_float_prebinned()
+                    .expect("mc prebinned convert"),
+            }
+            assert!(
+                mc.class_quickscorers.is_some(),
+                "multiclass mode {mode} eligible"
+            );
+            assert_eq!(mc, mc, "multiclass mode {mode} self equality");
+            assert_eq!(mc.clone(), mc, "multiclass mode {mode} clone equality");
+
+            let expected = mc
+                .predict_batch_multiclass(&mc_row_vecs)
+                .expect("mc batch fallback");
+            let actual = mc
+                .predict_batch_dense_multiclass(&mc_rows, mc_row_vecs.len(), 2)
+                .expect("mc dense quickscorer");
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "multiclass mode {mode} idx {i}: actual={a} != expected={e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quickscorer_multiclass_mixed_eligibility_returns_none() {
+        let make_tree = |categorical: bool| CompactPredictorTree {
+            nodes: vec![CompactPredictorNode {
+                feature_index: 0,
+                threshold_bin: 1.0,
+                left_child: NO_COMPACT_INDEX,
+                right_child: NO_COMPACT_INDEX,
+                left_leaf_value: -0.1,
+                right_leaf_value: 0.1,
+                categorical_index: NO_COMPACT_INDEX,
+                left_linear_index: NO_COMPACT_INDEX,
+                right_linear_index: NO_COMPACT_INDEX,
+                flags: if categorical {
+                    NODE_FLAG_CATEGORICAL
+                } else {
+                    0
+                },
+            }],
+            categorical_bitsets: Vec::new(),
+            linear_leaves: Vec::new(),
+            root_index: 0,
+            tree_weight: 1.0,
+        };
+
+        let eligible_class: Vec<CompactPredictorTree> = (0..20).map(|_| make_tree(false)).collect();
+        let short_class: Vec<CompactPredictorTree> = (0..15).map(|_| make_tree(false)).collect();
+        assert!(
+            build_class_quickscorers(&[eligible_class.clone(), short_class], 2, false).is_none()
+        );
+
+        let mut cat_class = eligible_class.clone();
+        cat_class[0] = make_tree(true);
+        assert!(build_class_quickscorers(&[eligible_class, cat_class], 2, false).is_none());
     }
 }

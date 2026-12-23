@@ -31,7 +31,7 @@ pub(crate) const MIN_QUICKSCORER_TREES: usize = 16;
 /// Minimum batch row count before dispatching to QuickScorer.
 pub(crate) const MIN_QUICKSCORER_ROWS: usize = 8;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct QuickScorerBlock {
     num_trees: usize,
     all_single_word: bool,
@@ -59,10 +59,9 @@ struct QuickScorerBlock {
     nan_mask: Vec<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct QuickScorerEnsemble {
     num_trees: usize,
-    feature_count: usize,
     use_float_thresholds: bool,
     all_single_word: bool,
     /// Sorted unique model feature indices referenced by at least one split.
@@ -535,7 +534,6 @@ impl QuickScorerEnsemble {
 
         Some(Self {
             num_trees: trees.len(),
-            feature_count,
             use_float_thresholds,
             all_single_word: ensemble_all_single_word,
             active_features,
@@ -1500,6 +1498,130 @@ mod tests {
                     &actual,
                     &expected,
                     &format!("multiclass float={use_float} rows={row_count}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bit_exact_inf_at_lane3_and_mixed_default_left_same_feature() {
+        let empty_tree = || CompactPredictorTree {
+            nodes: Vec::new(),
+            categorical_bitsets: Vec::new(),
+            linear_leaves: Vec::new(),
+            root_index: NO_COMPACT_INDEX,
+            tree_weight: 1.0,
+        };
+
+        let mut trees: Vec<CompactPredictorTree> =
+            (0..MIN_QUICKSCORER_TREES).map(|_| empty_tree()).collect();
+
+        // Tree 0: root on feature 0 (thr=1.0, default_left=true), left child on feature 0
+        // (thr=0.0, default_left=false), right child on feature 0 (thr=2.0, default_left=true).
+        // NaN goes left at root -> right at left child -> leaf 1 (0.2).
+        trees[0] = CompactPredictorTree {
+            nodes: vec![
+                make_node(0, 1.0, 1, 2, 0.0, 0.0, true),
+                make_node(0, 0.0, NO_COMPACT_INDEX, NO_COMPACT_INDEX, 0.1, 0.2, false),
+                make_node(0, 2.0, NO_COMPACT_INDEX, NO_COMPACT_INDEX, 0.3, 0.4, true),
+            ],
+            categorical_bitsets: Vec::new(),
+            linear_leaves: Vec::new(),
+            root_index: 0,
+            tree_weight: 1.0,
+        };
+        // Tree 1: +inf at lane 3 on feature 0, immediately before the [NAN; 4] sentinel chunk.
+        trees[1] = CompactPredictorTree {
+            nodes: vec![make_node(
+                0,
+                f32::INFINITY,
+                NO_COMPACT_INDEX,
+                NO_COMPACT_INDEX,
+                -0.5,
+                0.7,
+                false,
+            )],
+            categorical_bitsets: Vec::new(),
+            linear_leaves: Vec::new(),
+            root_index: 0,
+            tree_weight: 1.0,
+        };
+        // Trees 2..6: four separate trees splitting on feature 1 with -inf so lane 3 holds -inf,
+        // immediately before the [NAN; 4] sentinel chunk.
+        for (idx, tree) in trees[2..6].iter_mut().enumerate() {
+            *tree = CompactPredictorTree {
+                nodes: vec![make_node(
+                    1,
+                    f32::NEG_INFINITY,
+                    NO_COMPACT_INDEX,
+                    NO_COMPACT_INDEX,
+                    -0.1 * (idx as f32 + 1.0),
+                    0.15 * (idx as f32 + 1.0),
+                    idx % 2 == 0,
+                )],
+                categorical_bitsets: Vec::new(),
+                linear_leaves: Vec::new(),
+                root_index: 0,
+                tree_weight: 1.0,
+            };
+        }
+
+        let probe_vals = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -10.0,
+            -0.0,
+            0.0,
+            0.5,
+            1.0,
+            2.0,
+            3.0,
+            f32::INFINITY,
+        ];
+
+        for &use_float in &[false, true] {
+            let qs = QuickScorerEnsemble::try_build(&trees, 2, use_float)
+                .expect("edge ensemble should be eligible");
+            let blk = &qs.blocks[0];
+
+            // Verify feature 0 slice layout: [0.0, 1.0, 2.0, +inf, NAN, NAN, NAN, NAN]
+            let s0 = blk.feat_split_begin[0] as usize;
+            let e0 = blk.feat_split_begin[1] as usize;
+            assert_eq!(e0 - s0, 8, "feature 0 should have 4 splits + 4 sentinels");
+            assert_eq!(blk.split_thr[s0 + 3], f32::INFINITY);
+            assert!(blk.split_thr[s0 + 4..e0].iter().all(|v| v.is_nan()));
+
+            // Verify feature 1 slice layout: [-inf, -inf, -inf, -inf, NAN, NAN, NAN, NAN]
+            let s1 = blk.feat_split_begin[1] as usize;
+            let e1 = blk.feat_split_begin[2] as usize;
+            assert_eq!(e1 - s1, 8, "feature 1 should have 4 splits + 4 sentinels");
+            assert_eq!(blk.split_thr[s1 + 3], f32::NEG_INFINITY);
+            assert!(blk.split_thr[s1 + 4..e1].iter().all(|v| v.is_nan()));
+
+            // Test every (f0, f1) pair across probe values (100 rows covering single/tile/remainder).
+            let mut all_rows = Vec::with_capacity(probe_vals.len() * probe_vals.len() * 2);
+            for &v0 in &probe_vals {
+                for &v1 in &probe_vals {
+                    all_rows.push(v0);
+                    all_rows.push(v1);
+                }
+            }
+            for &row_count in &[1usize, 7, 8, 9, 32, 33, 100] {
+                let data = &all_rows[..row_count * 2];
+                let expected = reference_predict(
+                    &trees,
+                    use_float,
+                    0.25,
+                    PostTransformKind::Identity,
+                    data,
+                    row_count,
+                    2,
+                );
+                let actual = qs.eval_dense(data, row_count, 2, 0.25, PostTransformKind::Identity);
+                assert_bit_exact(
+                    &actual,
+                    &expected,
+                    &format!("inf_lane3_mixed_default_left float={use_float} rows={row_count}"),
                 );
             }
         }
