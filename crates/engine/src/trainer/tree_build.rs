@@ -8,10 +8,10 @@
 
 use alloygbm_categorical::fit_transform_target_encoder;
 use alloygbm_core::{
-    BinnedMatrix, DatasetMatrix, FactorExposureMatrix, FeatureTile, GradientPair, HistogramBundle,
-    LeafModelKind, LeafValue, LinearFeatureScaler, LinearLeaf, MAX_PL_SLOPE_REGRESSORS, NodeSlice,
-    NodeStats, PartitionResult, SplitCandidate, TrainParams, TrainingDataset,
-    leaf_effective_gradient, leaf_gain_term,
+    BinnedMatrix, DatasetMatrix, EraSplitConfig, FactorExposureMatrix, FeatureTile, GradientPair,
+    HistogramBundle, LeafModelKind, LeafValue, LinearFeatureScaler, LinearLeaf,
+    MAX_PL_SLOPE_REGRESSORS, NodeSlice, NodeStats, PartitionResult, SplitCandidate, TrainParams,
+    TrainingDataset, leaf_effective_gradient, leaf_gain_term,
 };
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -22,8 +22,8 @@ use crate::error::{EngineError, EngineResult};
 use crate::morph_state::MorphTreeContext;
 use crate::round::apply_partition_leaf_updates;
 use crate::split_options::{
-    CategoricalFeatureInfo, FactorSplitContext, LinearContext, PreparedLinearSplit, SplitNoise,
-    SplitSelectionOptions, feature_weighted_gain,
+    CategoricalFeatureInfo, EraSplitContext, FactorSplitContext, LinearContext,
+    PreparedLinearSplit, SplitNoise, SplitSelectionOptions, feature_weighted_gain,
 };
 use crate::trainer::interaction::InteractionConstraintIndex;
 use crate::trainer::monotone::{
@@ -109,6 +109,13 @@ impl LevelNodeOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EraTreeContext<'a> {
+    pub(crate) era_buckets: &'a [u8],
+    pub(crate) num_buckets: usize,
+    pub(crate) config: EraSplitConfig,
+}
+
 struct LevelProposalContext<'a, B> {
     backend: &'a B,
     binned_matrix: &'a BinnedMatrix,
@@ -122,6 +129,7 @@ struct LevelProposalContext<'a, B> {
     feature_weights: &'a [f32],
     categorical_features: &'a [CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'a>>,
+    era: Option<EraTreeContext<'a>>,
     raw_feature_values: &'a [f32],
     feature_scaler: &'a LinearFeatureScaler,
     factor_exposures: Option<&'a FactorExposureMatrix>,
@@ -318,6 +326,8 @@ fn select_node_split<B: BackendOps>(
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<&MorphTreeContext<'_>>,
+    era_context: Option<EraTreeContext<'_>>,
+    min_split_gain: f32,
     factor_context: Option<&FactorSplitContext<'_>>,
     raw_feature_values: &[f32],
     feature_scaler: &LinearFeatureScaler,
@@ -326,6 +336,33 @@ fn select_node_split<B: BackendOps>(
     max_abs_leaf_value: f32,
     noise: Option<SplitNoise>,
 ) -> EngineResult<Option<SelectedNodeSplit>> {
+    if let Some(era) = era_context {
+        let ctx = EraSplitContext {
+            binned_matrix,
+            gradients,
+            row_indices: &node.row_indices,
+            era_buckets: era.era_buckets,
+            num_buckets: era.num_buckets,
+            config: era.config,
+            min_split_gain,
+            monotone_constraints: &params.monotone_constraints,
+        };
+        return backend
+            .best_split_era(
+                histograms,
+                options,
+                feature_weights,
+                categorical_features,
+                &ctx,
+                noise,
+            )
+            .map(|split| {
+                split.map(|split| SelectedNodeSplit {
+                    split,
+                    prepared_linear_leaf_pair: None,
+                })
+            });
+    }
     let legacy_path = params.leaf_model != LeafModelKind::Linear
         || params.pl_split_candidates == 0
         || raw_feature_values.is_empty()
@@ -517,6 +554,8 @@ fn propose_level_node<B: BackendOps>(
         context.feature_weights,
         context.categorical_features,
         context.morph.as_ref(),
+        context.era,
+        context.controls.min_split_gain,
         factor_context.as_ref(),
         context.raw_feature_values,
         context.feature_scaler,
@@ -891,6 +930,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'_>>,
+    era: Option<EraTreeContext<'_>>,
     raw_feature_values: &[f32],
     factor_exposures: Option<&FactorExposureMatrix>,
     colsample_bynode: Option<ColsampleBynode>,
@@ -978,6 +1018,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
             feature_weights,
             categorical_features,
             morph,
+            era,
             raw_feature_values,
             feature_scaler: &feature_scaler,
             factor_exposures,
@@ -1183,6 +1224,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'_>>,
+    era: Option<EraTreeContext<'_>>,
     raw_feature_values: &[f32],
     factor_exposures: Option<&FactorExposureMatrix>,
     colsample_bynode: Option<ColsampleBynode>,
@@ -1244,6 +1286,8 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         feature_weights,
         categorical_features,
         morph.as_ref(),
+        era,
+        controls.min_split_gain,
         root_factor_context.as_ref(),
         raw_feature_values,
         &feature_scaler,
@@ -1716,6 +1760,8 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 feature_weights,
                 categorical_features,
                 morph.as_ref(),
+                era,
+                controls.min_split_gain,
                 smaller_factor_context.as_ref(),
                 raw_feature_values,
                 &feature_scaler,
@@ -1772,6 +1818,8 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 feature_weights,
                 categorical_features,
                 morph.as_ref(),
+                era,
+                controls.min_split_gain,
                 larger_factor_context.as_ref(),
                 raw_feature_values,
                 &feature_scaler,
@@ -2110,6 +2158,8 @@ mod linear_leaf_path_tests {
             feature_weights,
             &[],
             None,
+            None,
+            0.0,
             None,
             &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             &LinearFeatureScaler::identity(3),

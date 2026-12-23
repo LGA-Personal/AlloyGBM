@@ -113,6 +113,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
@@ -226,6 +227,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             categorical_feature_values=categorical_feature_values,
             categorical_feature_values_list=categorical_feature_values_list,
             time_index=time_index,
+            eras=eras,
             init_model=init_model,
             eval_metric=eval_metric,
             factor_exposures=factor_exposures,
@@ -708,6 +710,11 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             f"quantized_grad_bits={self.quantized_grad_bits}, "
             f"multiclass_sketch='{self.multiclass_sketch}', "
             f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
+            f"era_split_mode='{self.era_split_mode}', "
+            f"era_split_buckets={self.era_split_buckets}, "
+            f"era_split_min_eras={self.era_split_min_eras}, "
+            f"era_split_beta={self.era_split_beta}, "
+            f"era_split_directional_power={self.era_split_directional_power}, "
             f"categorical_encoding_folds={self.categorical_encoding_folds}"
             ")"
         )

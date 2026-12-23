@@ -1,8 +1,8 @@
 use alloygbm_core::{
-    BoostingMode, DartNormalize, DartSampleType, DroConfig, DroMetric, FactorExposureMatrix,
-    FactorNeutralizationConfig, LeafModelKind, LeafSolverKind, LrSchedule, MorphConfig,
-    MulticlassHessian, MulticlassSketch, MulticlassStrategy, NeutralizationKind, TrainParams,
-    TreeGrowth,
+    BoostingMode, DartNormalize, DartSampleType, DroConfig, DroMetric, EraSplitConfig,
+    EraSplitMode, FactorExposureMatrix, FactorNeutralizationConfig, LeafModelKind, LeafSolverKind,
+    LrSchedule, MorphConfig, MulticlassHessian, MulticlassSketch, MulticlassStrategy,
+    NeutralizationKind, TrainParams, TreeGrowth,
 };
 use alloygbm_engine::{EngineError, TrainingPolicyMode};
 use alloygbm_shap::{BinningContext, ShapError};
@@ -208,6 +208,7 @@ pub(crate) fn build_train_params(
         quantized_grad_bits: None,
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
+        era_split_config: None,
     }
 }
 
@@ -490,4 +491,25 @@ pub(crate) fn parse_morph_config_from_pydict(
         ));
     }
     Ok(cfg)
+}
+
+pub(crate) fn parse_era_split_config(
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+) -> PyResult<Option<EraSplitConfig>> {
+    let mode = EraSplitMode::parse(era_split_mode)
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    if mode == EraSplitMode::None {
+        return Ok(None);
+    }
+    Ok(Some(EraSplitConfig {
+        mode,
+        max_buckets: era_split_buckets,
+        min_active_eras: era_split_min_eras,
+        boltzmann_beta: era_split_beta,
+        directional_power: era_split_directional_power,
+    }))
 }

@@ -183,6 +183,63 @@ def _validate_quantized_grad_bits(value: object) -> int:
     return bits
 
 
+_ERA_SPLIT_MODES = ("none", "mean", "boltzmann", "directional", "directional_gain")
+
+
+def _validate_era_split_mode(value: object) -> str:
+    if not isinstance(value, str) or value not in _ERA_SPLIT_MODES:
+        raise ValueError(
+            f"era_split_mode must be one of {_ERA_SPLIT_MODES}, got {value!r}"
+        )
+    return value
+
+
+def _validate_era_split_buckets(value: object) -> int:
+    message = "era_split_buckets must be an integer in [1, 256]"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise ValueError(message)
+    buckets = int(value)
+    if not 1 <= buckets <= 256:
+        raise ValueError(message)
+    return buckets
+
+
+def _validate_era_split_min_eras(value: object) -> int:
+    message = "era_split_min_eras must be an integer >= 1"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise ValueError(message)
+    min_eras = int(value)
+    if min_eras < 1:
+        raise ValueError(message)
+    return min_eras
+
+
+def _validate_era_split_beta(value: object) -> float:
+    message = "era_split_beta must be a finite float"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        beta = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(beta):
+        raise ValueError(message)
+    return beta
+
+
+def _validate_era_split_directional_power(value: object) -> float:
+    message = "era_split_directional_power must be a finite float > 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        power = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(power) or power <= 0.0:
+        raise ValueError(message)
+    return power
+
+
 def _validate_n_jobs(value: object) -> int | None:
     if value is None:
         return None
@@ -293,6 +350,11 @@ class _GBMEstimatorCore(
         quantized_grad_bits: int = 4,
         multiclass_sketch: str = "none",
         multiclass_sketch_dim: int = 5,
+        era_split_mode: str = "none",
+        era_split_buckets: int = 64,
+        era_split_min_eras: int = 2,
+        era_split_beta: float = 0.0,
+        era_split_directional_power: float = 1.0,
         categorical_encoding_folds: int = 5,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
@@ -692,6 +754,13 @@ class _GBMEstimatorCore(
         self.quantized_grad_bits = _validate_quantized_grad_bits(quantized_grad_bits)
         self.multiclass_sketch = _validate_multiclass_sketch(multiclass_sketch)
         self.multiclass_sketch_dim = _validate_multiclass_sketch_dim(multiclass_sketch_dim)
+        self.era_split_mode = _validate_era_split_mode(era_split_mode)
+        self.era_split_buckets = _validate_era_split_buckets(era_split_buckets)
+        self.era_split_min_eras = _validate_era_split_min_eras(era_split_min_eras)
+        self.era_split_beta = _validate_era_split_beta(era_split_beta)
+        self.era_split_directional_power = _validate_era_split_directional_power(
+            era_split_directional_power
+        )
         self.categorical_encoding_folds = _validate_categorical_encoding_folds(
             categorical_encoding_folds
         )
@@ -789,6 +858,11 @@ class _GBMEstimatorCore(
         quantized_grad_bits: int = 4,
         multiclass_sketch: str = "none",
         multiclass_sketch_dim: int = 5,
+        era_split_mode: str = "none",
+        era_split_buckets: int = 64,
+        era_split_min_eras: int = 2,
+        era_split_beta: float = 0.0,
+        era_split_directional_power: float = 1.0,
         categorical_encoding_folds: int = 5,
     ) -> None:
         self.learning_rate = learning_rate
@@ -865,6 +939,11 @@ class _GBMEstimatorCore(
         self.quantized_grad_bits = quantized_grad_bits
         self.multiclass_sketch = multiclass_sketch
         self.multiclass_sketch_dim = multiclass_sketch_dim
+        self.era_split_mode = era_split_mode
+        self.era_split_buckets = era_split_buckets
+        self.era_split_min_eras = era_split_min_eras
+        self.era_split_beta = era_split_beta
+        self.era_split_directional_power = era_split_directional_power
         self.categorical_encoding_folds = categorical_encoding_folds
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
@@ -959,6 +1038,11 @@ class _GBMEstimatorCore(
             f"quantized_grad_bits={self.quantized_grad_bits}, "
             f"multiclass_sketch='{self.multiclass_sketch}', "
             f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
+            f"era_split_mode='{self.era_split_mode}', "
+            f"era_split_buckets={self.era_split_buckets}, "
+            f"era_split_min_eras={self.era_split_min_eras}, "
+            f"era_split_beta={self.era_split_beta}, "
+            f"era_split_directional_power={self.era_split_directional_power}, "
             f"categorical_encoding_folds={self.categorical_encoding_folds}"
             ")"
         )
@@ -1041,6 +1125,11 @@ class _GBMEstimatorCore(
             "quantized_grad_bits": self.quantized_grad_bits,
             "multiclass_sketch": self.multiclass_sketch,
             "multiclass_sketch_dim": self.multiclass_sketch_dim,
+            "era_split_mode": self.era_split_mode,
+            "era_split_buckets": self.era_split_buckets,
+            "era_split_min_eras": self.era_split_min_eras,
+            "era_split_beta": self.era_split_beta,
+            "era_split_directional_power": self.era_split_directional_power,
             "categorical_encoding_folds": self.categorical_encoding_folds,
         }
 
@@ -1121,6 +1210,11 @@ class _GBMEstimatorCore(
             "quantized_grad_bits",
             "multiclass_sketch",
             "multiclass_sketch_dim",
+            "era_split_mode",
+            "era_split_buckets",
+            "era_split_min_eras",
+            "era_split_beta",
+            "era_split_directional_power",
             "categorical_encoding_folds",
         }
         unknown = sorted(set(params) - allowed)
@@ -1238,6 +1332,22 @@ class _GBMEstimatorCore(
         if "multiclass_sketch_dim" in params:
             self.multiclass_sketch_dim = _validate_multiclass_sketch_dim(
                 params["multiclass_sketch_dim"]
+            )
+        if "era_split_mode" in params:
+            self.era_split_mode = _validate_era_split_mode(params["era_split_mode"])
+        if "era_split_buckets" in params:
+            self.era_split_buckets = _validate_era_split_buckets(
+                params["era_split_buckets"]
+            )
+        if "era_split_min_eras" in params:
+            self.era_split_min_eras = _validate_era_split_min_eras(
+                params["era_split_min_eras"]
+            )
+        if "era_split_beta" in params:
+            self.era_split_beta = _validate_era_split_beta(params["era_split_beta"])
+        if "era_split_directional_power" in params:
+            self.era_split_directional_power = _validate_era_split_directional_power(
+                params["era_split_directional_power"]
             )
         if "categorical_encoding_folds" in params:
             self.categorical_encoding_folds = _validate_categorical_encoding_folds(
@@ -1760,6 +1870,11 @@ class _GBMEstimatorCore(
             "continuous_binning_max_bins",
             "quantile_sketch_max_rows",
             "feature_bundling",
+            "era_split_mode",
+            "era_split_buckets",
+            "era_split_min_eras",
+            "era_split_beta",
+            "era_split_directional_power",
         }
         for full_name, value in params.items():
             name, delimiter, nested_name = full_name.partition("__")
@@ -1775,7 +1890,7 @@ class _GBMEstimatorCore(
                 if (
                     self._is_fitted
                     and name in fitted_sensitive_params
-                    and getattr(self, name) is not value
+                    and getattr(self, name) != value
                 ):
                     invalidate_fitted_state = True
                 setattr(self, name, value)
@@ -1808,6 +1923,7 @@ class _GBMEstimatorCore(
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
@@ -1833,6 +1949,7 @@ class _GBMEstimatorCore(
                     categorical_feature_values=categorical_feature_values,
                     categorical_feature_values_list=categorical_feature_values_list,
                     time_index=time_index,
+                    eras=eras,
                     init_model=init_model,
                     eval_metric=eval_metric,
                     factor_exposures=factor_exposures
@@ -1855,6 +1972,7 @@ class _GBMEstimatorCore(
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
@@ -1898,6 +2016,7 @@ class _GBMEstimatorCore(
             "categorical_feature_values": categorical_feature_values,
             "categorical_feature_values_list": categorical_feature_values_list,
             "time_index": time_index,
+            "eras": eras,
             "init_model": init_model,
             "eval_metric": eval_metric,
             "factor_exposures": factor_exposures,
@@ -1910,6 +2029,8 @@ class _GBMEstimatorCore(
         mode = self._auto_rounds_mode(targets, fit_kwargs)
         if mode == _auto_rounds.MODE_HOLDOUT:
             self._check_holdout_inputs(X, targets, fit_kwargs)
+            if eras is not None:
+                self._validate_eras(eras, len(targets))
             split = self._auto_rounds_split(targets, group, time_index)
             if split is not None and not self._split_has_weight_on_both_sides(
                 sample_weight, split
@@ -2139,6 +2260,7 @@ class _GBMEstimatorCore(
             or self.neutralization == "split_penalty"
             or self.interaction_constraints
             or (self.max_cat_threshold > 0 and self.categorical_feature_indices)
+            or self.era_split_mode != "none"
         )
         if not supported:
             return "per_class_trees"
@@ -2179,6 +2301,50 @@ class _GBMEstimatorCore(
                 )
             kwargs["quantized_grad_bits"] = int(self.quantized_grad_bits)
         return kwargs
+
+    def _era_split_kwargs(
+        self,
+        validated_eras: list[int] | None,
+        validated_time_index: list[int] | None,
+    ) -> dict:
+        """Native kwargs for opt-in Era Splitting / Directional Era Splitting.
+
+        Returns an empty dict when ``era_split_mode == "none"`` so default fits
+        keep calling the native bridge identically.
+        """
+        if self.era_split_mode == "none":
+            return {}
+        if self.leaf_model == "linear":
+            raise ValueError(
+                "era_split_mode is not supported with leaf_model='linear'"
+            )
+        if self.training_mode == "morph":
+            raise ValueError(
+                "era_split_mode is not supported with training_mode='morph'"
+            )
+        if self.neutralization == "split_penalty" and float(self.factor_penalty) > 0.0:
+            raise ValueError(
+                "era_split_mode is not supported with neutralization='split_penalty' and factor_penalty > 0"
+            )
+        if self.quantized_grad:
+            raise ValueError(
+                "era_split_mode is not supported with quantized gradients"
+            )
+        effective_eras = (
+            validated_eras if validated_eras is not None else validated_time_index
+        )
+        if effective_eras is None:
+            raise ValueError(
+                "era_split_mode requires 'eras' or 'time_index' to be provided in fit()"
+            )
+        return {
+            "era_split_mode": self.era_split_mode,
+            "era_split_buckets": int(self.era_split_buckets),
+            "era_split_min_eras": int(self.era_split_min_eras),
+            "era_split_beta": float(self.era_split_beta),
+            "era_split_directional_power": float(self.era_split_directional_power),
+            "eras": effective_eras,
+        }
 
     def _resolved_learning_rate(self, mode: str, init_model: object | None) -> float:
         if self.learning_rate != _auto_rounds.AUTO:
@@ -2245,6 +2411,8 @@ class _GBMEstimatorCore(
             holdout_kwargs["eval_group"] = take(fit_kwargs["group"], valid_idx)
         if fit_kwargs["time_index"] is not None:
             holdout_kwargs["time_index"] = take(fit_kwargs["time_index"], train_idx)
+        if fit_kwargs["eras"] is not None:
+            holdout_kwargs["eras"] = take(fit_kwargs["eras"], train_idx)
         if fit_kwargs["categorical_feature_values"] is not None:
             holdout_kwargs["categorical_feature_values"] = take(
                 fit_kwargs["categorical_feature_values"], train_idx
@@ -2328,6 +2496,7 @@ class _GBMEstimatorCore(
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
@@ -2536,6 +2705,7 @@ class _GBMEstimatorCore(
                     y = targets
                     group = self._repeat_arraylike_rows(group, repeats)
                     time_index = self._repeat_arraylike_rows(time_index, repeats)
+                    eras = self._repeat_arraylike_rows(eras, repeats)
                     factor_exposures = self._repeat_arraylike_rows(
                         factor_exposures, repeats
                     )
@@ -2623,6 +2793,10 @@ class _GBMEstimatorCore(
         validated_time_index = (
             self._validate_time_index(time_index, row_count) if time_index is not None else None
         )
+        validated_eras = (
+            self._validate_eras(eras, row_count) if eras is not None else None
+        )
+        era_split_kwargs = self._era_split_kwargs(validated_eras, validated_time_index)
 
         validation_X: object | None = None
         validation_targets: list[float] | None = None
@@ -2922,6 +3096,7 @@ class _GBMEstimatorCore(
                     **self._split_noise_kwargs(),
                     **self._multiclass_strategy_kwargs(),
                     **self._leaf_math_kwargs(),
+                    **era_split_kwargs,
                     **ranking_sigma_kwargs,
                 )
                 return self._finalize_training_result(
@@ -3092,6 +3267,7 @@ class _GBMEstimatorCore(
                 **self._split_noise_kwargs(),
                 **self._multiclass_strategy_kwargs(),
                 **self._leaf_math_kwargs(),
+                **era_split_kwargs,
                 **ranking_sigma_kwargs,
             )
         else:
@@ -3212,6 +3388,7 @@ class _GBMEstimatorCore(
                 **self._split_noise_kwargs(),
                 **self._multiclass_strategy_kwargs(),
                 **self._leaf_math_kwargs(),
+                **era_split_kwargs,
                 **ranking_sigma_kwargs,
             )
 
@@ -3445,6 +3622,11 @@ class _GBMEstimatorCore(
         if self._leaf_math_kwargs():
             raise RuntimeError(
                 "glm_hessian, grn_strength and quantized_grad require a native alloygbm build "
+                "with training summary support"
+            )
+        if self.era_split_mode != "none":
+            raise RuntimeError(
+                "era_split_mode requires a native alloygbm build "
                 "with training summary support"
             )
         if eval_set is not None:

@@ -101,6 +101,16 @@ class _PersistenceMixin:
             self.multiclass_sketch = "none"
         if not hasattr(self, "multiclass_sketch_dim"):
             self.multiclass_sketch_dim = 5
+        if not hasattr(self, "era_split_mode"):
+            self.era_split_mode = "none"
+        if not hasattr(self, "era_split_buckets"):
+            self.era_split_buckets = 64
+        if not hasattr(self, "era_split_min_eras"):
+            self.era_split_min_eras = 2
+        if not hasattr(self, "era_split_beta"):
+            self.era_split_beta = 0.0
+        if not hasattr(self, "era_split_directional_power"):
+            self.era_split_directional_power = 1.0
         if not hasattr(self, "categorical_encoding_folds"):
             # Models saved before out-of-fold encoding refit as they trained.
             self.categorical_encoding_folds = 0

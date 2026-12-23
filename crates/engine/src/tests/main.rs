@@ -5063,6 +5063,7 @@ fn sampled_builder_deltas_plus_excluded_replay(
             &params.feature_weights,
             &[],
             None,
+            None,
             raw_features,
             None,
             None,
@@ -5081,6 +5082,7 @@ fn sampled_builder_deltas_plus_excluded_replay(
             &mut builder_candidate,
             &params.feature_weights,
             &[],
+            None,
             None,
             raw_features,
             None,
@@ -11204,3 +11206,103 @@ fn grn_strength_is_validated() {
         );
     }
 }
+
+#[test]
+fn era_split_validation_and_bucketing() {
+    use alloygbm_core::{EraSplitConfig, EraSplitMode, FactorNeutralizationConfig, NeutralizationKind};
+
+    // build_era_buckets sorts chronologically and maps to 0..num_buckets.
+    let (buckets, num_buckets) =
+        crate::trainer::build_era_buckets(&[30, 10, 20, 10, 40], 2).expect("buckets");
+    assert_eq!(num_buckets, 2);
+    assert_eq!(buckets, vec![1, 0, 0, 0, 1]);
+    assert!(crate::trainer::build_era_buckets(&[], 4).is_err());
+
+    // Invalid config bounds and incompatible modes are rejected.
+    let active = |mode| EraSplitConfig {
+        mode,
+        ..EraSplitConfig::default()
+    };
+    for bad in [
+        TrainParams {
+            era_split_config: Some(EraSplitConfig {
+                max_buckets: 0,
+                ..active(EraSplitMode::Mean)
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            era_split_config: Some(EraSplitConfig {
+                max_buckets: 257,
+                ..active(EraSplitMode::Mean)
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            era_split_config: Some(EraSplitConfig {
+                min_active_eras: 0,
+                ..active(EraSplitMode::Mean)
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            era_split_config: Some(EraSplitConfig {
+                boltzmann_beta: f32::NAN,
+                ..active(EraSplitMode::Boltzmann)
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            era_split_config: Some(EraSplitConfig {
+                directional_power: 0.0,
+                ..active(EraSplitMode::DirectionalGain)
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            leaf_model: LeafModelKind::Linear,
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            morph_config: Some(MorphConfig::default()),
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            neutralization_config: Some(FactorNeutralizationConfig {
+                kind: NeutralizationKind::SplitPenalty,
+                ridge_lambda: 1e-6,
+                split_penalty: 0.5,
+            }),
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            quantized_grad_bits: Some(4),
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        },
+    ] {
+        assert!(Trainer::new(bad).is_err());
+    }
+
+    // Active era_split_mode requires eras or time_index.
+    let mut dataset = sample_dataset();
+    dataset.time_index = None;
+    let err = Trainer::new(TrainParams {
+        era_split_config: Some(active(EraSplitMode::Directional)),
+        ..TrainParams::default()
+    })
+    .unwrap()
+    .fit_iterations(
+        &dataset,
+        &sample_binned_matrix(),
+        &MockBackend,
+        &SquaredErrorObjective,
+        1,
+    )
+    .expect_err("missing eras and time_index must error");
+    assert!(err.to_string().contains("era_split_mode requires eras or time_index"));
+}
+

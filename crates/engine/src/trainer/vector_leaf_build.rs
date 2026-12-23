@@ -1281,6 +1281,12 @@ pub(crate) fn validate_vector_leaf_support(
     if !categorical_features.is_empty() {
         return unsupported("native categorical splits (max_cat_threshold > 0)");
     }
+    if params
+        .era_split_config
+        .is_some_and(|config| config.mode != alloygbm_core::EraSplitMode::None)
+    {
+        return unsupported("era_split_mode");
+    }
     Ok(())
 }
 
