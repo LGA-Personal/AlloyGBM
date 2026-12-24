@@ -5,6 +5,7 @@
 ### Performance
 
 - **Gauss-Legendre Quadrature TreeSHAP** (`crates/shap`): replaces polynomial-expansion `unwind`/`extend` recursion with exact Gauss-Legendre quadrature for trees with unique feature depth `<= 64` (falling back automatically to the existing exact polynomial path for deeper paths). Delivers ~4.6x faster `shap_values` and ~61–64x faster `shap_interaction_values` with exact numerical parity (`max_abs_diff = 0.0`).
+- **Safe-Rust QuickScorer CPU evaluator** (`crates/predictor`): accelerates batch `predict` / `predict_proba` (including multiclass dense paths) on eligible scalar ensembles with a feature-outer L1-tiled bitmask scan (`unsafe_code = "forbid"`, zero new dependencies). Caches are built lazily via `OnceLock` on the first batch of at least 32 rows to avoid load-time overhead for single-row, SHAP, or leaf-index callers. Delivers ~1.6–1.7x end-to-end batch speedups with bit-exact parity (`max_abs_diff = 0.0`).
 
 ### Added
 

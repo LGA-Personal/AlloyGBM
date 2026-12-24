@@ -8,10 +8,13 @@ use alloygbm_core::{
 };
 use rayon::prelude::*;
 
+mod quickscorer;
 pub mod soft;
+use quickscorer::{MIN_QUICKSCORER_ROWS, QuickScorerEnsemble, eval_dense_multiclass};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::sync::OnceLock;
 
 const PARALLEL_PREDICT_MIN_ROWS: usize = 256;
 const PARALLEL_PREDICT_MIN_WORK_ITEMS: usize = 16_384;
@@ -239,7 +242,7 @@ impl PostTransformKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct Predictor {
     pub metadata: ModelMetadata,
     pub categorical_state: Option<CategoricalStatePayloadV1>,
@@ -252,7 +255,44 @@ pub struct Predictor {
     num_classes: Option<usize>,
     baseline_predictions: Option<Vec<f32>>,
     class_trees: Option<Vec<Vec<PredictorTree>>>,
+    /// Derived runtime caches populated lazily on the first batch of at least
+    /// `MIN_QUICKSCORER_ROWS` rows; excluded from `PartialEq` because they
+    /// contain `f32::NAN` sentinel thresholds.
+    quickscorer: OnceLock<Option<QuickScorerEnsemble>>,
+    class_quickscorers: OnceLock<Option<Vec<QuickScorerEnsemble>>>,
     post_transform: PostTransformKind,
+}
+
+impl Clone for Predictor {
+    fn clone(&self) -> Self {
+        Self {
+            metadata: self.metadata.clone(),
+            categorical_state: self.categorical_state.clone(),
+            baseline_prediction: self.baseline_prediction,
+            trees: self.trees.clone(),
+            use_float_thresholds: self.use_float_thresholds,
+            num_classes: self.num_classes,
+            baseline_predictions: self.baseline_predictions.clone(),
+            class_trees: self.class_trees.clone(),
+            quickscorer: OnceLock::new(),
+            class_quickscorers: OnceLock::new(),
+            post_transform: self.post_transform,
+        }
+    }
+}
+
+impl PartialEq for Predictor {
+    fn eq(&self, other: &Self) -> bool {
+        self.metadata == other.metadata
+            && self.categorical_state == other.categorical_state
+            && self.baseline_prediction == other.baseline_prediction
+            && self.trees == other.trees
+            && self.use_float_thresholds == other.use_float_thresholds
+            && self.num_classes == other.num_classes
+            && self.baseline_predictions == other.baseline_predictions
+            && self.class_trees == other.class_trees
+            && self.post_transform == other.post_transform
+    }
 }
 
 /// Determine if a prediction row goes left at a tree node.
@@ -546,7 +586,55 @@ fn finalize_predictor_trees(
     Ok(())
 }
 
+fn build_class_quickscorers(
+    class_trees: &[Vec<PredictorTree>],
+    feature_count: usize,
+    use_float_thresholds: bool,
+) -> Option<Vec<QuickScorerEnsemble>> {
+    class_trees
+        .iter()
+        .map(|trees| {
+            QuickScorerEnsemble::try_build(trees, feature_count, use_float_thresholds)
+                .filter(QuickScorerEnsemble::all_single_word)
+        })
+        .collect()
+}
+
 impl Predictor {
+    fn reset_quickscorers(&mut self) {
+        self.quickscorer = OnceLock::new();
+        self.class_quickscorers = OnceLock::new();
+    }
+
+    fn get_or_init_quickscorer(&self) -> Option<&QuickScorerEnsemble> {
+        self.quickscorer
+            .get_or_init(|| {
+                if self.class_trees.is_some() {
+                    return None;
+                }
+                QuickScorerEnsemble::try_build(
+                    &self.trees,
+                    self.metadata.feature_names.len(),
+                    self.use_float_thresholds,
+                )
+                .filter(QuickScorerEnsemble::all_single_word)
+            })
+            .as_ref()
+    }
+
+    fn get_or_init_class_quickscorers(&self) -> Option<&[QuickScorerEnsemble]> {
+        self.class_quickscorers
+            .get_or_init(|| {
+                let class_trees = self.class_trees.as_deref()?;
+                build_class_quickscorers(
+                    class_trees,
+                    self.metadata.feature_names.len(),
+                    self.use_float_thresholds,
+                )
+            })
+            .as_deref()
+    }
+
     pub fn new(metadata: ModelMetadata) -> Self {
         let post_transform = PostTransformKind::from_objective(&metadata.objective);
         Self {
@@ -558,6 +646,8 @@ impl Predictor {
             num_classes: None,
             baseline_predictions: None,
             class_trees: None,
+            quickscorer: OnceLock::new(),
+            class_quickscorers: OnceLock::new(),
             post_transform,
         }
     }
@@ -728,6 +818,8 @@ impl Predictor {
                 num_classes: Some(num_classes),
                 baseline_predictions: Some(baselines),
                 class_trees: Some(class_trees),
+                quickscorer: OnceLock::new(),
+                class_quickscorers: OnceLock::new(),
                 post_transform,
             });
         }
@@ -840,6 +932,8 @@ impl Predictor {
             num_classes: None,
             baseline_predictions: None,
             class_trees: None,
+            quickscorer: OnceLock::new(),
+            class_quickscorers: OnceLock::new(),
             post_transform,
         })
     }
@@ -895,6 +989,7 @@ impl Predictor {
             }
         }
         self.use_float_thresholds = true;
+        self.reset_quickscorers();
         Ok(())
     }
 
@@ -939,6 +1034,7 @@ impl Predictor {
             }
         }
         self.use_float_thresholds = true;
+        self.reset_quickscorers();
         Ok(())
     }
 
@@ -961,6 +1057,7 @@ impl Predictor {
             }
         }
         self.use_float_thresholds = true;
+        self.reset_quickscorers();
         Ok(())
     }
 
@@ -1030,6 +1127,12 @@ impl Predictor {
             }
         }
 
+        if rows.len() >= MIN_QUICKSCORER_ROWS
+            && let Some(qs) = self.get_or_init_quickscorer()
+        {
+            return Ok(qs.eval_rows(rows, self.baseline_prediction, self.post_transform));
+        }
+
         if should_parallel_predict_batch(rows.len(), self.trees.len()) {
             rows.par_iter()
                 .map(|row| {
@@ -1073,6 +1176,18 @@ impl Predictor {
                 values.len(),
                 expected_elements
             )));
+        }
+
+        if row_count >= MIN_QUICKSCORER_ROWS
+            && let Some(qs) = self.get_or_init_quickscorer()
+        {
+            return Ok(qs.eval_dense(
+                values,
+                row_count,
+                feature_count,
+                self.baseline_prediction,
+                self.post_transform,
+            ));
         }
 
         if should_parallel_predict_batch(row_count, self.trees.len()) {
@@ -1146,6 +1261,17 @@ impl Predictor {
                 row_count,
                 feature_count
             )));
+        }
+        if row_count >= MIN_QUICKSCORER_ROWS
+            && let Some(qs) = self.get_or_init_quickscorer()
+        {
+            return Ok(qs.eval_dense_bytes(
+                bytes,
+                row_count,
+                feature_count,
+                self.baseline_prediction,
+                self.post_transform,
+            ));
         }
         let row_bytes = feature_count
             .checked_mul(std::mem::size_of::<f32>())
@@ -1444,6 +1570,17 @@ impl Predictor {
                 "row_count * num_classes overflows usize ({row_count} * {k})"
             ))
         })?;
+        if row_count >= MIN_QUICKSCORER_ROWS
+            && let Some(class_qs) = self.get_or_init_class_quickscorers()
+        {
+            return Ok(eval_dense_multiclass(
+                class_qs,
+                baselines,
+                values,
+                row_count,
+                feature_count,
+            ));
+        }
         let mut output = Vec::with_capacity(output_count);
         if should_parallel_predict_batch(row_count, total_trees) {
             let results: PredictorResult<Vec<Vec<f32>>> = (0..row_count)
@@ -3672,5 +3809,355 @@ mod tests {
             (right_pred - 1.1).abs() < 1e-6,
             "right prediction: {right_pred}"
         );
+    }
+
+    fn build_20_tree_dart_artifact(objective: &str) -> Vec<u8> {
+        let mut stumps = Vec::new();
+        for t in 0..20_u32 {
+            let base_id = t * TREE_NODE_STRIDE;
+            stumps.push(TrainedStump {
+                split: scalar_split(base_id, t % 3, (t % 7) as u16),
+                left_leaf_value: LeafValue::Scalar(-0.05 * (t as f32 + 1.0)),
+                right_leaf_value: LeafValue::Scalar(0.04 * (t as f32 + 1.0)),
+                tree_weight: if t % 3 == 0 { 0.75 } else { 1.25 },
+                multi_output_leaf_values: None,
+            });
+            stumps.push(TrainedStump {
+                split: SplitCandidate {
+                    node_id: base_id + 1,
+                    feature_index: (t + 1) % 3,
+                    threshold_bin: (t % 5) as u16,
+                    gain: 0.5,
+                    default_left: t % 2 == 0,
+                    is_categorical: false,
+                    categorical_bitset: None,
+                    left_stats: NodeStats {
+                        grad_sum: 0.0,
+                        hess_sum: 1.0,
+                        grad_sq_sum: 0.0,
+                        row_count: 1,
+                    },
+                    right_stats: NodeStats {
+                        grad_sum: 0.0,
+                        hess_sum: 1.0,
+                        grad_sq_sum: 0.0,
+                        row_count: 1,
+                    },
+                },
+                left_leaf_value: LeafValue::Scalar(0.01 * t as f32),
+                right_leaf_value: LeafValue::Scalar(-0.02 * t as f32),
+                tree_weight: if t % 3 == 0 { 0.75 } else { 1.25 },
+                multi_output_leaf_values: None,
+            });
+        }
+        let model = TrainedModel {
+            baseline_prediction: 0.25,
+            feature_count: 3,
+            stumps,
+            categorical_state: None,
+            node_debug_stats: None,
+            objective: objective.to_string(),
+            native_categorical_feature_indices: Vec::new(),
+            morph_metadata: None,
+            dro_metadata: None,
+            feature_baseline: None,
+            neutralization_metadata: None,
+        };
+        model.to_artifact_bytes().expect("artifact serializes")
+    }
+
+    #[test]
+    fn quickscorer_predictor_dart_and_threshold_conversions_are_bit_exact() {
+        let rows: Vec<f32> = (0..130)
+            .flat_map(|r| {
+                let f0 = if r % 17 == 0 {
+                    f32::NAN
+                } else if r % 19 == 0 {
+                    -0.0
+                } else if r % 23 == 0 {
+                    f32::INFINITY
+                } else {
+                    (r as f32 * 0.13) - 4.0
+                };
+                let f1 = if r % 11 == 0 {
+                    f32::NAN
+                } else if r % 29 == 0 {
+                    f32::NEG_INFINITY
+                } else {
+                    (r % 9) as f32
+                };
+                let f2 = (r % 13) as f32 * 0.5 - 2.0;
+                [f0, f1, f2]
+            })
+            .collect();
+        let row_count = 130;
+        let feature_count = 3;
+        let row_vecs: Vec<Vec<f32>> = rows.chunks(feature_count).map(<[f32]>::to_vec).collect();
+
+        for objective in ["squared_error", "binary_crossentropy", "poisson"] {
+            let artifact = build_20_tree_dart_artifact(objective);
+            for mode in 0..4 {
+                let mut predictor = Predictor::from_artifact_bytes(&artifact).expect("loads");
+                assert!(predictor.quickscorer.get().is_none());
+                assert!(predictor.get_or_init_quickscorer().is_some());
+                match mode {
+                    0 => {}
+                    1 => predictor
+                        .convert_bin_thresholds_to_float(&[-5.0, 0.0, -2.0], &[12.0, 8.0, 4.0], 254)
+                        .expect("linear convert"),
+                    2 => predictor
+                        .convert_bin_thresholds_to_float_quantile(&[
+                            vec![-2.0, -0.5, 0.0, 1.5, 3.0, 5.0],
+                            vec![0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
+                            vec![-1.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+                        ])
+                        .expect("quantile convert"),
+                    _ => predictor
+                        .convert_bin_thresholds_to_float_prebinned()
+                        .expect("prebinned convert"),
+                }
+                if mode != 0 {
+                    assert!(predictor.quickscorer.get().is_none());
+                }
+                assert!(predictor.get_or_init_quickscorer().is_some());
+
+                let expected: Vec<f32> = row_vecs
+                    .iter()
+                    .map(|row| predictor.predict_row(row).expect("row predicts"))
+                    .collect();
+                let dense = predictor
+                    .predict_batch_dense(&rows, row_count, feature_count)
+                    .expect("dense predicts");
+                let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_ne_bytes()).collect();
+                let from_bytes = predictor
+                    .predict_batch_dense_bytes(&bytes, row_count, feature_count)
+                    .expect("bytes predicts");
+                let batch = predictor.predict_batch(&row_vecs).expect("batch predicts");
+
+                for i in 0..row_count {
+                    assert_eq!(
+                        dense[i].to_bits(),
+                        expected[i].to_bits(),
+                        "obj={objective} mode={mode} dense row {i}"
+                    );
+                    assert_eq!(
+                        from_bytes[i].to_bits(),
+                        expected[i].to_bits(),
+                        "obj={objective} mode={mode} bytes row {i}"
+                    );
+                    assert_eq!(
+                        batch[i].to_bits(),
+                        expected[i].to_bits(),
+                        "obj={objective} mode={mode} batch row {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quickscorer_skips_categorical_and_linear_artifacts() {
+        let cat = Predictor::from_artifact_bytes(&build_categorical_artifact()).unwrap();
+        assert!(cat.get_or_init_quickscorer().is_none());
+
+        let lin = Predictor::from_artifact_bytes(
+            &TrainedModel {
+                baseline_prediction: 0.0,
+                feature_count: 2,
+                stumps: (0..20)
+                    .map(|t| TrainedStump {
+                        split: scalar_split(t * TREE_NODE_STRIDE, 0, 1),
+                        left_leaf_value: LeafValue::Linear(LinearLeaf::scaled(
+                            0.1,
+                            vec![1.0],
+                            vec![1],
+                            vec![0.0],
+                            vec![1.0],
+                        )),
+                        right_leaf_value: LeafValue::Scalar(0.2),
+                        tree_weight: 1.0,
+                        multi_output_leaf_values: None,
+                    })
+                    .collect(),
+                categorical_state: None,
+                node_debug_stats: None,
+                objective: "squared_error".to_string(),
+                native_categorical_feature_indices: Vec::new(),
+                morph_metadata: None,
+                dro_metadata: None,
+                feature_baseline: None,
+                neutralization_metadata: None,
+            }
+            .to_artifact_bytes()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(lin.get_or_init_quickscorer().is_none());
+    }
+
+    fn train_eligible_multiclass_artifact(rounds: usize) -> Vec<u8> {
+        use alloygbm_engine::{MultiClassSoftmaxObjective, Trainer};
+
+        let dataset = multiclass_fixture_dataset();
+        let binned_matrix = multiclass_fixture_binned_matrix();
+        let mut params = fixture_params();
+        params.max_depth = 2;
+        let trainer = Trainer::new(params).unwrap();
+        let backend = CpuBackend;
+        let obj = MultiClassSoftmaxObjective::new(3).unwrap();
+        let controls = trainer
+            .iteration_controls_for_policy(
+                &dataset,
+                &binned_matrix,
+                rounds,
+                alloygbm_engine::TrainingPolicyMode::Manual,
+            )
+            .unwrap();
+        trainer
+            .fit_multiclass_iterations_with_summary(
+                &dataset,
+                &binned_matrix,
+                &backend,
+                &obj,
+                controls,
+            )
+            .unwrap()
+            .model
+            .to_artifact_bytes()
+            .unwrap()
+    }
+
+    #[test]
+    fn quickscorer_predictor_partial_eq_single_and_multiclass() {
+        let single_artifact = build_20_tree_dart_artifact("squared_error");
+        for mode in 0..4 {
+            let mut p = Predictor::from_artifact_bytes(&single_artifact).expect("single loads");
+            match mode {
+                0 => {}
+                1 => p
+                    .convert_bin_thresholds_to_float(&[-5.0, 0.0, -2.0], &[12.0, 8.0, 4.0], 254)
+                    .expect("linear convert"),
+                2 => p
+                    .convert_bin_thresholds_to_float_quantile(&[
+                        vec![-2.0, -0.5, 0.0, 1.5, 3.0, 5.0],
+                        vec![0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
+                        vec![-1.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+                    ])
+                    .expect("quantile convert"),
+                _ => p
+                    .convert_bin_thresholds_to_float_prebinned()
+                    .expect("prebinned convert"),
+            }
+            assert!(
+                p.get_or_init_quickscorer().is_some(),
+                "single mode {mode} eligible"
+            );
+            assert_eq!(p, p, "single mode {mode} self equality");
+            assert_eq!(p.clone(), p, "single mode {mode} clone equality");
+        }
+
+        let mc_artifact = train_eligible_multiclass_artifact(20);
+        let mc_rows: Vec<f32> = (0..40)
+            .flat_map(|r| {
+                let f0 = if r % 9 == 0 {
+                    f32::NAN
+                } else if r % 13 == 0 {
+                    -0.0
+                } else if r % 17 == 0 {
+                    f32::INFINITY
+                } else {
+                    (r % 10) as f32 * 0.5 - 1.0
+                };
+                let f1 = if r % 7 == 0 {
+                    f32::NAN
+                } else if r % 11 == 0 {
+                    f32::NEG_INFINITY
+                } else {
+                    (r % 6) as f32
+                };
+                [f0, f1]
+            })
+            .collect();
+        let mc_row_vecs: Vec<Vec<f32>> = mc_rows.chunks(2).map(<[f32]>::to_vec).collect();
+
+        for mode in 0..4 {
+            let mut mc = Predictor::from_artifact_bytes(&mc_artifact).expect("multiclass loads");
+            match mode {
+                0 => {}
+                1 => mc
+                    .convert_bin_thresholds_to_float(&[-2.0, 0.0], &[6.0, 6.0], 254)
+                    .expect("mc linear convert"),
+                2 => mc
+                    .convert_bin_thresholds_to_float_quantile(&[
+                        vec![-1.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+                        vec![0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
+                    ])
+                    .expect("mc quantile convert"),
+                _ => mc
+                    .convert_bin_thresholds_to_float_prebinned()
+                    .expect("mc prebinned convert"),
+            }
+            assert!(
+                mc.class_quickscorers.get().is_none(),
+                "multiclass mode {mode} lazy before first batch"
+            );
+            assert!(
+                mc.get_or_init_class_quickscorers().is_some(),
+                "multiclass mode {mode} eligible"
+            );
+            assert_eq!(mc, mc, "multiclass mode {mode} self equality");
+            assert_eq!(mc.clone(), mc, "multiclass mode {mode} clone equality");
+
+            let expected = mc
+                .predict_batch_multiclass(&mc_row_vecs)
+                .expect("mc batch fallback");
+            let actual = mc
+                .predict_batch_dense_multiclass(&mc_rows, mc_row_vecs.len(), 2)
+                .expect("mc dense quickscorer");
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "multiclass mode {mode} idx {i}: actual={a} != expected={e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quickscorer_multiclass_mixed_eligibility_returns_none() {
+        let make_tree = |categorical: bool| CompactPredictorTree {
+            nodes: vec![CompactPredictorNode {
+                feature_index: 0,
+                threshold_bin: 1.0,
+                left_child: NO_COMPACT_INDEX,
+                right_child: NO_COMPACT_INDEX,
+                left_leaf_value: -0.1,
+                right_leaf_value: 0.1,
+                categorical_index: NO_COMPACT_INDEX,
+                left_linear_index: NO_COMPACT_INDEX,
+                right_linear_index: NO_COMPACT_INDEX,
+                flags: if categorical {
+                    NODE_FLAG_CATEGORICAL
+                } else {
+                    0
+                },
+            }],
+            categorical_bitsets: Vec::new(),
+            linear_leaves: Vec::new(),
+            root_index: 0,
+            tree_weight: 1.0,
+        };
+
+        let eligible_class: Vec<CompactPredictorTree> = (0..20).map(|_| make_tree(false)).collect();
+        let short_class: Vec<CompactPredictorTree> = (0..15).map(|_| make_tree(false)).collect();
+        assert!(
+            build_class_quickscorers(&[eligible_class.clone(), short_class], 2, false).is_none()
+        );
+
+        let mut cat_class = eligible_class.clone();
+        cat_class[0] = make_tree(true);
+        assert!(build_class_quickscorers(&[eligible_class, cat_class], 2, false).is_none());
     }
 }
