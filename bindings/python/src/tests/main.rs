@@ -69,6 +69,7 @@ fn train_regression_artifact_impl(
         0,     // max_cat_threshold
         None,  // init_continuous_feature_quantile_cuts
         None,  // no fit deadline
+        None,  // eras
     )
     .map(|result| result.artifact_bytes)
 }
@@ -490,6 +491,7 @@ fn fixture_params() -> TrainParams {
         quantized_grad_bits: None,
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
+        era_split_config: None,
     }
 }
 
@@ -779,6 +781,7 @@ fn train_bridge_pre_target_categorical_encoding_matches_engine_residualized_targ
         0,
         None,
         None, // no fit deadline
+        None, // eras
     )
     .expect("bridge training succeeds")
     .artifact_bytes;

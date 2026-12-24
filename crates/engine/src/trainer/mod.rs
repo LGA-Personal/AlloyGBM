@@ -27,7 +27,7 @@ pub(crate) use policy::{
     split_selection_options_with_resolution_for_training,
 };
 pub(crate) use tree_build::{
-    LEAF_EPSILON, apply_single_categorical_target_encoding, build_tree_leaf_wise,
+    EraTreeContext, LEAF_EPSILON, apply_single_categorical_target_encoding, build_tree_leaf_wise,
     build_tree_level_wise, validate_iteration_controls,
 };
 #[cfg(test)]
@@ -63,6 +63,7 @@ pub struct Trainer {
     params: TrainParams,
     categorical_features: Vec<CategoricalFeatureInfo>,
     fit_time_limit: Option<std::time::Duration>,
+    era_ids: Option<Vec<i64>>,
 }
 
 type MulticlassDartRoundBookkeeping = (Vec<Vec<usize>>, Vec<Vec<usize>>);
@@ -429,6 +430,33 @@ pub(crate) fn replay_multiclass_dart_tree_weights(
     Ok(weights)
 }
 
+/// Map raw integer era IDs to contiguous chronological bucket indices in `0..num_buckets`.
+pub(crate) fn build_era_buckets(
+    eras: &[i64],
+    max_buckets: usize,
+) -> EngineResult<(Vec<u8>, usize)> {
+    if eras.is_empty() {
+        return Err(EngineError::InvalidConfig(
+            "eras cannot be empty when era_split_mode is active".to_string(),
+        ));
+    }
+    let mut unique = eras.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let num_eras = unique.len();
+    let num_buckets = num_eras.min(max_buckets.clamp(1, 256));
+    let mut buckets = Vec::with_capacity(eras.len());
+    for &era in eras {
+        let era_idx = unique
+            .binary_search(&era)
+            .expect("era was sourced from unique sorted list");
+        let bucket = ((era_idx as u64 * num_buckets as u64) / num_eras as u64)
+            .min((num_buckets - 1) as u64) as u8;
+        buckets.push(bucket);
+    }
+    Ok((buckets, num_buckets))
+}
+
 impl Trainer {
     pub fn new(params: TrainParams) -> EngineResult<Self> {
         validate_train_params(&params)?;
@@ -436,6 +464,7 @@ impl Trainer {
             params,
             categorical_features: Vec::new(),
             fit_time_limit: None,
+            era_ids: None,
         })
     }
 
@@ -465,6 +494,41 @@ impl Trainer {
     pub fn with_categorical_features(mut self, features: Vec<CategoricalFeatureInfo>) -> Self {
         self.categorical_features = features;
         self
+    }
+
+    /// Set explicit per-row era identifiers for era-aware split selection.
+    /// When omitted, `dataset.time_index` is used as a fallback.
+    pub fn with_era_ids(mut self, eras: Vec<i64>) -> Self {
+        self.era_ids = Some(eras);
+        self
+    }
+
+    fn resolve_era_buckets(
+        &self,
+        dataset: &TrainingDataset,
+    ) -> EngineResult<Option<(Vec<u8>, usize, alloygbm_core::EraSplitConfig)>> {
+        let Some(cfg) = self.params.era_split_config else {
+            return Ok(None);
+        };
+        if cfg.mode == alloygbm_core::EraSplitMode::None {
+            return Ok(None);
+        }
+        let eras = self
+            .era_ids
+            .as_deref()
+            .or(dataset.time_index.as_deref())
+            .ok_or_else(|| {
+                EngineError::InvalidConfig("era_split_mode requires eras or time_index".to_string())
+            })?;
+        if eras.len() != dataset.row_count() {
+            return Err(EngineError::InvalidConfig(format!(
+                "eras length {} does not match row_count {}",
+                eras.len(),
+                dataset.row_count()
+            )));
+        }
+        let (buckets, num_buckets) = build_era_buckets(eras, cfg.max_buckets)?;
+        Ok(Some((buckets, num_buckets, cfg)))
     }
 
     pub fn params(&self) -> &TrainParams {
@@ -1148,6 +1212,15 @@ impl Trainer {
         validate_training_dataset(dataset)?;
         validate_neutralization_fit_contract_for_support(&self.params, dataset, false)?;
         validate_warm_start_neutralization_contract(&self.params, warm_start.is_some(), dataset)?;
+        let era_state = self.resolve_era_buckets(dataset)?;
+        let era_tree_ctx =
+            era_state
+                .as_ref()
+                .map(|(buckets, num_buckets, config)| EraTreeContext {
+                    era_buckets: buckets.as_slice(),
+                    num_buckets: *num_buckets,
+                    config: *config,
+                });
         let vector_leaves =
             self.params.multiclass_strategy == alloygbm_core::MulticlassStrategy::VectorLeaves;
         if vector_leaves {
@@ -1705,33 +1778,35 @@ impl Trainer {
                         &controls,
                                 candidate_predictions,
                         &self.params.feature_weights,
-                        &self.categorical_features,
-                        morph_tree_ctx,
+                                &self.categorical_features,
+                                morph_tree_ctx,
+                                era_tree_ctx,
                                 raw_feature_values,
-                        dataset.factor_exposures.as_ref(),
-                        // colsample_bynode is single-output-only in this PR;
-                        // the multiclass path stays unaffected regardless of
-                        // the configured rate (deferred parity follow-up).
-                        None,
+                                dataset.factor_exposures.as_ref(),
+                                // colsample_bynode is single-output-only in this PR;
+                                // the multiclass path stays unaffected regardless of
+                                // the configured rate (deferred parity follow-up).
+                                None,
                             )?
                         } else {
                             build_tree_level_wise(
-                        backend,
-                        binned_matrix,
+                                backend,
+                                binned_matrix,
                                 gradients,
-                        root_row_indices.clone(),
-                        effective_round,
-                        &feature_tiles,
-                        round_split_options,
-                        &self.params,
-                        &controls,
+                                root_row_indices.clone(),
+                                effective_round,
+                                &feature_tiles,
+                                round_split_options,
+                                &self.params,
+                                &controls,
                                 candidate_predictions,
-                        &self.params.feature_weights,
-                        &self.categorical_features,
-                        morph_tree_ctx,
+                                &self.params.feature_weights,
+                                &self.categorical_features,
+                                morph_tree_ctx,
+                                era_tree_ctx,
                                 raw_feature_values,
-                        dataset.factor_exposures.as_ref(),
-                        None,
+                                dataset.factor_exposures.as_ref(),
+                                None,
                             )?
                         };
 
@@ -2693,6 +2768,15 @@ impl Trainer {
             prepare_pre_target_training_dataset(&self.params, dataset)?
         };
         let active_dataset = owned_dataset.as_ref().unwrap_or(dataset);
+        let era_state = self.resolve_era_buckets(active_dataset)?;
+        let era_tree_ctx =
+            era_state
+                .as_ref()
+                .map(|(buckets, num_buckets, config)| EraTreeContext {
+                    era_buckets: buckets.as_slice(),
+                    num_buckets: *num_buckets,
+                    config: *config,
+                });
         let fit_contract =
             self.evaluate_fit_contract_on_active_dataset(active_dataset, objective)?;
         let gradient_projector = if let Some(config) = gradient_neutralization_config(&self.params)
@@ -3251,6 +3335,7 @@ impl Trainer {
                             &self.params.feature_weights,
                             &execution.categorical_features,
                             morph_tree_ctx,
+                            era_tree_ctx,
                             raw_fv,
                             active_dataset.factor_exposures.as_ref(),
                             colsample_bynode,
@@ -3270,6 +3355,7 @@ impl Trainer {
                             &self.params.feature_weights,
                             &execution.categorical_features,
                             morph_tree_ctx,
+                            era_tree_ctx,
                             raw_fv,
                             active_dataset.factor_exposures.as_ref(),
                             colsample_bynode,

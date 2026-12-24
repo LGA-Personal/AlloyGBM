@@ -4,9 +4,9 @@ use alloygbm_core::{
     NodeStats, PartitionResult, SplitCandidate,
 };
 use alloygbm_engine::{
-    BackendOps, CategoricalFeatureInfo, EngineError, EngineResult, FactorSplitContext,
-    HistogramExecution, LinearContext, MorphContext, PreparedLinearSplit, QuantizedGradients,
-    SplitNoise, SplitSelectionOptions, SplitShortlist,
+    BackendOps, CategoricalFeatureInfo, EngineError, EngineResult, EraSplitContext,
+    FactorSplitContext, HistogramExecution, LinearContext, MorphContext, PreparedLinearSplit,
+    QuantizedGradients, SplitNoise, SplitSelectionOptions, SplitShortlist,
 };
 
 use crate::CpuBackend;
@@ -280,6 +280,27 @@ impl BackendOps for CpuBackend {
                 )
             },
         ))
+    }
+
+    fn best_split_era(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        era_context: &EraSplitContext<'_>,
+        noise: Option<SplitNoise>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        alloygbm_engine::time_tree_stage(alloygbm_engine::TreeStage::SplitFind, || {
+            crate::era_split::best_split_era_cpu(
+                histograms,
+                options,
+                feature_weights,
+                categorical_features,
+                era_context,
+                noise,
+            )
+        })
     }
 
     fn best_split_morph(

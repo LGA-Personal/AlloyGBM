@@ -555,6 +555,25 @@ impl<B: BackendOps> BackendOps for QuantizedHistogramBackend<'_, B> {
         )
     }
 
+    fn best_split_era(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        era_context: &crate::split_options::EraSplitContext<'_>,
+        noise: Option<SplitNoise>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        self.inner.best_split_era(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            era_context,
+            noise,
+        )
+    }
+
     fn best_split_morph(
         &self,
         histograms: &HistogramBundle,

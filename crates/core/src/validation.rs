@@ -6,7 +6,9 @@ use crate::artifact_format::{
     ModelMetadata,
 };
 use crate::binned::{BinStorage, BinnedMatrix};
-use crate::config::{BoostingMode, LeafModelKind, LeafSolverKind, TrainParams, TreeGrowth};
+use crate::config::{
+    BoostingMode, EraSplitMode, LeafModelKind, LeafSolverKind, TrainParams, TreeGrowth,
+};
 use crate::dataset::{
     ColumnarMatrixView, DatasetMatrix, DatasetSchema, DenseMatrixView, TrainingDataset,
 };
@@ -148,6 +150,64 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         return Err(CoreError::InvalidConfig(
             "multiclass_sketch_dim must be at least 1".to_string(),
         ));
+    }
+
+    if let Some(cfg) = params.era_split_config
+        && cfg.mode != EraSplitMode::None
+    {
+        if !(1..=256).contains(&cfg.max_buckets) {
+            return Err(CoreError::InvalidConfig(format!(
+                "era_split_buckets must be in 1..=256 (got {})",
+                cfg.max_buckets
+            )));
+        }
+        if cfg.min_active_eras < 1 {
+            return Err(CoreError::InvalidConfig(
+                "era_split_min_eras must be >= 1".to_string(),
+            ));
+        }
+        if !cfg.boltzmann_beta.is_finite() {
+            return Err(CoreError::InvalidConfig(
+                "era_split_beta must be finite".to_string(),
+            ));
+        }
+        if !cfg.directional_power.is_finite() || cfg.directional_power <= 0.0 {
+            return Err(CoreError::InvalidConfig(
+                "era_split_directional_power must be finite and > 0".to_string(),
+            ));
+        }
+        if params.leaf_model == LeafModelKind::Linear {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with leaf_model='linear'".to_string(),
+            ));
+        }
+        if params.morph_config.is_some() {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with training_mode='morph'".to_string(),
+            ));
+        }
+        if params
+            .neutralization_config
+            .is_some_and(|c| c.kind == NeutralizationKind::SplitPenalty && c.split_penalty > 0.0)
+        {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with neutralization='split_penalty' and factor_penalty > 0"
+                    .to_string(),
+            ));
+        }
+        if params.quantized_grad_bits.is_some() {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with quantized gradients".to_string(),
+            ));
+        }
+        if params.leaf_solver == LeafSolverKind::Dro
+            && params.dro_config.is_some_and(|c| c.radius > 0.0)
+        {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with leaf_solver='dro' and dro_radius > 0"
+                    .to_string(),
+            ));
+        }
     }
 
     for &c in &params.monotone_constraints {

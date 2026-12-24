@@ -2444,6 +2444,7 @@ mod tests {
             quantized_grad_bits: None,
             multiclass_sketch: alloygbm_core::MulticlassSketch::None,
             multiclass_sketch_dim: 5,
+            era_split_config: None,
         }
     }
 

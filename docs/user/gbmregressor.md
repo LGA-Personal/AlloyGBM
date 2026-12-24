@@ -532,6 +532,58 @@ convention. NaN gets the missing-category bin when training saw missing
 values. Unseen categories, and NaN when training had no missing values, get
 the bin of the global target mean.
 
+## Era Splitting
+
+Opt-in split scoring across discrete eras (time periods or regimes) to prefer
+features whose effect stays consistent across eras rather than spiking in a
+single era.
+
+- `era_split_mode: str = "none"`
+  - `"none"` (default): standard pooled split scoring. Byte-identical to
+    prior releases.
+  - `"mean"`: averages normalized per-era gains. Note: in regime-shift
+    benchmarks, `"mean"` hurt unseen-era RMSE relative to `"none"` (`1.108x`
+    RMSE), so prefer `"directional"` or `"directional_gain"`.
+  - `"boltzmann"`: Boltzmann-weighted aggregation of per-era normalized gains
+    using `era_split_beta`.
+  - `"directional"`: scores splits by cross-era directional agreement
+    (recommended for regime-shift panels; improved unseen-era RMSE to
+    `0.932x` `"none"` with auto policy and `0.908x` with manual policy on
+    4/4 seeds, while staying neutral on no-shift panels).
+  - `"directional_gain"`: combines directional agreement (raised to
+    `era_split_directional_power`) with pooled gain.
+- `era_split_buckets: int = 64`
+  - Maximum number of era buckets (`1` to `256`). When there are more distinct
+    eras than buckets, consecutive eras are grouped chronologically into
+    buckets for histogram accumulation.
+- `era_split_min_eras: int = 2`
+  - Minimum number of active eras (eras with rows on both sides of the split)
+    required for era-based scoring at a split.
+- `era_split_beta: float = 0.0`
+  - Inverse temperature for `era_split_mode="boltzmann"`. At the default
+    `0.0` every era gets the same weight, so `"boltzmann"` scores splits
+    exactly like `"mean"`; set it explicitly to change that. Negative
+    values (for example `-2.0`) down-weight eras where a split gains the
+    most, emphasizing worst-case/consistent eras; positive values do the
+    opposite.
+- `era_split_directional_power: float = 1.0`
+  - Exponent applied to directional agreement in
+    `era_split_mode="directional_gain"`.
+- `eras` (`fit(..., eras=...)`)
+  - Optional 1D array of era labels aligned with training rows. Falls back to
+    `time_index` when omitted.
+
+Notes and trade-offs:
+- **Speed:** fitting is typically 3–9× slower than `era_split_mode="none"`
+  because each node rebuilds per-era histograms from its rows without the
+  parent-minus-child subtraction trick.
+- **Active-era denominator:** directional agreement is computed over active
+  eras only (eras with rows on both sides of the split), matching Falcata's
+  `TrainEraSplit`. Deep nodes that span only 2–3 eras can therefore achieve
+  agreement `1.0` more easily than shallow nodes spanning all eras.
+- **Artifacts:** zero binary artifact format changes; saved models use the
+  standard v1 format.
+
 ## DRO Leaf Solver
 
 - `leaf_solver: str = "standard"`

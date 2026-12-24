@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod arena;
 mod backend_ops;
+mod era_split;
 mod factor_split;
 mod morph;
 pub use morph::{MorphGainInputs, SplitSideStats, compute_morph_gain};

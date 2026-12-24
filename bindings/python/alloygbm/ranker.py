@@ -198,6 +198,7 @@ class GBMRanker(_GBMEstimatorCore):
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
@@ -269,6 +270,12 @@ class GBMRanker(_GBMEstimatorCore):
             ti_arr = np.asarray(time_index).ravel()
             sorted_time_index = ti_arr[sort_idx]
 
+        # Validate and sort eras to match if present.
+        sorted_eras = None
+        if eras is not None:
+            validated_eras = self._validate_eras(eras, len(y))
+            sorted_eras = np.asarray(validated_eras, dtype=np.int64)[sort_idx]
+
         # Sort categorical_feature_values to match if present.
         sorted_categorical_feature_values = categorical_feature_values
         if categorical_feature_values is not None:
@@ -329,6 +336,7 @@ class GBMRanker(_GBMEstimatorCore):
             categorical_feature_values=sorted_categorical_feature_values,
             categorical_feature_values_list=sorted_categorical_feature_values_list,
             time_index=sorted_time_index,
+            eras=sorted_eras,
             init_model=init_model,
             eval_metric=eval_metric,
             factor_exposures=sorted_factor_exposures,
@@ -423,6 +431,11 @@ class GBMRanker(_GBMEstimatorCore):
             f"quantized_grad_bits={self.quantized_grad_bits}, "
             f"multiclass_sketch='{self.multiclass_sketch}', "
             f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
+            f"era_split_mode='{self.era_split_mode}', "
+            f"era_split_buckets={self.era_split_buckets}, "
+            f"era_split_min_eras={self.era_split_min_eras}, "
+            f"era_split_beta={self.era_split_beta}, "
+            f"era_split_directional_power={self.era_split_directional_power}, "
             f"categorical_encoding_folds={self.categorical_encoding_folds}"
             ")"
         )

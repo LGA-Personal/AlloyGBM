@@ -831,6 +831,47 @@ class _ValidationMixin:
         return [int(value) for value in values_like]
 
     @staticmethod
+    def _validate_eras(eras: object, row_count: int) -> list[int]:
+        """Validate and convert 1D integer era IDs (signed 64-bit range)."""
+        import numpy as np
+
+        if isinstance(eras, (str, bytes)):
+            raise ValueError("eras must be a 1D integer array-like")
+        if not isinstance(eras, np.ndarray) and isinstance(eras, Sequence):
+            for i, value in enumerate(eras):
+                if isinstance(value, (bool, np.bool_)):
+                    raise ValueError(
+                        f"eras[{i}] must be an integer, not boolean {value!r}"
+                    )
+        try:
+            arr = np.asarray(eras)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("eras must be a 1D integer array-like") from exc
+        if arr.ndim != 1:
+            raise ValueError("eras must be one-dimensional")
+        if len(arr) != row_count:
+            raise ValueError("eras must have the same number of rows as X")
+        if np.issubdtype(arr.dtype, np.bool_):
+            raise ValueError("eras must contain integers, not booleans")
+        if arr.dtype.kind == "i":
+            return arr.astype(np.int64, copy=False).tolist()
+        if arr.dtype.kind == "u":
+            if len(arr) > 0 and int(arr.max()) > (1 << 63) - 1:
+                raise ValueError("eras values must fit in signed 64-bit integers")
+            return arr.astype(np.int64, copy=False).tolist()
+        if arr.dtype.kind == "O":
+            out: list[int] = []
+            for i, value in enumerate(arr):
+                if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+                    raise ValueError(f"eras[{i}] must be an integer, got {value!r}")
+                ival = int(value)
+                if ival < -(1 << 63) or ival > (1 << 63) - 1:
+                    raise ValueError(f"eras[{i}] must fit in a signed 64-bit integer")
+                out.append(ival)
+            return out
+        raise ValueError(f"eras must contain integers, got dtype {arr.dtype}")
+
+    @staticmethod
     def _validate_sample_weight(
         sample_weight: object, row_count: int
     ) -> list[float]:
