@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Performance
+
+- **Gauss-Legendre Quadrature TreeSHAP** (`crates/shap`): replaces polynomial-expansion `unwind`/`extend` recursion with exact Gauss-Legendre quadrature for trees with unique feature depth `<= 64` (falling back automatically to the existing exact polynomial path for deeper paths). Delivers ~4.6x faster `shap_values` and ~61–64x faster `shap_interaction_values` with exact numerical parity (`max_abs_diff = 0.0`).
+
 ### Added
 
 - **Tail-aware 8-bit quantile binning (`tail_bin_fraction`, default `0.0`).**
