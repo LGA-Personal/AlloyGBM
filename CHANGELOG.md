@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Era Splitting & Directional Era Splitting (`era_split_mode`, `era_split_buckets`, `era_split_min_eras`, `era_split_beta`, `era_split_directional_power`, and `fit(..., eras=...)`).** Evaluates split quality across era buckets (`"none"`, `"mean"`, `"boltzmann"`, `"directional"`, `"directional_gain"`) to favor features whose signal persists across time/regimes. `"directional"` is recommended for regime-shift panels; `"mean"` typically underperforms `"none"` on shifted panels. Opt-in only (3–9× slower fit because per-era histograms are rebuilt without subtraction); default `era_split_mode="none"` is byte-identical to prior releases. Zero artifact format changes.
+
 - Optional fit-time `time_limit` for regression and classification. A monotonic budget includes Python/native preparation and automatic-round phases; native training stops at complete-round boundaries and reports `TimeBudgetReached`. `None` preserves unrestricted model bytes.
 
 - **Prediction intervals: `alloygbm.conformal.LoBoost` and `SplitConformal`.**

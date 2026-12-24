@@ -380,6 +380,37 @@ Categorical support
   the threshold fall back to target encoding. Default 0 disables native
   splits.
 
+Era splitting
+-------------
+
+Opt-in split scoring across discrete eras (time periods or regimes) to prefer
+features whose effect stays consistent across eras rather than spiking in a
+single era.
+
+- ``era_split_mode: str = "none"`` -- ``"none"`` (default, byte-identical to
+  prior releases), ``"mean"``, ``"boltzmann"``, ``"directional"``, or
+  ``"directional_gain"``. In regime-shift benchmarks, ``"directional"``
+  improved unseen-era RMSE to ``0.932x`` ``"none"`` with auto policy
+  (``0.908x`` manual) on 4/4 seeds while staying neutral on no-shift panels;
+  ``"mean"`` hurt RMSE relative to ``"none"`` (``1.108x``).
+- ``era_split_buckets: int = 8`` -- number of era buckets used to group eras
+  for histogram accumulation.
+- ``era_split_min_eras: int = 2`` -- minimum number of active eras (eras with
+  rows on both sides of the split) required for era-based scoring.
+- ``era_split_beta: float = -2.0`` -- inverse temperature for
+  ``era_split_mode="boltzmann"``. Negative values down-weight outlier eras.
+- ``era_split_directional_power: float = 1.0`` -- exponent applied to
+  directional agreement in ``era_split_mode="directional_gain"``.
+- ``eras`` (``fit(..., eras=...)``) -- optional 1D array of era labels
+  aligned with training rows. Falls back to ``time_index`` when omitted.
+
+Fitting with era splitting enabled is typically 3–9x slower because each node
+rebuilds per-era histograms without subtraction. Directional agreement is
+computed over active eras only (eras with rows on both sides of the split),
+matching Falcata's ``TrainEraSplit``, so deep nodes spanning only 2–3 eras
+can score ``1.0`` more easily than shallow nodes. Zero artifact format
+changes.
+
 DRO leaf solver
 ---------------
 

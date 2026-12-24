@@ -229,6 +229,43 @@ def test_regime_shift_prefers_persistent_feature_in_python() -> None:
         assert feature_swing(m, 1) > 0.0 and feature_swing(m, 0) == 0.0, mode
 
 
+def test_regime_shift_directional_improves_unseen_eras_auto_policy() -> None:
+    """Default auto-policy test: directional beats none on unseen shifted eras."""
+    rng = np.random.default_rng(42)
+    n_train_eras, n_test_eras, rows_per_era = 15, 5, 200
+    n_eras = n_train_eras + n_test_eras
+    X = rng.normal(size=(n_eras * rows_per_era, 12)).astype(np.float32)
+    eras = np.repeat(np.arange(n_eras, dtype=np.int64), rows_per_era)
+    y = np.zeros(len(X), dtype=np.float32)
+    w = np.array([0.65, 0.55, -0.50, 0.45], dtype=np.float32)
+    for e in range(n_eras):
+        sl = slice(e * rows_per_era, (e + 1) * rows_per_era)
+        xe = X[sl]
+        ye = xe[:, 3:7] @ w
+        for j, spike_era in enumerate((2, 6, 11)):
+            ye += (4.5 if e == spike_era else -0.35) * xe[:, j]
+        ye += rng.normal(scale=0.5, size=rows_per_era).astype(np.float32)
+        y[sl] = ye
+
+    tr = eras < n_train_eras
+    te = ~tr
+    base = GBMRegressor(n_estimators=40, max_depth=4, seed=7, deterministic=True).fit(
+        X[tr], y[tr]
+    )
+    dir_model = GBMRegressor(
+        n_estimators=40,
+        max_depth=4,
+        seed=7,
+        deterministic=True,
+        era_split_mode="directional",
+        era_split_buckets=15,
+        era_split_min_eras=3,
+    ).fit(X[tr], y[tr], eras=eras[tr])
+    rmse_base = float(np.sqrt(np.mean((base.predict(X[te]) - y[te]) ** 2)))
+    rmse_dir = float(np.sqrt(np.mean((dir_model.predict(X[te]) - y[te]) ** 2)))
+    assert rmse_dir < rmse_base, f"expected directional ({rmse_dir:.4f}) < none ({rmse_base:.4f})"
+
+
 def test_pickle_legacy_unpickle_save_load_clone_and_set_params() -> None:
     X, y_reg, _, _, _, eras, _ = _make_panel(seed=6)
     model = GBMRegressor(
