@@ -426,6 +426,18 @@ machine.
   - Optional positive row cap for quantile-cut construction. When a fit has
     more rows than the cap, AlloyGBM derives cuts from a deterministic,
     evenly distributed row sample. `None` preserves exact full-column sorting.
+- `tail_bin_fraction: float = 0.0`
+  - Fraction (in `[0.0, 0.5]`) of the **data-bin budget** reserved for the
+    extreme lower and upper 2% tails under `continuous_binning_strategy="quantile"`.
+    Note that the tail mass itself is fixed at 2% of total weight per side —
+    `tail_bin_fraction` controls how many bins those extreme 2% tails receive
+    (split evenly across both sides, reclaiming unused bulk budget on heavily
+    spiked features), not what fraction of rows counts as tail. Total bins
+    remain `<= continuous_binning_max_bins` (8-bit `u8` storage is preserved
+    at `256`). Default `0.0` keeps standard greedy borders. Moving bins to the
+    tails reduces resolution in the bulk and can hurt RMSE when signal lives
+    mostly in the middle of the distribution (see
+    `docs/benchmarks/tail_bin_fraction_v1.md`).
 - `feature_bundling: str = "off"`
   - `"exact"` enables deterministic, zero-conflict bundling of sparse numeric
     features during training. `"off"` preserves the standard matrix layout.
