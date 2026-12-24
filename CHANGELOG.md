@@ -2,8 +2,23 @@
 
 ## Unreleased
 
+### Performance
+
+- **Gauss-Legendre Quadrature TreeSHAP** (`crates/shap`): replaces polynomial-expansion `unwind`/`extend` recursion with exact Gauss-Legendre quadrature for trees with unique feature depth `<= 64` (falling back automatically to the existing exact polynomial path for deeper paths). Delivers ~4.6x faster `shap_values` and ~61–64x faster `shap_interaction_values` with exact numerical parity (`max_abs_diff = 0.0`).
+- **Safe-Rust QuickScorer CPU evaluator** (`crates/predictor`): accelerates batch `predict` / `predict_proba` (including multiclass dense paths) on eligible scalar ensembles with a feature-outer L1-tiled bitmask scan (`unsafe_code = "forbid"`, zero new dependencies). Caches are built lazily via `OnceLock` on the first batch of at least 32 rows to avoid load-time overhead for single-row, SHAP, or leaf-index callers. Delivers ~1.6–1.7x end-to-end batch speedups with bit-exact parity (`max_abs_diff = 0.0`).
+
 ### Added
 
+- **Tail-aware 8-bit quantile binning (`tail_bin_fraction`, default `0.0`).**
+  Reserves up to `tail_bin_fraction` (in `[0.0, 0.5]`) of the data-bin budget
+  for the extreme lower and upper 2% tails (fixed 2% tail mass per side) under
+  `continuous_binning_strategy="quantile"`, keeping total bins within
+  `continuous_binning_max_bins` (`u8` storage unchanged at 256). Improves
+  tail-sensitive heavy-tailed regression and imbalanced classification, while
+  reducing bulk resolution when signal lives in the middle of the distribution
+  (see `docs/benchmarks/tail_bin_fraction_v1.md`). Default `0.0` is
+  byte-identical to before.
+- **Minimal Variance Sampling (`boosting_mode="mvs"`, `mvs_reg`).** Adds CatBoost-style gradient importance sampling across single-output, multiclass, ranking, and joint multi-label trainers using log-space bisection to match expected sample size `row_subsample * n`. Emits a `UserWarning` when `boosting_mode="mvs"` is a no-op (`row_subsample=1.0` under `training_policy="manual"` or the joint trainer). Zero artifact format changes.
 - **Era Splitting & Directional Era Splitting (`era_split_mode`, `era_split_buckets`, `era_split_min_eras`, `era_split_beta`, `era_split_directional_power`, and `fit(..., eras=...)`).** Evaluates split quality across era buckets (`"none"`, `"mean"`, `"boltzmann"`, `"directional"`, `"directional_gain"`) to favor features whose signal persists across time/regimes. `"directional"` is recommended for regime-shift panels; `"mean"` typically underperforms `"none"` on shifted panels. Opt-in only (3–9× slower fit because per-era histograms are rebuilt without subtraction); default `era_split_mode="none"` is byte-identical to prior releases. Zero artifact format changes.
 
 - Optional fit-time `time_limit` for regression and classification. A monotonic budget includes Python/native preparation and automatic-round phases; native training stops at complete-round boundaries and reports `TimeBudgetReached`. `None` preserves unrestricted model bytes.
@@ -35,9 +50,13 @@
   7.7% over 22 regression datasets (10.7% at 600 rows, 4.3% at 6,000;
   CatBoost's defaults 11.4%) and log loss 4.6% over 18 classification
   datasets (all 18 better; CatBoost 3.1%). One dataset got worse by more
-  than 0.1% (friedman3 at 6,000 rows, +3.4%). Fitting costs roughly
-  25-250x a plain fit (mostly the settings search) and soft prediction
-  2.5-4.5x plain prediction. Opt-in and not exported at top level; the
+  than 0.1% (friedman3 at 6,000 rows, +3.4%). On main with the new
+  regression defaults the regression gain is 7.5% (CatBoost 7.7%).
+  Fitting costs roughly 3-20x a plain fit and soft prediction 2-4x plain
+  prediction: each refit routes the rows once and reuses the stored leaf
+  weights, L-BFGS is preconditioned by the Hessian diagonal, and the
+  settings search warm-starts along its path (same picks, 3-17x faster
+  than the first version). Opt-in and not exported at top level; the
   soft passes and leaf refit run in a new `alloygbm_predictor::soft`
   module, and `Predictor::tree_arrays()` exports the fitted trees as flat
   arrays.

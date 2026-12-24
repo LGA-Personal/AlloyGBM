@@ -1639,6 +1639,35 @@ impl Trainer {
                 }
             }
 
+            let is_mvs = matches!(self.params.boosting_mode, BoostingMode::Mvs { .. });
+            // Under MVS, capture MorphBoost EMA stats and pre-reweight
+            // gradient diagnostics before in-place 1/p scaling mutates
+            // `class_gradient_buffers` (matching `joint/fit.rs`). Other
+            // boosting modes keep their existing order byte-for-byte.
+            let mut pre_mvs_class_diagnostics: Option<Vec<IterationDiagnostics>> = if is_mvs {
+                if let Some(ms) = morph_state.as_mut() {
+                    for (class_k, gradients) in class_gradient_buffers.iter().enumerate() {
+                        ms.update_ema_from_gradient_pairs(gradients, class_k);
+                    }
+                }
+                Some(
+                    class_gradient_buffers
+                        .iter()
+                        .enumerate()
+                        .map(|(class_k, gradients)| {
+                            IterationDiagnostics::from_gradient_snapshot(
+                                gradients,
+                                class_original_gradient_norms[class_k],
+                                0,
+                                0,
+                            )
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
             // Shared row sampling across all K classes. In GOSS mode this
             // amplifies the sampled-low rows in every class buffer.
             let RoundRowSelection {
@@ -1659,6 +1688,12 @@ impl Trainer {
                 effective_round as u64,
             )?;
             let sampled_row_count = root_row_indices.len();
+            if let Some(diags) = pre_mvs_class_diagnostics.as_mut() {
+                for diag in diags {
+                    diag.n_active_rows = sampled_row_count;
+                    diag.n_active_features = sampled_feature_count;
+                }
+            }
 
             // DART rewrites candidate predictions after dropout normalization,
             // so retain its full-copy lifecycle. Non-DART candidates remain
@@ -1676,9 +1711,11 @@ impl Trainer {
 
             // Morph EMA mutation remains class-ordered so serial and parallel
             // fits capture the same contexts.
-            for (class_k, gradients) in class_gradient_buffers.iter().enumerate() {
-                if let Some(ms) = morph_state.as_mut() {
-                    ms.update_ema_from_gradient_pairs(gradients, class_k);
+            if !is_mvs {
+                for (class_k, gradients) in class_gradient_buffers.iter().enumerate() {
+                    if let Some(ms) = morph_state.as_mut() {
+                        ms.update_ema_from_gradient_pairs(gradients, class_k);
+                    }
                 }
             }
 
@@ -1694,11 +1731,16 @@ impl Trainer {
                 |(class_k, candidate_predictions): (usize, &mut Vec<f32>)|
                  -> EngineResult<MulticlassTreeBuildOutcome> {
                     let gradients = &class_gradient_buffers[class_k];
-                    let diagnostics = IterationDiagnostics::from_gradient_snapshot(
-                        gradients,
-                        class_original_gradient_norms[class_k],
-                        sampled_row_count,
-                        sampled_feature_count,
+                    let diagnostics = pre_mvs_class_diagnostics.as_ref().map_or_else(
+                        || {
+                            IterationDiagnostics::from_gradient_snapshot(
+                                gradients,
+                                class_original_gradient_norms[class_k],
+                                sampled_row_count,
+                                sampled_feature_count,
+                            )
+                        },
+                        |diags| diags[class_k],
                     );
                     // Each class tree draws its own split noise.
                     let mut controls = controls;
@@ -1841,11 +1883,16 @@ impl Trainer {
                         .map(|(class_k, round_stumps)| {
                             Ok(MulticlassTreeBuildOutcome {
                                 class_index: class_k,
-                                diagnostics: IterationDiagnostics::from_gradient_snapshot(
-                                    &class_gradient_buffers[class_k],
-                                    class_original_gradient_norms[class_k],
-                                    sampled_row_count,
-                                    sampled_feature_count,
+                                diagnostics: pre_mvs_class_diagnostics.as_ref().map_or_else(
+                                    || {
+                                        IterationDiagnostics::from_gradient_snapshot(
+                                            &class_gradient_buffers[class_k],
+                                            class_original_gradient_norms[class_k],
+                                            sampled_row_count,
+                                            sampled_feature_count,
+                                        )
+                                    },
+                                    |diags| diags[class_k],
                                 ),
                                 round_stumps,
                             })
@@ -3161,6 +3208,25 @@ impl Trainer {
                 Some(lambda) if self.params.grn_form == GrnForm::PerRow => lambda,
                 _ => 0.0,
             };
+            let is_mvs = matches!(self.params.boosting_mode, BoostingMode::Mvs { .. });
+            // Under MVS, capture pre-reweight diagnostics and MorphBoost EMA
+            // before in-place 1/p scaling mutates `gradient_buffer` (matching
+            // `joint/fit.rs`). Other boosting modes keep their existing order
+            // byte-for-byte.
+            let pre_mvs_diagnostics = if is_mvs {
+                let diag = IterationDiagnostics::from_gradient_snapshot(
+                    &gradient_buffer,
+                    original_gradient_norm,
+                    0,
+                    0,
+                );
+                if let Some(ms) = morph_state.as_mut() {
+                    ms.update_ema_from_gradient_pairs(&gradient_buffer, 0);
+                }
+                Some(diag)
+            } else {
+                None
+            };
             let RoundRowSelection {
                 selected: root_row_indices,
                 excluded: excluded_row_indices,
@@ -3195,17 +3261,24 @@ impl Trainer {
             // round being committed, so we stay in lockstep with the other
             // per-round vecs (loss_per_completed_round, etc.).  Round-level
             // cost: a single linear pass over the gradient buffer.
-            let mut round_diagnostics = IterationDiagnostics::from_gradient_snapshot(
-                gradients,
-                original_gradient_norm,
-                sampled_row_count,
-                sampled_feature_count,
-            );
+            let mut round_diagnostics = match pre_mvs_diagnostics {
+                Some(mut diag) => {
+                    diag.n_active_rows = sampled_row_count;
+                    diag.n_active_features = sampled_feature_count;
+                    diag
+                }
+                None => IterationDiagnostics::from_gradient_snapshot(
+                    gradients,
+                    original_gradient_norm,
+                    sampled_row_count,
+                    sampled_feature_count,
+                ),
+            };
             round_diagnostics.grn_lambda = grn_lambda;
 
             // Update EMA stats from this round's gradients before tree-building so
             // morph split selection sees the latest mean/std.
-            if let Some(ms) = morph_state.as_mut() {
+            if !is_mvs && let Some(ms) = morph_state.as_mut() {
                 ms.update_ema_from_gradient_pairs(gradients, 0);
             }
 

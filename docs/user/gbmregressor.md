@@ -128,7 +128,7 @@ one-dimensional inputs are rejected before native training.
 ## Boosting Mode
 
 - `boosting_mode: str = "standard"`
-  - Per-round sample-selection strategy.  Three values are accepted:
+  - Per-round sample-selection strategy.  Four values are accepted:
     - `"standard"` (default) — uniform row subsampling under
       `row_subsample`.  Byte-identical to v0.7.5.
     - `"goss"` — LightGBM-style **G**radient-based **O**ne-**S**ide
@@ -145,6 +145,22 @@ one-dimensional inputs are rejected before native training.
       dropped trees + the new tree so the prediction sum stays
       unbiased.  Reduces over-specialization of late trees; can
       improve generalization on noisy data.
+    - `"mvs"` — **M**inimal **V**ariance **S**ampling (CatBoost-style,
+      Ibragimov et al., NeurIPS 2019).  Importance-samples rows using
+      `row_subsample` and `p_i = min(1, sqrt(g_i^2 + reg) / t)`,
+      reweighting selected rows by `1 / p_i` so gradient sums stay
+      unbiased.  Requires an effective `row_subsample < 1.0`; under
+      `training_policy="manual"` with `row_subsample=1.0` (or on the
+      joint trainer with `row_subsample=1.0`), MVS is a no-op and
+      emits a `UserWarning`.  In cross-dataset benchmarks, MVS was
+      slightly worse than uniform subsampling at `row_subsample=0.8`
+      (~1.8% higher RMSE on 22 regression sets, ~1.4% higher log loss
+      on 24 classification sets) and roughly flat to slightly better at
+      aggressive subsampling (`0.5` and `0.2`).
+- `mvs_reg: float | None = None`
+  - Non-negative regularization term inside `sqrt(g_i^2 + reg)` when
+    `boosting_mode="mvs"`.  `None` uses the CatBoost adaptive default
+    (squared mean gradient magnitude per round).
 - `goss_top_rate: float = 0.2`
   - Top-by-gradient kept fraction when `boosting_mode="goss"`.  Must
     be in `(0, 1)`.
@@ -410,6 +426,18 @@ machine.
   - Optional positive row cap for quantile-cut construction. When a fit has
     more rows than the cap, AlloyGBM derives cuts from a deterministic,
     evenly distributed row sample. `None` preserves exact full-column sorting.
+- `tail_bin_fraction: float = 0.0`
+  - Fraction (in `[0.0, 0.5]`) of the **data-bin budget** reserved for the
+    extreme lower and upper 2% tails under `continuous_binning_strategy="quantile"`.
+    Note that the tail mass itself is fixed at 2% of total weight per side —
+    `tail_bin_fraction` controls how many bins those extreme 2% tails receive
+    (split evenly across both sides, reclaiming unused bulk budget on heavily
+    spiked features), not what fraction of rows counts as tail. Total bins
+    remain `<= continuous_binning_max_bins` (8-bit `u8` storage is preserved
+    at `256`). Default `0.0` keeps standard greedy borders. Moving bins to the
+    tails reduces resolution in the bulk and can hurt RMSE when signal lives
+    mostly in the middle of the distribution (see
+    `docs/benchmarks/tail_bin_fraction_v1.md`).
 - `feature_bundling: str = "off"`
   - `"exact"` enables deterministic, zero-conflict bundling of sparse numeric
     features during training. `"off"` preserves the standard matrix layout.

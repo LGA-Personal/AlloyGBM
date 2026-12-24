@@ -461,11 +461,32 @@ impl NativePredictorHandle {
         PyArray1::from_vec(py, raw).reshape([n_rows, k])
     }
 
+    /// Hard-routed leaf per row and (non-empty) tree, `(n_rows, n_trees)`,
+    /// numbered like the soft forest's leaves.
+    fn soft_leaf_indices<'py>(
+        &self,
+        py: Python<'py>,
+        matrix: PyReadonlyArray2<f32>,
+    ) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        let forest = self.soft_forest()?;
+        let (n_rows, n_features) = (matrix.shape()[0], matrix.shape()[1]);
+        let rows = matrix
+            .as_slice()
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("matrix must be C-contiguous"))?;
+        let n_trees = forest.n_trees();
+        let leaves = py
+            .detach(|| forest.hard_leaf_indices(rows, n_rows, n_features))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        PyArray1::from_vec(py, leaves).reshape([n_rows, n_trees])
+    }
+
     /// Jointly refit every leaf value (soft routing as in `soft_predict_raw`):
     /// minimise `loss + 1/2 sum penalty * (v - prior)^2` with L-BFGS from
-    /// `prior`. `objective` is "squared", "logistic" or "softmax". Returns
+    /// `start` (default `prior`). `objective` is "squared", "logistic" or
+    /// "softmax". Returns
     /// `(leaf_values, iterations, objective_value)`.
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (matrix, targets, weights, objective, inv_tau, prior, penalty, max_iter, prune, start=None))]
     fn soft_refit_leaves<'py>(
         &self,
         py: Python<'py>,
@@ -478,6 +499,7 @@ impl NativePredictorHandle {
         penalty: PyReadonlyArray1<f64>,
         max_iter: usize,
         prune: f64,
+        start: Option<PyReadonlyArray1<f64>>,
     ) -> PyResult<(Bound<'py, PyArray1<f64>>, usize, f64)> {
         let forest = self.soft_forest()?;
         let objective = SoftObjective::parse(objective).ok_or_else(|| {
@@ -490,11 +512,12 @@ impl NativePredictorHandle {
         let (targets, weights) = (targets.as_slice()?, weights.as_slice()?);
         let (inv_tau, prior, penalty) =
             (inv_tau.as_slice()?, prior.as_slice()?, penalty.as_slice()?);
+        let start = start.as_ref().map(|s| s.as_slice()).transpose()?;
         let result = py
             .detach(|| {
                 refit_leaf_values(
                     &forest, rows, n_rows, n_features, targets, weights, objective, inv_tau, prior,
-                    penalty, max_iter, prune,
+                    penalty, max_iter, prune, start,
                 )
             })
             .map_err(pyo3::exceptions::PyValueError::new_err)?;

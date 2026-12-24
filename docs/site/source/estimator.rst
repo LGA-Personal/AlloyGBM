@@ -101,7 +101,7 @@ Boosting mode
 -------------
 
 - ``boosting_mode: str = "standard"`` -- per-round sample-selection
-  strategy.  Three values are accepted:
+  strategy.  Four values are accepted:
 
   - ``"standard"`` (default) -- uniform row subsampling under
     ``row_subsample``.  Byte-identical to v0.7.5 on every API
@@ -123,7 +123,25 @@ Boosting mode
     Reduces over-specialization of late trees; can improve
     generalization on noisy data.  Per-stump ``tree_weight: f32`` is
     persisted via a new ``DartTreeWeights`` artifact section.
+  - ``"mvs"`` -- **M**\ inimal **V**\ ariance **S**\ ampling
+    (CatBoost-style, Ibragimov et al., NeurIPS 2019).
+    Importance-samples rows using ``row_subsample`` and
+    ``p_i = min(1, sqrt(g_i^2 + reg) / t)``, reweighting selected
+    rows by ``1 / p_i`` so gradient sums remain unbiased.  Requires
+    an effective ``row_subsample < 1.0``; under
+    ``training_policy="manual"`` with ``row_subsample=1.0`` (or on
+    the joint trainer with ``row_subsample=1.0``), MVS is a no-op
+    and emits a ``UserWarning``.  In cross-dataset benchmarks, MVS
+    was slightly worse than uniform subsampling at
+    ``row_subsample=0.8`` (~1.8% higher RMSE on 22 regression sets,
+    ~1.4% higher log loss on 24 classification sets) and roughly
+    flat to slightly better at aggressive subsampling (``0.5`` and
+    ``0.2``).
 
+- ``mvs_reg: float | None = None`` -- non-negative regularization
+  term inside ``sqrt(g_i^2 + reg)`` when ``boosting_mode="mvs"``.
+  ``None`` uses the CatBoost adaptive default (squared mean
+  gradient magnitude per round).
 - ``goss_top_rate: float = 0.2`` -- top-by-gradient kept fraction
   when ``boosting_mode="goss"``.  Must be in ``(0, 1)``.
 - ``goss_other_rate: float = 0.1`` -- random-sample fraction from
@@ -307,6 +325,13 @@ Continuous-feature controls
 - ``quantile_sketch_max_rows: int | None = None`` -- optional positive row cap
   for deterministic sampled quantile-cut construction. ``None`` keeps exact
   full-column sorting.
+- ``tail_bin_fraction: float = 0.0`` -- fraction (in ``[0.0, 0.5]``) of the
+  data-bin budget allocated to the extreme lower and upper 2% tails under
+  ``continuous_binning_strategy="quantile"``. The tail mass is fixed at 2% per
+  side (this sets bin allocation, not tail row mass), keeping total bins within
+  ``continuous_binning_max_bins``. Can hurt accuracy when signal lives mostly
+  in the bulk (e.g., Student-t features with bulk signal); see
+  ``docs/benchmarks/tail_bin_fraction_v1.md``.
 - ``feature_bundling: str = "off"`` -- set to ``"exact"`` for deterministic,
   zero-conflict training-time bundling of sparse numeric features.
 

@@ -161,6 +161,21 @@ def _validate_grn_strength(value: object) -> float:
     return strength
 
 
+def _validate_mvs_reg(value: object) -> float | None:
+    if value is None:
+        return None
+    message = "mvs_reg must be None or a finite float >= 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        reg = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(reg) or reg < 0.0:
+        raise ValueError(message)
+    return reg
+
+
 def _validate_grn_form(value: object) -> str:
     if value not in _GRN_FORMS:
         raise ValueError(f"grn_form must be one of {_GRN_FORMS}, got {value!r}")
@@ -264,6 +279,20 @@ def _validate_pl_split_candidates(value: object) -> int:
     return normalized
 
 
+def _validate_tail_bin_fraction(value: object) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("tail_bin_fraction must be a finite float in [0.0, 0.5]")
+    try:
+        normalized = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "tail_bin_fraction must be a finite float in [0.0, 0.5]"
+        ) from exc
+    if not math.isfinite(normalized) or not (0.0 <= normalized <= 0.5):
+        raise ValueError("tail_bin_fraction must be a finite float in [0.0, 0.5]")
+    return normalized
+
+
 class _GBMEstimatorCore(
     _ValidationMixin,
     _QuantizationMixin,
@@ -294,6 +323,7 @@ class _GBMEstimatorCore(
         continuous_binning_strategy: str = "quantile",
         continuous_binning_max_bins: int = 256,
         quantile_sketch_max_rows: int | None = None,
+        tail_bin_fraction: float = 0.0,
         feature_bundling: str = "off",
         categorical_feature_index: int | None = None,
         categorical_feature_indices: list[int] | None = None,
@@ -336,6 +366,7 @@ class _GBMEstimatorCore(
         dart_normalize_type: str = "tree",
         dart_sample_type: str = "uniform",
         dart_skip_drop: float = 0.5,
+        mvs_reg: float | None = None,
         tweedie_variance_power: float = 1.5,
         poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
@@ -428,6 +459,7 @@ class _GBMEstimatorCore(
         )
         if sketch_max_rows is not None and sketch_max_rows <= 0:
             raise ValueError("quantile_sketch_max_rows must be greater than 0 when set")
+        normalized_tail_bin_fraction = _validate_tail_bin_fraction(tail_bin_fraction)
         if feature_bundling not in {"off", "exact"}:
             raise ValueError("feature_bundling must be 'off' or 'exact'")
         if monotone_constraints is not None:
@@ -678,6 +710,7 @@ class _GBMEstimatorCore(
         self.continuous_binning_strategy = str(continuous_binning_strategy)
         self.continuous_binning_max_bins = max_bins
         self.quantile_sketch_max_rows = sketch_max_rows
+        self.tail_bin_fraction = normalized_tail_bin_fraction
         self.feature_bundling = str(feature_bundling)
         self.categorical_feature_index = (
             int(categorical_feature_index)
@@ -740,6 +773,7 @@ class _GBMEstimatorCore(
         self.dart_normalize_type = str(dart_normalize_type)
         self.dart_sample_type = str(dart_sample_type)
         self.dart_skip_drop = float(dart_skip_drop)
+        self.mvs_reg = _validate_mvs_reg(mvs_reg)
         self.tweedie_variance_power = float(tweedie_variance_power)
         self.poisson_max_delta_step = float(poisson_max_delta_step)
         self.quantile_alpha = float(quantile_alpha)
@@ -802,6 +836,7 @@ class _GBMEstimatorCore(
         continuous_binning_strategy: str = "quantile",
         continuous_binning_max_bins: int = 256,
         quantile_sketch_max_rows: int | None = None,
+        tail_bin_fraction: float = 0.0,
         feature_bundling: str = "off",
         categorical_feature_index: int | None = None,
         categorical_feature_indices: list[int] | None = None,
@@ -844,6 +879,7 @@ class _GBMEstimatorCore(
         dart_normalize_type: str = "tree",
         dart_sample_type: str = "uniform",
         dart_skip_drop: float = 0.5,
+        mvs_reg: float | None = None,
         tweedie_variance_power: float = 1.5,
         poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
@@ -883,6 +919,7 @@ class _GBMEstimatorCore(
         self.continuous_binning_strategy = continuous_binning_strategy
         self.continuous_binning_max_bins = continuous_binning_max_bins
         self.quantile_sketch_max_rows = quantile_sketch_max_rows
+        self.tail_bin_fraction = tail_bin_fraction
         self.feature_bundling = feature_bundling
         self.categorical_feature_index = categorical_feature_index
         self.categorical_feature_indices = categorical_feature_indices
@@ -925,6 +962,7 @@ class _GBMEstimatorCore(
         self.dart_normalize_type = dart_normalize_type
         self.dart_sample_type = dart_sample_type
         self.dart_skip_drop = dart_skip_drop
+        self.mvs_reg = mvs_reg
         self.tweedie_variance_power = tweedie_variance_power
         self.poisson_max_delta_step = poisson_max_delta_step
         self.quantile_alpha = quantile_alpha
@@ -983,6 +1021,7 @@ class _GBMEstimatorCore(
             f"continuous_binning_strategy='{self.continuous_binning_strategy}', "
             f"continuous_binning_max_bins={self.continuous_binning_max_bins}, "
             f"quantile_sketch_max_rows={self.quantile_sketch_max_rows}, "
+            f"tail_bin_fraction={self.tail_bin_fraction}, "
             f"feature_bundling='{self.feature_bundling}', "
             f"categorical_feature_index={self.categorical_feature_index}, "
             f"categorical_feature_indices={self.categorical_feature_indices}, "
@@ -1025,6 +1064,7 @@ class _GBMEstimatorCore(
             f"dart_normalize_type='{self.dart_normalize_type}', "
             f"dart_sample_type='{self.dart_sample_type}', "
             f"dart_skip_drop={self.dart_skip_drop}, "
+            f"mvs_reg={self.mvs_reg}, "
             f"poisson_max_delta_step={self.poisson_max_delta_step}, "
             f"quantile_alpha={self.quantile_alpha}, "
             f"n_jobs={self.n_jobs}, "
@@ -1069,6 +1109,7 @@ class _GBMEstimatorCore(
             "continuous_binning_strategy": self.continuous_binning_strategy,
             "continuous_binning_max_bins": self.continuous_binning_max_bins,
             "quantile_sketch_max_rows": self.quantile_sketch_max_rows,
+            "tail_bin_fraction": self.tail_bin_fraction,
             "feature_bundling": self.feature_bundling,
             "categorical_feature_index": self.categorical_feature_index,
             "categorical_feature_indices": self.categorical_feature_indices,
@@ -1111,6 +1152,7 @@ class _GBMEstimatorCore(
             "dart_normalize_type": self.dart_normalize_type,
             "dart_sample_type": self.dart_sample_type,
             "dart_skip_drop": self.dart_skip_drop,
+            "mvs_reg": self.mvs_reg,
             "tweedie_variance_power": self.tweedie_variance_power,
             "poisson_max_delta_step": self.poisson_max_delta_step,
             "quantile_alpha": self.quantile_alpha,
@@ -1154,6 +1196,7 @@ class _GBMEstimatorCore(
             "continuous_binning_strategy",
             "continuous_binning_max_bins",
             "quantile_sketch_max_rows",
+            "tail_bin_fraction",
             "feature_bundling",
             "categorical_feature_index",
             "categorical_feature_indices",
@@ -1196,6 +1239,7 @@ class _GBMEstimatorCore(
             "dart_normalize_type",
             "dart_sample_type",
             "dart_skip_drop",
+            "mvs_reg",
             "tweedie_variance_power",
             "poisson_max_delta_step",
             "quantile_alpha",
@@ -1464,6 +1508,12 @@ class _GBMEstimatorCore(
             if sketch_max_rows != self.quantile_sketch_max_rows and self._is_fitted:
                 self._reset_fitted_state()
             self.quantile_sketch_max_rows = sketch_max_rows
+
+        if "tail_bin_fraction" in params:
+            tail_bin_fraction = _validate_tail_bin_fraction(params["tail_bin_fraction"])
+            if tail_bin_fraction != self.tail_bin_fraction and self._is_fitted:
+                self._reset_fitted_state()
+            self.tail_bin_fraction = tail_bin_fraction
 
         if "feature_bundling" in params:
             feature_bundling = str(params["feature_bundling"])
@@ -1792,6 +1842,8 @@ class _GBMEstimatorCore(
                     f"got {params['dart_skip_drop']!r}"
                 )
             self.dart_skip_drop = value
+        if "mvs_reg" in params:
+            self.mvs_reg = _validate_mvs_reg(params["mvs_reg"])
         if "tweedie_variance_power" in params:
             v = float(params["tweedie_variance_power"])
             self.tweedie_variance_power = v
@@ -1869,6 +1921,7 @@ class _GBMEstimatorCore(
             "continuous_binning_strategy",
             "continuous_binning_max_bins",
             "quantile_sketch_max_rows",
+            "tail_bin_fraction",
             "feature_bundling",
             "era_split_mode",
             "era_split_buckets",
@@ -2697,6 +2750,21 @@ class _GBMEstimatorCore(
                     f"but X has {feature_count} features"
                 )
 
+        if (
+            self.boosting_mode == "mvs"
+            and self.training_policy == "manual"
+            and self.row_subsample >= 1.0
+        ):
+            import warnings
+
+            warnings.warn(
+                "boosting_mode='mvs' has no effect when training_policy='manual' and "
+                "row_subsample=1.0; set row_subsample < 1.0 (or use training_policy='auto') "
+                "to enable Minimal Variance Sampling.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         # Validate sample_weight if provided.
         validated_sample_weights: list[float] | None = None
         if sample_weight is not None:
@@ -3035,6 +3103,7 @@ class _GBMEstimatorCore(
                     continuous_binning_strategy=self.continuous_binning_strategy,
                     continuous_binning_max_bins=self.continuous_binning_max_bins,
                     quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                    tail_bin_fraction=self.tail_bin_fraction,
                     feature_bundling=self.feature_bundling,
                     objective=self._objective_name(),
                     monotone_constraints=self._resolve_monotone_constraints(feature_count),
@@ -3093,6 +3162,9 @@ class _GBMEstimatorCore(
                     ),
                     dart_skip_drop=(
                         self.dart_skip_drop if self.boosting_mode == "dart" else None
+                    ),
+                    mvs_reg=(
+                        self.mvs_reg if self.boosting_mode == "mvs" else None
                     ),
                     tweedie_variance_power=(
                         self.tweedie_variance_power
@@ -3208,6 +3280,7 @@ class _GBMEstimatorCore(
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
                 quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
                 feature_bundling=self.feature_bundling,
                 objective=self._objective_name(),
                 monotone_constraints=self._resolve_monotone_constraints(feature_count),
@@ -3264,6 +3337,9 @@ class _GBMEstimatorCore(
                 ),
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
@@ -3329,6 +3405,7 @@ class _GBMEstimatorCore(
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
                 quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
                 feature_bundling=self.feature_bundling,
                 objective=self._objective_name(),
                 monotone_constraints=self._resolve_monotone_constraints(feature_count),
@@ -3385,6 +3462,9 @@ class _GBMEstimatorCore(
                 ),
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
@@ -3737,7 +3817,9 @@ class _GBMEstimatorCore(
                         quantile_cuts = init_continuous_feature_quantile_cuts
                     else:
                         quantile_cuts = self._derive_continuous_feature_quantile_cuts(
-                            rows, self.continuous_binning_max_bins
+                            rows,
+                            self.continuous_binning_max_bins,
+                            tail_bin_fraction=self.tail_bin_fraction,
                         )
                     self._continuous_feature_quantile_cuts = quantile_cuts
                     self._continuous_feature_sorted_values = None
@@ -3849,6 +3931,7 @@ class _GBMEstimatorCore(
                             row_count,
                             dense_feature_count,
                             self.continuous_binning_max_bins,
+                            tail_bin_fraction=self.tail_bin_fraction,
                         )
                     self._continuous_feature_quantile_cuts = quantile_cuts
                     self._continuous_feature_sorted_values = None
@@ -3893,6 +3976,7 @@ class _GBMEstimatorCore(
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
                 quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
                 objective=self._objective_name(),
                 leaf_model=self.leaf_model,
                 pl_split_candidates=self.pl_split_candidates,
@@ -3932,6 +4016,9 @@ class _GBMEstimatorCore(
                 ),
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
@@ -3978,6 +4065,7 @@ class _GBMEstimatorCore(
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
                 quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
                 objective=self._objective_name(),
                 leaf_model=self.leaf_model,
                 pl_split_candidates=self.pl_split_candidates,
@@ -4017,6 +4105,9 @@ class _GBMEstimatorCore(
                 ),
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
