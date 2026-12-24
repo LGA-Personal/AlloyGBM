@@ -418,12 +418,17 @@ single era.
   improved unseen-era RMSE to ``0.932x`` ``"none"`` with auto policy
   (``0.908x`` manual) on 4/4 seeds while staying neutral on no-shift panels;
   ``"mean"`` hurt RMSE relative to ``"none"`` (``1.108x``).
-- ``era_split_buckets: int = 8`` -- number of era buckets used to group eras
-  for histogram accumulation.
+- ``era_split_buckets: int = 64`` -- maximum number of era buckets (``1`` to
+  ``256``). When there are more distinct eras than buckets, consecutive eras
+  are grouped chronologically into buckets for histogram accumulation.
 - ``era_split_min_eras: int = 2`` -- minimum number of active eras (eras with
   rows on both sides of the split) required for era-based scoring.
-- ``era_split_beta: float = -2.0`` -- inverse temperature for
-  ``era_split_mode="boltzmann"``. Negative values down-weight outlier eras.
+- ``era_split_beta: float = 0.0`` -- inverse temperature for
+  ``era_split_mode="boltzmann"``. At the default ``0.0`` every era gets the
+  same weight, so ``"boltzmann"`` scores splits exactly like ``"mean"``;
+  set it explicitly to change that. Negative values (for example ``-2.0``)
+  down-weight eras where a split gains the most, emphasizing
+  worst-case/consistent eras; positive values do the opposite.
 - ``era_split_directional_power: float = 1.0`` -- exponent applied to
   directional agreement in ``era_split_mode="directional_gain"``.
 - ``eras`` (``fit(..., eras=...)``) -- optional 1D array of era labels
