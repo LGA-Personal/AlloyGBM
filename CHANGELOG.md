@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Spectral exposure-penalty neutralization (`neutralization="exposure_penalty"`, `neutralization_per_era`).** Adds a spectral-normalized, LR-damped linear exposure penalty using `factor_penalty` as λ, supporting both explicit `factor_exposures` and feature-only mode (skipping native and target-encoded categoricals) plus per-era neutralization via `time_index`. For fixed global exposures, `per_round_gradient` remains stronger; `exposure_penalty` is intended for per-era rotating factors or neutralizing against model features. Note: quantile leaf refinement is currently skipped when `exposure_penalty` is active (can affect quantile calibration), and `NeutralizationMetadata` (section kind 14) is omitted for v1.x binary artifact compatibility.
+
 - Optional fit-time `time_limit` for regression and classification. A monotonic budget includes Python/native preparation and automatic-round phases; native training stops at complete-round boundaries and reports `TimeBudgetReached`. `None` preserves unrestricted model bytes.
 
 - **Prediction intervals: `alloygbm.conformal.LoBoost` and `SplitConformal`.**
