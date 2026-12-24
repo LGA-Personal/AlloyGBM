@@ -307,6 +307,13 @@ Continuous-feature controls
 - ``quantile_sketch_max_rows: int | None = None`` -- optional positive row cap
   for deterministic sampled quantile-cut construction. ``None`` keeps exact
   full-column sorting.
+- ``tail_bin_fraction: float = 0.0`` -- fraction (in ``[0.0, 0.5]``) of the
+  data-bin budget allocated to the extreme lower and upper 2% tails under
+  ``continuous_binning_strategy="quantile"``. The tail mass is fixed at 2% per
+  side (this sets bin allocation, not tail row mass), keeping total bins within
+  ``continuous_binning_max_bins``. Can hurt accuracy when signal lives mostly
+  in the bulk (e.g., Student-t features with bulk signal); see
+  ``docs/benchmarks/tail_bin_fraction_v1.md``.
 - ``feature_bundling: str = "off"`` -- set to ``"exact"`` for deterministic,
   zero-conflict training-time bundling of sparse numeric features.
 
