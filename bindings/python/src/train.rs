@@ -1008,6 +1008,7 @@ fn target_encoding_unknown_bins_for_python(
     dart_normalize_type=None,
     dart_sample_type=None,
     dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
@@ -1065,6 +1066,7 @@ pub(crate) fn train_regression_artifact(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -1105,6 +1107,7 @@ pub(crate) fn train_regression_artifact(
         dart_normalize_type,
         dart_sample_type,
         dart_skip_drop,
+        mvs_reg,
     )?;
     let params = build_train_params(
         learning_rate,
@@ -1249,6 +1252,7 @@ pub(crate) fn train_regression_artifact(
     dart_normalize_type=None,
     dart_sample_type=None,
     dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
@@ -1308,6 +1312,7 @@ pub(crate) fn train_regression_artifact_dense(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -1348,6 +1353,7 @@ pub(crate) fn train_regression_artifact_dense(
         dart_normalize_type,
         dart_sample_type,
         dart_skip_drop,
+        mvs_reg,
     )?;
     let params = build_train_params(
         learning_rate,
@@ -1515,6 +1521,7 @@ pub(crate) fn train_regression_artifact_dense(
     dart_normalize_type=None,
     dart_sample_type=None,
     dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
@@ -1612,6 +1619,7 @@ pub(crate) fn train_regression_artifact_with_summary(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -1665,6 +1673,7 @@ pub(crate) fn train_regression_artifact_with_summary(
         dart_normalize_type,
         dart_sample_type,
         dart_skip_drop,
+        mvs_reg,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -1942,6 +1951,7 @@ mod tests {
     dart_normalize_type=None,
     dart_sample_type=None,
     dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
@@ -2042,6 +2052,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -2095,6 +2106,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         dart_normalize_type,
         dart_sample_type,
         dart_skip_drop,
+        mvs_reg,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -2314,6 +2326,7 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     dart_normalize_type=None,
     dart_sample_type=None,
     dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
@@ -2414,6 +2427,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -2473,6 +2487,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         dart_normalize_type,
         dart_sample_type,
         dart_skip_drop,
+        mvs_reg,
     )?;
     let mut params = build_train_params(
         learning_rate,

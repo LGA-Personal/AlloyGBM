@@ -353,6 +353,15 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
                 ));
             }
         }
+        BoostingMode::Mvs { reg } => {
+            if let Some(r) = reg
+                && (!r.is_finite() || r < 0.0)
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "boosting_mode='mvs' requires mvs_reg >= 0 and finite, got {r}"
+                )));
+            }
+        }
     }
 
     Ok(())

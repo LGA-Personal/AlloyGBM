@@ -18,6 +18,8 @@
   reducing bulk resolution when signal lives in the middle of the distribution
   (see `docs/benchmarks/tail_bin_fraction_v1.md`). Default `0.0` is
   byte-identical to before.
+- **Minimal Variance Sampling (`boosting_mode="mvs"`, `mvs_reg`).** Adds CatBoost-style gradient importance sampling across single-output, multiclass, ranking, and joint multi-label trainers using log-space bisection to match expected sample size `row_subsample * n`. Emits a `UserWarning` when `boosting_mode="mvs"` is a no-op (`row_subsample=1.0` under `training_policy="manual"` or the joint trainer). Zero artifact format changes.
+
 - Optional fit-time `time_limit` for regression and classification. A monotonic budget includes Python/native preparation and automatic-round phases; native training stops at complete-round boundaries and reports `TimeBudgetReached`. `None` preserves unrestricted model bytes.
 
 - **Prediction intervals: `alloygbm.conformal.LoBoost` and `SplitConformal`.**

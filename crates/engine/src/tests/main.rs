@@ -11204,3 +11204,566 @@ fn grn_strength_is_validated() {
         );
     }
 }
+
+#[test]
+fn mvs_is_unbiased_and_matches_target_sample_rate() {
+    let n = 2_000_usize;
+    let row_subsample = 0.3_f32;
+    let rounds = 200_usize;
+    let base: Vec<GradientPair> = (0..n)
+        .map(|i| {
+            let phase = (i as f32) * 0.037;
+            let scale = if i % 50 == 0 { 8.0 } else { 1.0 };
+            GradientPair {
+                grad: scale * (phase.sin() + 0.25),
+                hess: 0.5 + ((i % 7) as f32) * 0.3,
+            }
+        })
+        .collect();
+    let true_grad_sum: f64 = base.iter().map(|p| f64::from(p.grad)).sum();
+    let true_hess_sum: f64 = base.iter().map(|p| f64::from(p.hess)).sum();
+
+    let mut total_selected = 0_usize;
+    let mut total_grad = 0.0_f64;
+    let mut total_hess = 0.0_f64;
+    for r in 0..rounds {
+        let mut buf = base.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: None },
+            n,
+            row_subsample,
+            0xBEEF_1234,
+            r as u64,
+            &mut buf,
+        );
+        assert!(sel.selected.is_sorted());
+        assert!(sel.excluded.is_sorted());
+        assert_eq!(sel.selected.len() + sel.excluded.len(), n);
+        total_selected += sel.selected.len();
+        for &idx in &sel.selected {
+            total_grad += f64::from(buf[idx as usize].grad);
+            total_hess += f64::from(buf[idx as usize].hess);
+        }
+    }
+    let mean_selected = total_selected as f64 / rounds as f64;
+    let mean_grad = total_grad / rounds as f64;
+    let mean_hess = total_hess / rounds as f64;
+    let target_selected = f64::from(row_subsample) * n as f64;
+
+    assert!(
+        (mean_selected - target_selected).abs() / target_selected < 0.02,
+        "mean_selected={mean_selected:.2}, target={target_selected:.2}"
+    );
+    assert!(
+        (mean_grad - true_grad_sum).abs() / true_grad_sum.abs() < 0.02,
+        "mean_grad={mean_grad:.4}, true={true_grad_sum:.4}"
+    );
+    assert!(
+        (mean_hess - true_hess_sum).abs() / true_hess_sum.abs() < 0.02,
+        "mean_hess={mean_hess:.4}, true={true_hess_sum:.4}"
+    );
+}
+
+#[test]
+fn mvs_keeps_heavy_tail_outliers_unscaled_and_upscales_small_rows() {
+    let n = 500_usize;
+    let n_outliers = 10_usize;
+    let base: Vec<GradientPair> = (0..n)
+        .map(|i| {
+            if i < n_outliers {
+                GradientPair {
+                    grad: 1_000.0 + i as f32,
+                    hess: 1.0,
+                }
+            } else {
+                GradientPair {
+                    grad: 0.01 * ((i % 5) as f32 + 1.0),
+                    hess: 1.0,
+                }
+            }
+        })
+        .collect();
+
+    let mut saw_downsampled_small = false;
+    let mut saw_upscaled_small = false;
+    for r in 0..20_u64 {
+        let mut buf = base.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: Some(0.0) },
+            n,
+            0.25,
+            42,
+            r,
+            &mut buf,
+        );
+        for i in 0..n_outliers {
+            assert!(
+                sel.selected.binary_search(&(i as u32)).is_ok(),
+                "outlier row {i} must always be selected in round {r}"
+            );
+            assert_eq!(buf[i].grad, base[i].grad, "outlier grad must be unscaled");
+            assert_eq!(buf[i].hess, base[i].hess, "outlier hess must be unscaled");
+        }
+        if sel.excluded.iter().any(|&idx| idx as usize >= n_outliers) {
+            saw_downsampled_small = true;
+        }
+        for &idx in &sel.selected {
+            let i = idx as usize;
+            if i >= n_outliers && buf[i].grad > base[i].grad * 1.01 {
+                saw_upscaled_small = true;
+                let g_ratio = buf[i].grad / base[i].grad;
+                let h_ratio = buf[i].hess / base[i].hess;
+                assert!((g_ratio - h_ratio).abs() < 1e-3);
+            }
+        }
+    }
+    assert!(saw_downsampled_small, "small rows must be downsampled");
+    assert!(
+        saw_upscaled_small,
+        "selected small rows must be upscaled by 1/p"
+    );
+}
+
+#[test]
+fn mvs_edge_cases_full_subsample_zero_grads_empty_fallback_and_reg() {
+    // row_subsample == 1.0 matches Standard active-row semantics without mutation.
+    let active_base = vec![
+        GradientPair {
+            grad: 2.0,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: 0.0,
+            hess: 0.0,
+        },
+        GradientPair {
+            grad: -3.0,
+            hess: 0.5,
+        },
+    ];
+    let mut full_buf = active_base.clone();
+    let full_sel = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        active_base.len(),
+        1.0,
+        7,
+        0,
+        &mut full_buf,
+    );
+    assert_eq!(full_sel.selected, vec![0, 2]);
+    assert_eq!(full_sel.excluded, vec![1]);
+    assert_eq!(full_buf, active_base);
+
+    // All-zero gradients stay finite and zero.
+    let zero_base = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 0.0
+        };
+        100
+    ];
+    let mut zero_buf = zero_base.clone();
+    let zero_sel = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        zero_base.len(),
+        0.3,
+        13,
+        1,
+        &mut zero_buf,
+    );
+    assert!(!zero_sel.selected.is_empty());
+    assert!(zero_buf.iter().all(|p| p.grad == 0.0 && p.hess == 0.0));
+
+    // Tiny row_subsample on small n exercises the empty-draw fallback (no mutation).
+    let small_base = vec![
+        GradientPair {
+            grad: 1.0,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: -1.0,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: 0.5,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: -0.5,
+            hess: 1.0,
+        },
+    ];
+    let mut hit_fallback = false;
+    for r in 0..50_u64 {
+        let mut buf = small_base.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: None },
+            small_base.len(),
+            1e-6,
+            99,
+            r,
+            &mut buf,
+        );
+        assert!(!sel.selected.is_empty());
+        if sel.selected == vec![0, 1, 2, 3] && sel.excluded.is_empty() {
+            assert_eq!(buf, small_base);
+            hit_fallback = true;
+            break;
+        }
+    }
+    assert!(hit_fallback, "expected empty-draw fallback to fire");
+
+    // Explicit mvs_reg = Some(0.0) ignores hessians while large reg prioritizes hessians.
+    let mixed: Vec<GradientPair> = (0..200)
+        .map(|i| {
+            if i < 20 {
+                // High gradient, tiny hessian.
+                GradientPair {
+                    grad: 50.0,
+                    hess: 1e-3,
+                }
+            } else if i < 40 {
+                // Tiny gradient, huge hessian.
+                GradientPair {
+                    grad: 1e-3,
+                    hess: 50.0,
+                }
+            } else {
+                GradientPair {
+                    grad: 0.1,
+                    hess: 0.1,
+                }
+            }
+        })
+        .collect();
+    let mut buf_zero_reg = mixed.clone();
+    let sel_zero_reg = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: Some(0.0) },
+        mixed.len(),
+        0.2,
+        123,
+        0,
+        &mut buf_zero_reg,
+    );
+    let mut buf_large_reg = mixed.clone();
+    let sel_large_reg = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: Some(100.0) },
+        mixed.len(),
+        0.2,
+        123,
+        0,
+        &mut buf_large_reg,
+    );
+    let mut buf_adaptive = mixed.clone();
+    let sel_adaptive = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        mixed.len(),
+        0.2,
+        123,
+        0,
+        &mut buf_adaptive,
+    );
+    // All high-grad rows kept when reg=0; all high-hess rows kept when reg=100.
+    assert!((0..20_u32).all(|i| sel_zero_reg.selected.binary_search(&i).is_ok()));
+    assert!((20..40_u32).all(|i| sel_large_reg.selected.binary_search(&i).is_ok()));
+    assert_ne!(sel_zero_reg.selected, sel_large_reg.selected);
+    assert!(!sel_adaptive.selected.is_empty());
+}
+
+#[test]
+fn mvs_reg_is_validated() {
+    for bad in [-0.1_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = Trainer::new(TrainParams {
+            boosting_mode: BoostingMode::Mvs { reg: Some(bad) },
+            ..TrainParams::default()
+        })
+        .expect_err("invalid mvs_reg must fail");
+        assert!(
+            err.to_string().contains("mvs_reg"),
+            "unexpected error: {err}"
+        );
+    }
+    for ok in [None, Some(0.0), Some(1.5)] {
+        assert!(
+            Trainer::new(TrainParams {
+                boosting_mode: BoostingMode::Mvs { reg: ok },
+                ..TrainParams::default()
+            })
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn mvs_single_output_and_multiclass_end_to_end() {
+    // Single-output regression.
+    let dataset = sample_dataset();
+    let binned = sample_binned_matrix();
+    let objective = SquaredErrorObjective;
+    let mut controls =
+        IterationControls::new(4, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("valid controls");
+    controls.row_subsample = 0.6;
+    let fit_single = |mode: BoostingMode| {
+        Trainer::new(TrainParams {
+            boosting_mode: mode,
+            row_subsample: 0.6,
+            seed: 11,
+            deterministic: true,
+            ..TrainParams::default()
+        })
+        .expect("valid params")
+        .fit_iterations_with_summary(&dataset, &binned, &MockBackend, &objective, controls)
+        .expect("single-output fit")
+    };
+    let mvs_a = fit_single(BoostingMode::Mvs { reg: None });
+    let mvs_b = fit_single(BoostingMode::Mvs { reg: None });
+    assert!(!mvs_a.model.stumps.is_empty());
+    assert_eq!(mvs_a.model.stumps, mvs_b.model.stumps);
+    assert!(mvs_a.model.stumps.iter().all(|s| {
+        s.left_leaf_value.as_scalar().is_finite() && s.right_leaf_value.as_scalar().is_finite()
+    }));
+
+    // Multiclass softmax.
+    let mut mc_dataset = sample_dataset();
+    mc_dataset.targets = vec![0.0, 1.0, 2.0, 1.0];
+    let mc_objective = MultiClassSoftmaxObjective::new(3).expect("3 classes");
+    let fit_mc = |mode: BoostingMode| {
+        Trainer::new(TrainParams {
+            boosting_mode: mode,
+            row_subsample: 0.6,
+            seed: 11,
+            deterministic: true,
+            ..TrainParams::default()
+        })
+        .expect("valid params")
+        .fit_multiclass_iterations_with_summary(
+            &mc_dataset,
+            &binned,
+            &MockBackend,
+            &mc_objective,
+            controls,
+        )
+        .expect("multiclass fit")
+    };
+    let mc_a = fit_mc(BoostingMode::Mvs { reg: Some(0.5) });
+    let mc_b = fit_mc(BoostingMode::Mvs { reg: Some(0.5) });
+    assert!(!mc_a.model.class_stumps.is_empty());
+    assert_eq!(mc_a.model.class_stumps, mc_b.model.class_stumps);
+}
+
+#[test]
+fn mvs_extreme_heavy_tail_and_degenerate_inputs() {
+    // Case 1: 1 outlier row w=1e20, 999 rows w=1.0, f=0.5.
+    let n = 1_000_usize;
+    let rounds = 50_usize;
+    let huge_tail: Vec<GradientPair> = (0..n)
+        .map(|i| GradientPair {
+            grad: if i == 0 { 1e20 } else { 1.0 },
+            hess: 0.0,
+        })
+        .collect();
+    let mut huge_total = 0_usize;
+    for r in 0..rounds {
+        let mut buf = huge_tail.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: Some(0.0) },
+            n,
+            0.5,
+            0x0005_EED1,
+            r as u64,
+            &mut buf,
+        );
+        assert_eq!(sel.selected[0], 0, "huge outlier must always be selected");
+        assert_eq!(
+            buf[0].grad, huge_tail[0].grad,
+            "huge outlier must be unscaled"
+        );
+        huge_total += sel.selected.len();
+    }
+    let huge_mean = huge_total as f64 / rounds as f64;
+    assert!(
+        (huge_mean - 500.0).abs() / 500.0 < 0.05,
+        "expected mean selected near 500 for 1e20 tail, got {huge_mean:.2}"
+    );
+
+    // Case 2: 1 outlier row w=1.0, 999 rows w=1e-20, f=0.5.
+    let tiny_tail: Vec<GradientPair> = (0..n)
+        .map(|i| GradientPair {
+            grad: if i == 0 { 1.0 } else { 1e-20 },
+            hess: 0.0,
+        })
+        .collect();
+    let mut tiny_total = 0_usize;
+    for r in 0..rounds {
+        let mut buf = tiny_tail.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: Some(0.0) },
+            n,
+            0.5,
+            0x0005_EED2,
+            r as u64,
+            &mut buf,
+        );
+        assert_eq!(sel.selected[0], 0, "outlier must always be selected");
+        assert_eq!(buf[0].grad, tiny_tail[0].grad, "outlier must be unscaled");
+        tiny_total += sel.selected.len();
+    }
+    let tiny_mean = tiny_total as f64 / rounds as f64;
+    assert!(
+        (tiny_mean - 500.0).abs() / 500.0 < 0.05,
+        "expected mean selected near 500 for 1e-20 tail, got {tiny_mean:.2}"
+    );
+
+    // Case 3: w_max == w_min_pos (all equal positive weights).
+    let equal_base = vec![
+        GradientPair {
+            grad: 2.5,
+            hess: 1.0,
+        };
+        1_000
+    ];
+    let mut equal_total = 0_usize;
+    for r in 0..rounds {
+        let mut buf = equal_base.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: None },
+            equal_base.len(),
+            0.4,
+            0x0005_EED3,
+            r as u64,
+            &mut buf,
+        );
+        equal_total += sel.selected.len();
+    }
+    let equal_mean = equal_total as f64 / rounds as f64;
+    assert!(
+        (equal_mean - 400.0).abs() / 400.0 < 0.05,
+        "expected mean selected near 400 for equal weights, got {equal_mean:.2}"
+    );
+
+    // Case 4: n == 0.
+    let mut empty_buf: Vec<GradientPair> = Vec::new();
+    let empty_sel = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        0,
+        0.5,
+        1,
+        0,
+        &mut empty_buf,
+    );
+    assert!(empty_sel.selected.is_empty());
+    assert!(empty_sel.excluded.is_empty());
+
+    // Case 5: non-finite grad/hess returns all rows unmutated without panicking.
+    let non_finite_base = vec![
+        GradientPair {
+            grad: f32::NAN,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: 1.0,
+            hess: f32::INFINITY,
+        },
+        GradientPair {
+            grad: -1.0,
+            hess: 1.0,
+        },
+    ];
+    let mut nf_buf = non_finite_base.clone();
+    let nf_sel = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        non_finite_base.len(),
+        0.5,
+        1,
+        0,
+        &mut nf_buf,
+    );
+    assert_eq!(nf_sel.selected, vec![0, 1, 2]);
+    assert!(nf_sel.excluded.is_empty());
+    assert!(nf_buf[0].grad.is_nan());
+    assert_eq!(nf_buf[1].hess, f32::INFINITY);
+    assert_eq!(nf_buf[2], non_finite_base[2]);
+}
+
+#[test]
+fn mvs_multiclass_shares_mask_and_is_unbiased() {
+    let n = 1_500_usize;
+    let k = 3_usize;
+    let row_subsample = 0.35_f32;
+    let rounds = 200_usize;
+    let base: Vec<Vec<GradientPair>> = (0..k)
+        .map(|c| {
+            (0..n)
+                .map(|i| {
+                    let phase = (i as f32) * 0.041 + (c as f32) * 1.1;
+                    let scale = if i % 40 == c { 6.0 } else { 1.0 };
+                    GradientPair {
+                        grad: scale * (phase.sin() + 0.3),
+                        hess: 0.4 + ((i + c) % 5) as f32 * 0.25,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let true_grad_sums: Vec<f64> = base
+        .iter()
+        .map(|plane| plane.iter().map(|p| f64::from(p.grad)).sum())
+        .collect();
+    let true_hess_sums: Vec<f64> = base
+        .iter()
+        .map(|plane| plane.iter().map(|p| f64::from(p.hess)).sum())
+        .collect();
+
+    let mut total_selected = 0_usize;
+    let mut grad_sums = vec![0.0_f64; k];
+    let mut hess_sums = vec![0.0_f64; k];
+    for r in 0..rounds {
+        let mut buffers = base.clone();
+        let sel = select_row_indices_for_round_multiclass(
+            BoostingMode::Mvs { reg: None },
+            n,
+            row_subsample,
+            0xC1A5_5EED,
+            r as u64,
+            &mut buffers,
+        );
+        assert!(sel.selected.is_sorted());
+        assert!(sel.excluded.is_sorted());
+        assert_eq!(sel.selected.len() + sel.excluded.len(), n);
+        total_selected += sel.selected.len();
+        for &idx in &sel.selected {
+            let i = idx as usize;
+            let ref_ratio = buffers[0][i].hess / base[0][i].hess;
+            for c in 0..k {
+                let c_ratio = buffers[c][i].hess / base[c][i].hess;
+                assert!(
+                    (c_ratio - ref_ratio).abs() < 1e-4,
+                    "shared MVS mask must apply identical 1/p ratio across classes"
+                );
+                grad_sums[c] += f64::from(buffers[c][i].grad);
+                hess_sums[c] += f64::from(buffers[c][i].hess);
+            }
+        }
+    }
+
+    let mean_selected = total_selected as f64 / rounds as f64;
+    let target_selected = f64::from(row_subsample) * n as f64;
+    assert!(
+        (mean_selected - target_selected).abs() / target_selected < 0.02,
+        "mean_selected={mean_selected:.2}, target={target_selected:.2}"
+    );
+    for c in 0..k {
+        let mean_g = grad_sums[c] / rounds as f64;
+        let mean_h = hess_sums[c] / rounds as f64;
+        assert!(
+            (mean_g - true_grad_sums[c]).abs() / true_grad_sums[c].abs() < 0.02,
+            "class {c}: mean_g={mean_g:.4}, true={:.4}",
+            true_grad_sums[c]
+        );
+        assert!(
+            (mean_h - true_hess_sums[c]).abs() / true_hess_sums[c].abs() < 0.02,
+            "class {c}: mean_h={mean_h:.4}, true={:.4}",
+            true_hess_sums[c]
+        );
+    }
+}

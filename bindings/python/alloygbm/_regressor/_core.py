@@ -161,6 +161,21 @@ def _validate_grn_strength(value: object) -> float:
     return strength
 
 
+def _validate_mvs_reg(value: object) -> float | None:
+    if value is None:
+        return None
+    message = "mvs_reg must be None or a finite float >= 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        reg = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(reg) or reg < 0.0:
+        raise ValueError(message)
+    return reg
+
+
 def _validate_grn_form(value: object) -> str:
     if value not in _GRN_FORMS:
         raise ValueError(f"grn_form must be one of {_GRN_FORMS}, got {value!r}")
@@ -294,6 +309,7 @@ class _GBMEstimatorCore(
         dart_normalize_type: str = "tree",
         dart_sample_type: str = "uniform",
         dart_skip_drop: float = 0.5,
+        mvs_reg: float | None = None,
         tweedie_variance_power: float = 1.5,
         poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
@@ -695,6 +711,7 @@ class _GBMEstimatorCore(
         self.dart_normalize_type = str(dart_normalize_type)
         self.dart_sample_type = str(dart_sample_type)
         self.dart_skip_drop = float(dart_skip_drop)
+        self.mvs_reg = _validate_mvs_reg(mvs_reg)
         self.tweedie_variance_power = float(tweedie_variance_power)
         self.poisson_max_delta_step = float(poisson_max_delta_step)
         self.quantile_alpha = float(quantile_alpha)
@@ -793,6 +810,7 @@ class _GBMEstimatorCore(
         dart_normalize_type: str = "tree",
         dart_sample_type: str = "uniform",
         dart_skip_drop: float = 0.5,
+        mvs_reg: float | None = None,
         tweedie_variance_power: float = 1.5,
         poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
@@ -870,6 +888,7 @@ class _GBMEstimatorCore(
         self.dart_normalize_type = dart_normalize_type
         self.dart_sample_type = dart_sample_type
         self.dart_skip_drop = dart_skip_drop
+        self.mvs_reg = mvs_reg
         self.tweedie_variance_power = tweedie_variance_power
         self.poisson_max_delta_step = poisson_max_delta_step
         self.quantile_alpha = quantile_alpha
@@ -966,6 +985,7 @@ class _GBMEstimatorCore(
             f"dart_normalize_type='{self.dart_normalize_type}', "
             f"dart_sample_type='{self.dart_sample_type}', "
             f"dart_skip_drop={self.dart_skip_drop}, "
+            f"mvs_reg={self.mvs_reg}, "
             f"poisson_max_delta_step={self.poisson_max_delta_step}, "
             f"quantile_alpha={self.quantile_alpha}, "
             f"n_jobs={self.n_jobs}, "
@@ -1048,6 +1068,7 @@ class _GBMEstimatorCore(
             "dart_normalize_type": self.dart_normalize_type,
             "dart_sample_type": self.dart_sample_type,
             "dart_skip_drop": self.dart_skip_drop,
+            "mvs_reg": self.mvs_reg,
             "tweedie_variance_power": self.tweedie_variance_power,
             "poisson_max_delta_step": self.poisson_max_delta_step,
             "quantile_alpha": self.quantile_alpha,
@@ -1129,6 +1150,7 @@ class _GBMEstimatorCore(
             "dart_normalize_type",
             "dart_sample_type",
             "dart_skip_drop",
+            "mvs_reg",
             "tweedie_variance_power",
             "poisson_max_delta_step",
             "quantile_alpha",
@@ -1710,6 +1732,8 @@ class _GBMEstimatorCore(
                     f"got {params['dart_skip_drop']!r}"
                 )
             self.dart_skip_drop = value
+        if "mvs_reg" in params:
+            self.mvs_reg = _validate_mvs_reg(params["mvs_reg"])
         if "tweedie_variance_power" in params:
             v = float(params["tweedie_variance_power"])
             self.tweedie_variance_power = v
@@ -2538,6 +2562,21 @@ class _GBMEstimatorCore(
                     f"but X has {feature_count} features"
                 )
 
+        if (
+            self.boosting_mode == "mvs"
+            and self.training_policy == "manual"
+            and self.row_subsample >= 1.0
+        ):
+            import warnings
+
+            warnings.warn(
+                "boosting_mode='mvs' has no effect when training_policy='manual' and "
+                "row_subsample=1.0; set row_subsample < 1.0 (or use training_policy='auto') "
+                "to enable Minimal Variance Sampling.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         # Validate sample_weight if provided.
         validated_sample_weights: list[float] | None = None
         if sample_weight is not None:
@@ -2931,6 +2970,9 @@ class _GBMEstimatorCore(
                     dart_skip_drop=(
                         self.dart_skip_drop if self.boosting_mode == "dart" else None
                     ),
+                    mvs_reg=(
+                        self.mvs_reg if self.boosting_mode == "mvs" else None
+                    ),
                     tweedie_variance_power=(
                         self.tweedie_variance_power
                         if self._objective_name() == "tweedie"
@@ -3102,6 +3144,9 @@ class _GBMEstimatorCore(
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
                 ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
@@ -3222,6 +3267,9 @@ class _GBMEstimatorCore(
                 ),
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
@@ -3768,6 +3816,9 @@ class _GBMEstimatorCore(
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
                 ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
@@ -3853,6 +3904,9 @@ class _GBMEstimatorCore(
                 ),
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power

@@ -398,6 +398,7 @@ class GBMRegressorContractTests(unittest.TestCase):
                         "dart_normalize_type": None,
                         "dart_sample_type": None,
                         "dart_skip_drop": None,
+                        "mvs_reg": None,
                         "tweedie_variance_power": None,
                         "poisson_max_delta_step": None,
                         "quantile_alpha": None,

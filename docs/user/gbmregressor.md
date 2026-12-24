@@ -128,7 +128,7 @@ one-dimensional inputs are rejected before native training.
 ## Boosting Mode
 
 - `boosting_mode: str = "standard"`
-  - Per-round sample-selection strategy.  Three values are accepted:
+  - Per-round sample-selection strategy.  Four values are accepted:
     - `"standard"` (default) — uniform row subsampling under
       `row_subsample`.  Byte-identical to v0.7.5.
     - `"goss"` — LightGBM-style **G**radient-based **O**ne-**S**ide
@@ -145,6 +145,22 @@ one-dimensional inputs are rejected before native training.
       dropped trees + the new tree so the prediction sum stays
       unbiased.  Reduces over-specialization of late trees; can
       improve generalization on noisy data.
+    - `"mvs"` — **M**inimal **V**ariance **S**ampling (CatBoost-style,
+      Ibragimov et al., NeurIPS 2019).  Importance-samples rows using
+      `row_subsample` and `p_i = min(1, sqrt(g_i^2 + reg) / t)`,
+      reweighting selected rows by `1 / p_i` so gradient sums stay
+      unbiased.  Requires an effective `row_subsample < 1.0`; under
+      `training_policy="manual"` with `row_subsample=1.0` (or on the
+      joint trainer with `row_subsample=1.0`), MVS is a no-op and
+      emits a `UserWarning`.  In cross-dataset benchmarks, MVS was
+      slightly worse than uniform subsampling at `row_subsample=0.8`
+      (~1.8% higher RMSE on 22 regression sets, ~1.4% higher log loss
+      on 24 classification sets) and roughly flat to slightly better at
+      aggressive subsampling (`0.5` and `0.2`).
+- `mvs_reg: float | None = None`
+  - Non-negative regularization term inside `sqrt(g_i^2 + reg)` when
+    `boosting_mode="mvs"`.  `None` uses the CatBoost adaptive default
+    (squared mean gradient magnitude per round).
 - `goss_top_rate: float = 0.2`
   - Top-by-gradient kept fraction when `boosting_mode="goss"`.  Must
     be in `(0, 1)`.

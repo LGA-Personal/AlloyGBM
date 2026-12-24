@@ -106,6 +106,8 @@ class _PersistenceMixin:
             self.categorical_encoding_folds = 0
         if not hasattr(self, "_ovr_target_encoding_"):
             self._ovr_target_encoding_ = None
+        if not hasattr(self, "mvs_reg"):
+            self.mvs_reg = None
         if not hasattr(self, "feature_bundling"):
             self.feature_bundling = "off"
         if not hasattr(self, "tail_bin_fraction"):
