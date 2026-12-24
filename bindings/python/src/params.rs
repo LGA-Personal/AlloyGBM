@@ -1,8 +1,8 @@
 use alloygbm_core::{
-    BoostingMode, DartNormalize, DartSampleType, DroConfig, DroMetric, FactorExposureMatrix,
-    FactorNeutralizationConfig, LeafModelKind, LeafSolverKind, LrSchedule, MorphConfig,
-    MulticlassHessian, MulticlassSketch, MulticlassStrategy, NeutralizationKind, TrainParams,
-    TreeGrowth,
+    BoostingMode, DartNormalize, DartSampleType, DroConfig, DroMetric, EraSplitConfig,
+    EraSplitMode, FactorExposureMatrix, FactorNeutralizationConfig, LeafModelKind, LeafSolverKind,
+    LrSchedule, MorphConfig, MulticlassHessian, MulticlassSketch, MulticlassStrategy,
+    NeutralizationKind, TrainParams, TreeGrowth,
 };
 use alloygbm_engine::{EngineError, TrainingPolicyMode};
 use alloygbm_shap::{BinningContext, ShapError};
@@ -210,6 +210,7 @@ pub(crate) fn build_train_params(
         quantized_grad_bits: None,
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
+        era_split_config: None,
     }
 }
 
@@ -224,6 +225,8 @@ pub(crate) fn build_train_params(
 ///   `dart_normalize_type`, `dart_sample_type`.  Fully supported by
 ///   the single-output trainer as of v0.9.0; multiclass softmax + DART
 ///   and DART + warm-start are still rejected (v0.10.x follow-ups).
+/// * `"mvs"` — Minimal Variance Sampling using `row_subsample` and
+///   optional `mvs_reg` (adaptive per-round estimate when `None`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_boosting_mode(
     boosting_mode: &str,
@@ -234,6 +237,7 @@ pub(crate) fn parse_boosting_mode(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
 ) -> PyResult<BoostingMode> {
     match boosting_mode {
         "standard" => Ok(alloygbm_core::BoostingMode::Standard),
@@ -288,8 +292,9 @@ pub(crate) fn parse_boosting_mode(
                 skip_drop,
             })
         }
+        "mvs" => Ok(alloygbm_core::BoostingMode::Mvs { reg: mvs_reg }),
         other => Err(PyValueError::new_err(format!(
-            "boosting_mode must be 'standard', 'goss', or 'dart', got {other:?}"
+            "boosting_mode must be 'standard', 'goss', 'dart', or 'mvs', got {other:?}"
         ))),
     }
 }
@@ -497,4 +502,25 @@ pub(crate) fn parse_morph_config_from_pydict(
         ));
     }
     Ok(cfg)
+}
+
+pub(crate) fn parse_era_split_config(
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+) -> PyResult<Option<EraSplitConfig>> {
+    let mode = EraSplitMode::parse(era_split_mode)
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    if mode == EraSplitMode::None {
+        return Ok(None);
+    }
+    Ok(Some(EraSplitConfig {
+        mode,
+        max_buckets: era_split_buckets,
+        min_active_eras: era_split_min_eras,
+        boltzmann_beta: era_split_beta,
+        directional_power: era_split_directional_power,
+    }))
 }

@@ -101,7 +101,7 @@ Boosting mode
 -------------
 
 - ``boosting_mode: str = "standard"`` -- per-round sample-selection
-  strategy.  Three values are accepted:
+  strategy.  Four values are accepted:
 
   - ``"standard"`` (default) -- uniform row subsampling under
     ``row_subsample``.  Byte-identical to v0.7.5 on every API
@@ -123,7 +123,25 @@ Boosting mode
     Reduces over-specialization of late trees; can improve
     generalization on noisy data.  Per-stump ``tree_weight: f32`` is
     persisted via a new ``DartTreeWeights`` artifact section.
+  - ``"mvs"`` -- **M**\ inimal **V**\ ariance **S**\ ampling
+    (CatBoost-style, Ibragimov et al., NeurIPS 2019).
+    Importance-samples rows using ``row_subsample`` and
+    ``p_i = min(1, sqrt(g_i^2 + reg) / t)``, reweighting selected
+    rows by ``1 / p_i`` so gradient sums remain unbiased.  Requires
+    an effective ``row_subsample < 1.0``; under
+    ``training_policy="manual"`` with ``row_subsample=1.0`` (or on
+    the joint trainer with ``row_subsample=1.0``), MVS is a no-op
+    and emits a ``UserWarning``.  In cross-dataset benchmarks, MVS
+    was slightly worse than uniform subsampling at
+    ``row_subsample=0.8`` (~1.8% higher RMSE on 22 regression sets,
+    ~1.4% higher log loss on 24 classification sets) and roughly
+    flat to slightly better at aggressive subsampling (``0.5`` and
+    ``0.2``).
 
+- ``mvs_reg: float | None = None`` -- non-negative regularization
+  term inside ``sqrt(g_i^2 + reg)`` when ``boosting_mode="mvs"``.
+  ``None`` uses the CatBoost adaptive default (squared mean
+  gradient magnitude per round).
 - ``goss_top_rate: float = 0.2`` -- top-by-gradient kept fraction
   when ``boosting_mode="goss"``.  Must be in ``(0, 1)``.
 - ``goss_other_rate: float = 0.1`` -- random-sample fraction from
@@ -307,6 +325,13 @@ Continuous-feature controls
 - ``quantile_sketch_max_rows: int | None = None`` -- optional positive row cap
   for deterministic sampled quantile-cut construction. ``None`` keeps exact
   full-column sorting.
+- ``tail_bin_fraction: float = 0.0`` -- fraction (in ``[0.0, 0.5]``) of the
+  data-bin budget allocated to the extreme lower and upper 2% tails under
+  ``continuous_binning_strategy="quantile"``. The tail mass is fixed at 2% per
+  side (this sets bin allocation, not tail row mass), keeping total bins within
+  ``continuous_binning_max_bins``. Can hurt accuracy when signal lives mostly
+  in the bulk (e.g., Student-t features with bulk signal); see
+  ``docs/benchmarks/tail_bin_fraction_v1.md``.
 - ``feature_bundling: str = "off"`` -- set to ``"exact"`` for deterministic,
   zero-conflict training-time bundling of sparse numeric features.
 
@@ -379,6 +404,42 @@ Categorical support
   optimal binary partition with O(1) bitset prediction. Features exceeding
   the threshold fall back to target encoding. Default 0 disables native
   splits.
+
+Era splitting
+-------------
+
+Opt-in split scoring across discrete eras (time periods or regimes) to prefer
+features whose effect stays consistent across eras rather than spiking in a
+single era.
+
+- ``era_split_mode: str = "none"`` -- ``"none"`` (default, byte-identical to
+  prior releases), ``"mean"``, ``"boltzmann"``, ``"directional"``, or
+  ``"directional_gain"``. In regime-shift benchmarks, ``"directional"``
+  improved unseen-era RMSE to ``0.932x`` ``"none"`` with auto policy
+  (``0.908x`` manual) on 4/4 seeds while staying neutral on no-shift panels;
+  ``"mean"`` hurt RMSE relative to ``"none"`` (``1.108x``).
+- ``era_split_buckets: int = 64`` -- maximum number of era buckets (``1`` to
+  ``256``). When there are more distinct eras than buckets, consecutive eras
+  are grouped chronologically into buckets for histogram accumulation.
+- ``era_split_min_eras: int = 2`` -- minimum number of active eras (eras with
+  rows on both sides of the split) required for era-based scoring.
+- ``era_split_beta: float = 0.0`` -- inverse temperature for
+  ``era_split_mode="boltzmann"``. At the default ``0.0`` every era gets the
+  same weight, so ``"boltzmann"`` scores splits exactly like ``"mean"``;
+  set it explicitly to change that. Negative values (for example ``-2.0``)
+  down-weight eras where a split gains the most, emphasizing
+  worst-case/consistent eras; positive values do the opposite.
+- ``era_split_directional_power: float = 1.0`` -- exponent applied to
+  directional agreement in ``era_split_mode="directional_gain"``.
+- ``eras`` (``fit(..., eras=...)``) -- optional 1D array of era labels
+  aligned with training rows. Falls back to ``time_index`` when omitted.
+
+Fitting with era splitting enabled is typically 3–9x slower because each node
+rebuilds per-era histograms without subtraction. Directional agreement is
+computed over active eras only (eras with rows on both sides of the split),
+matching Falcata's ``TrainEraSplit``, so deep nodes spanning only 2–3 eras
+can score ``1.0`` more easily than shallow nodes. Zero artifact format
+changes.
 
 DRO leaf solver
 ---------------

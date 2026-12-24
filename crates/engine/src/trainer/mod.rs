@@ -27,7 +27,7 @@ pub(crate) use policy::{
     split_selection_options_with_resolution_for_training,
 };
 pub(crate) use tree_build::{
-    LEAF_EPSILON, apply_single_categorical_target_encoding, build_tree_leaf_wise,
+    EraTreeContext, LEAF_EPSILON, apply_single_categorical_target_encoding, build_tree_leaf_wise,
     build_tree_level_wise, validate_iteration_controls,
 };
 #[cfg(test)]
@@ -65,6 +65,7 @@ pub struct Trainer {
     categorical_features: Vec<CategoricalFeatureInfo>,
     neutralization_skip_cols: Vec<usize>,
     fit_time_limit: Option<std::time::Duration>,
+    era_ids: Option<Vec<i64>>,
 }
 
 type MulticlassDartRoundBookkeeping = (Vec<Vec<usize>>, Vec<Vec<usize>>);
@@ -431,6 +432,33 @@ pub(crate) fn replay_multiclass_dart_tree_weights(
     Ok(weights)
 }
 
+/// Map raw integer era IDs to contiguous chronological bucket indices in `0..num_buckets`.
+pub(crate) fn build_era_buckets(
+    eras: &[i64],
+    max_buckets: usize,
+) -> EngineResult<(Vec<u8>, usize)> {
+    if eras.is_empty() {
+        return Err(EngineError::InvalidConfig(
+            "eras cannot be empty when era_split_mode is active".to_string(),
+        ));
+    }
+    let mut unique = eras.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let num_eras = unique.len();
+    let num_buckets = num_eras.min(max_buckets.clamp(1, 256));
+    let mut buckets = Vec::with_capacity(eras.len());
+    for &era in eras {
+        let era_idx = unique
+            .binary_search(&era)
+            .expect("era was sourced from unique sorted list");
+        let bucket = ((era_idx as u64 * num_buckets as u64) / num_eras as u64)
+            .min((num_buckets - 1) as u64) as u8;
+        buckets.push(bucket);
+    }
+    Ok((buckets, num_buckets))
+}
+
 impl Trainer {
     pub fn new(params: TrainParams) -> EngineResult<Self> {
         validate_train_params(&params)?;
@@ -439,6 +467,7 @@ impl Trainer {
             categorical_features: Vec::new(),
             neutralization_skip_cols: Vec::new(),
             fit_time_limit: None,
+            era_ids: None,
         })
     }
 
@@ -486,6 +515,41 @@ impl Trainer {
         }
         cols.sort_unstable();
         cols
+    }
+
+    /// Set explicit per-row era identifiers for era-aware split selection.
+    /// When omitted, `dataset.time_index` is used as a fallback.
+    pub fn with_era_ids(mut self, eras: Vec<i64>) -> Self {
+        self.era_ids = Some(eras);
+        self
+    }
+
+    fn resolve_era_buckets(
+        &self,
+        dataset: &TrainingDataset,
+    ) -> EngineResult<Option<(Vec<u8>, usize, alloygbm_core::EraSplitConfig)>> {
+        let Some(cfg) = self.params.era_split_config else {
+            return Ok(None);
+        };
+        if cfg.mode == alloygbm_core::EraSplitMode::None {
+            return Ok(None);
+        }
+        let eras = self
+            .era_ids
+            .as_deref()
+            .or(dataset.time_index.as_deref())
+            .ok_or_else(|| {
+                EngineError::InvalidConfig("era_split_mode requires eras or time_index".to_string())
+            })?;
+        if eras.len() != dataset.row_count() {
+            return Err(EngineError::InvalidConfig(format!(
+                "eras length {} does not match row_count {}",
+                eras.len(),
+                dataset.row_count()
+            )));
+        }
+        let (buckets, num_buckets) = build_era_buckets(eras, cfg.max_buckets)?;
+        Ok(Some((buckets, num_buckets, cfg)))
     }
 
     pub fn params(&self) -> &TrainParams {
@@ -1175,6 +1239,15 @@ impl Trainer {
         validate_training_dataset(dataset)?;
         validate_neutralization_fit_contract_for_support(&self.params, dataset, false)?;
         validate_warm_start_neutralization_contract(&self.params, warm_start.is_some(), dataset)?;
+        let era_state = self.resolve_era_buckets(dataset)?;
+        let era_tree_ctx =
+            era_state
+                .as_ref()
+                .map(|(buckets, num_buckets, config)| EraTreeContext {
+                    era_buckets: buckets.as_slice(),
+                    num_buckets: *num_buckets,
+                    config: *config,
+                });
         let vector_leaves =
             self.params.multiclass_strategy == alloygbm_core::MulticlassStrategy::VectorLeaves;
         if vector_leaves {
@@ -1604,6 +1677,35 @@ impl Trainer {
                 }
             }
 
+            let is_mvs = matches!(self.params.boosting_mode, BoostingMode::Mvs { .. });
+            // Under MVS, capture MorphBoost EMA stats and pre-reweight
+            // gradient diagnostics before in-place 1/p scaling mutates
+            // `class_gradient_buffers` (matching `joint/fit.rs`). Other
+            // boosting modes keep their existing order byte-for-byte.
+            let mut pre_mvs_class_diagnostics: Option<Vec<IterationDiagnostics>> = if is_mvs {
+                if let Some(ms) = morph_state.as_mut() {
+                    for (class_k, gradients) in class_gradient_buffers.iter().enumerate() {
+                        ms.update_ema_from_gradient_pairs(gradients, class_k);
+                    }
+                }
+                Some(
+                    class_gradient_buffers
+                        .iter()
+                        .enumerate()
+                        .map(|(class_k, gradients)| {
+                            IterationDiagnostics::from_gradient_snapshot(
+                                gradients,
+                                class_original_gradient_norms[class_k],
+                                0,
+                                0,
+                            )
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
             // Shared row sampling across all K classes. In GOSS mode this
             // amplifies the sampled-low rows in every class buffer.
             let RoundRowSelection {
@@ -1624,6 +1726,12 @@ impl Trainer {
                 effective_round as u64,
             )?;
             let sampled_row_count = root_row_indices.len();
+            if let Some(diags) = pre_mvs_class_diagnostics.as_mut() {
+                for diag in diags {
+                    diag.n_active_rows = sampled_row_count;
+                    diag.n_active_features = sampled_feature_count;
+                }
+            }
 
             // DART rewrites candidate predictions after dropout normalization,
             // so retain its full-copy lifecycle. Non-DART candidates remain
@@ -1641,9 +1749,11 @@ impl Trainer {
 
             // Morph EMA mutation remains class-ordered so serial and parallel
             // fits capture the same contexts.
-            for (class_k, gradients) in class_gradient_buffers.iter().enumerate() {
-                if let Some(ms) = morph_state.as_mut() {
-                    ms.update_ema_from_gradient_pairs(gradients, class_k);
+            if !is_mvs {
+                for (class_k, gradients) in class_gradient_buffers.iter().enumerate() {
+                    if let Some(ms) = morph_state.as_mut() {
+                        ms.update_ema_from_gradient_pairs(gradients, class_k);
+                    }
                 }
             }
 
@@ -1659,11 +1769,16 @@ impl Trainer {
                 |(class_k, candidate_predictions): (usize, &mut Vec<f32>)|
                  -> EngineResult<MulticlassTreeBuildOutcome> {
                     let gradients = &class_gradient_buffers[class_k];
-                    let diagnostics = IterationDiagnostics::from_gradient_snapshot(
-                        gradients,
-                        class_original_gradient_norms[class_k],
-                        sampled_row_count,
-                        sampled_feature_count,
+                    let diagnostics = pre_mvs_class_diagnostics.as_ref().map_or_else(
+                        || {
+                            IterationDiagnostics::from_gradient_snapshot(
+                                gradients,
+                                class_original_gradient_norms[class_k],
+                                sampled_row_count,
+                                sampled_feature_count,
+                            )
+                        },
+                        |diags| diags[class_k],
                     );
                     // Each class tree draws its own split noise.
                     let mut controls = controls;
@@ -1701,33 +1816,35 @@ impl Trainer {
                         &controls,
                                 candidate_predictions,
                         &self.params.feature_weights,
-                        &self.categorical_features,
-                        morph_tree_ctx,
+                                &self.categorical_features,
+                                morph_tree_ctx,
+                                era_tree_ctx,
                                 raw_feature_values,
-                        dataset.factor_exposures.as_ref(),
-                        // colsample_bynode is single-output-only in this PR;
-                        // the multiclass path stays unaffected regardless of
-                        // the configured rate (deferred parity follow-up).
-                        None,
+                                dataset.factor_exposures.as_ref(),
+                                // colsample_bynode is single-output-only in this PR;
+                                // the multiclass path stays unaffected regardless of
+                                // the configured rate (deferred parity follow-up).
+                                None,
                             )?
                         } else {
                             build_tree_level_wise(
-                        backend,
-                        binned_matrix,
+                                backend,
+                                binned_matrix,
                                 gradients,
-                        root_row_indices.clone(),
-                        effective_round,
-                        &feature_tiles,
-                        round_split_options,
-                        &self.params,
-                        &controls,
+                                root_row_indices.clone(),
+                                effective_round,
+                                &feature_tiles,
+                                round_split_options,
+                                &self.params,
+                                &controls,
                                 candidate_predictions,
-                        &self.params.feature_weights,
-                        &self.categorical_features,
-                        morph_tree_ctx,
+                                &self.params.feature_weights,
+                                &self.categorical_features,
+                                morph_tree_ctx,
+                                era_tree_ctx,
                                 raw_feature_values,
-                        dataset.factor_exposures.as_ref(),
-                        None,
+                                dataset.factor_exposures.as_ref(),
+                                None,
                             )?
                         };
 
@@ -1804,11 +1921,16 @@ impl Trainer {
                         .map(|(class_k, round_stumps)| {
                             Ok(MulticlassTreeBuildOutcome {
                                 class_index: class_k,
-                                diagnostics: IterationDiagnostics::from_gradient_snapshot(
-                                    &class_gradient_buffers[class_k],
-                                    class_original_gradient_norms[class_k],
-                                    sampled_row_count,
-                                    sampled_feature_count,
+                                diagnostics: pre_mvs_class_diagnostics.as_ref().map_or_else(
+                                    || {
+                                        IterationDiagnostics::from_gradient_snapshot(
+                                            &class_gradient_buffers[class_k],
+                                            class_original_gradient_norms[class_k],
+                                            sampled_row_count,
+                                            sampled_feature_count,
+                                        )
+                                    },
+                                    |diags| diags[class_k],
                                 ),
                                 round_stumps,
                             })
@@ -2686,6 +2808,15 @@ impl Trainer {
             prepare_pre_target_training_dataset(&self.params, dataset)?
         };
         let active_dataset = owned_dataset.as_ref().unwrap_or(dataset);
+        let era_state = self.resolve_era_buckets(active_dataset)?;
+        let era_tree_ctx =
+            era_state
+                .as_ref()
+                .map(|(buckets, num_buckets, config)| EraTreeContext {
+                    era_buckets: buckets.as_slice(),
+                    num_buckets: *num_buckets,
+                    config: *config,
+                });
         let fit_contract =
             self.evaluate_fit_contract_on_active_dataset(active_dataset, objective)?;
         let gradient_projector = if let Some(config) = gradient_neutralization_config(&self.params)
@@ -3128,6 +3259,25 @@ impl Trainer {
                 Some(lambda) if self.params.grn_form == GrnForm::PerRow => lambda,
                 _ => 0.0,
             };
+            let is_mvs = matches!(self.params.boosting_mode, BoostingMode::Mvs { .. });
+            // Under MVS, capture pre-reweight diagnostics and MorphBoost EMA
+            // before in-place 1/p scaling mutates `gradient_buffer` (matching
+            // `joint/fit.rs`). Other boosting modes keep their existing order
+            // byte-for-byte.
+            let pre_mvs_diagnostics = if is_mvs {
+                let diag = IterationDiagnostics::from_gradient_snapshot(
+                    &gradient_buffer,
+                    original_gradient_norm,
+                    0,
+                    0,
+                );
+                if let Some(ms) = morph_state.as_mut() {
+                    ms.update_ema_from_gradient_pairs(&gradient_buffer, 0);
+                }
+                Some(diag)
+            } else {
+                None
+            };
             let RoundRowSelection {
                 selected: root_row_indices,
                 excluded: excluded_row_indices,
@@ -3162,17 +3312,24 @@ impl Trainer {
             // round being committed, so we stay in lockstep with the other
             // per-round vecs (loss_per_completed_round, etc.).  Round-level
             // cost: a single linear pass over the gradient buffer.
-            let mut round_diagnostics = IterationDiagnostics::from_gradient_snapshot(
-                gradients,
-                original_gradient_norm,
-                sampled_row_count,
-                sampled_feature_count,
-            );
+            let mut round_diagnostics = match pre_mvs_diagnostics {
+                Some(mut diag) => {
+                    diag.n_active_rows = sampled_row_count;
+                    diag.n_active_features = sampled_feature_count;
+                    diag
+                }
+                None => IterationDiagnostics::from_gradient_snapshot(
+                    gradients,
+                    original_gradient_norm,
+                    sampled_row_count,
+                    sampled_feature_count,
+                ),
+            };
             round_diagnostics.grn_lambda = grn_lambda;
 
             // Update EMA stats from this round's gradients before tree-building so
             // morph split selection sees the latest mean/std.
-            if let Some(ms) = morph_state.as_mut() {
+            if !is_mvs && let Some(ms) = morph_state.as_mut() {
                 ms.update_ema_from_gradient_pairs(gradients, 0);
             }
 
@@ -3229,6 +3386,7 @@ impl Trainer {
                             &self.params.feature_weights,
                             &execution.categorical_features,
                             morph_tree_ctx,
+                            era_tree_ctx,
                             raw_fv,
                             active_dataset.factor_exposures.as_ref(),
                             colsample_bynode,
@@ -3248,6 +3406,7 @@ impl Trainer {
                             &self.params.feature_weights,
                             &execution.categorical_features,
                             morph_tree_ctx,
+                            era_tree_ctx,
                             raw_fv,
                             active_dataset.factor_exposures.as_ref(),
                             colsample_bynode,

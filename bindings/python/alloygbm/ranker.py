@@ -198,6 +198,7 @@ class GBMRanker(_GBMEstimatorCore):
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
@@ -269,6 +270,12 @@ class GBMRanker(_GBMEstimatorCore):
             ti_arr = np.asarray(time_index).ravel()
             sorted_time_index = ti_arr[sort_idx]
 
+        # Validate and sort eras to match if present.
+        sorted_eras = None
+        if eras is not None:
+            validated_eras = self._validate_eras(eras, len(y))
+            sorted_eras = np.asarray(validated_eras, dtype=np.int64)[sort_idx]
+
         # Sort categorical_feature_values to match if present.
         sorted_categorical_feature_values = categorical_feature_values
         if categorical_feature_values is not None:
@@ -329,6 +336,7 @@ class GBMRanker(_GBMEstimatorCore):
             categorical_feature_values=sorted_categorical_feature_values,
             categorical_feature_values_list=sorted_categorical_feature_values_list,
             time_index=sorted_time_index,
+            eras=sorted_eras,
             init_model=init_model,
             eval_metric=eval_metric,
             factor_exposures=sorted_factor_exposures,
@@ -372,6 +380,7 @@ class GBMRanker(_GBMEstimatorCore):
             f"continuous_binning_strategy='{self.continuous_binning_strategy}', "
             f"continuous_binning_max_bins={self.continuous_binning_max_bins}, "
             f"quantile_sketch_max_rows={self.quantile_sketch_max_rows}, "
+            f"tail_bin_fraction={self.tail_bin_fraction}, "
             f"feature_bundling='{self.feature_bundling}', "
             f"categorical_feature_index={self.categorical_feature_index}, "
             f"categorical_feature_indices={self.categorical_feature_indices}, "
@@ -411,6 +420,7 @@ class GBMRanker(_GBMEstimatorCore):
             f"dart_max_drop={self.dart_max_drop}, "
             f"dart_normalize_type='{self.dart_normalize_type}', "
             f"dart_sample_type='{self.dart_sample_type}', "
+            f"mvs_reg={self.mvs_reg}, "
             f"n_jobs={self.n_jobs}, "
             f"random_strength={self.random_strength}, "
             f"multiclass_strategy='{self.multiclass_strategy}', "
@@ -422,6 +432,11 @@ class GBMRanker(_GBMEstimatorCore):
             f"quantized_grad_bits={self.quantized_grad_bits}, "
             f"multiclass_sketch='{self.multiclass_sketch}', "
             f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
+            f"era_split_mode='{self.era_split_mode}', "
+            f"era_split_buckets={self.era_split_buckets}, "
+            f"era_split_min_eras={self.era_split_min_eras}, "
+            f"era_split_beta={self.era_split_beta}, "
+            f"era_split_directional_power={self.era_split_directional_power}, "
             f"categorical_encoding_folds={self.categorical_encoding_folds}"
             ")"
         )

@@ -102,6 +102,16 @@ class _PersistenceMixin:
             self.multiclass_sketch = "none"
         if not hasattr(self, "multiclass_sketch_dim"):
             self.multiclass_sketch_dim = 5
+        if not hasattr(self, "era_split_mode"):
+            self.era_split_mode = "none"
+        if not hasattr(self, "era_split_buckets"):
+            self.era_split_buckets = 64
+        if not hasattr(self, "era_split_min_eras"):
+            self.era_split_min_eras = 2
+        if not hasattr(self, "era_split_beta"):
+            self.era_split_beta = 0.0
+        if not hasattr(self, "era_split_directional_power"):
+            self.era_split_directional_power = 1.0
         if not hasattr(self, "categorical_encoding_folds"):
             # Models saved before out-of-fold encoding refit as they trained.
             self.categorical_encoding_folds = 0
@@ -111,8 +121,12 @@ class _PersistenceMixin:
             self.neutralization_per_era = False
         if not hasattr(self, "_fit_neutralization_per_era"):
             self._fit_neutralization_per_era = None
+        if not hasattr(self, "mvs_reg"):
+            self.mvs_reg = None
         if not hasattr(self, "feature_bundling"):
             self.feature_bundling = "off"
+        if not hasattr(self, "tail_bin_fraction"):
+            self.tail_bin_fraction = 0.0
         if self._is_fitted and not hasattr(self, "feature_bundling_diagnostics_"):
             self.feature_bundling_diagnostics_ = {
                 "active": False,

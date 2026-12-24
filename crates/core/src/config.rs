@@ -167,6 +167,72 @@ impl GrnForm {
     }
 }
 
+/// Era-aware split criterion (DeLise, arXiv:2309.14496).
+///
+/// Scores candidate splits across temporal/regime buckets ("eras") instead of
+/// only on pooled gradients, favoring splits that generalize across regimes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EraSplitMode {
+    /// Disabled (default): standard pooled split scoring.
+    #[default]
+    None,
+    /// Mean normalized per-era gain scaled back to node Hessian.
+    Mean,
+    /// Boltzmann-weighted normalized per-era gain (`beta < 0` penalizes single-era spikes).
+    Boltzmann,
+    /// Directional sign agreement fraction across active eras (tie-break by mean era gain).
+    Directional,
+    /// Mean era gain weighted by `agreement.powf(directional_power)`.
+    DirectionalGain,
+}
+
+impl EraSplitMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Mean => "mean",
+            Self::Boltzmann => "boltzmann",
+            Self::Directional => "directional",
+            Self::DirectionalGain => "directional_gain",
+        }
+    }
+
+    pub fn parse(value: &str) -> CoreResult<Self> {
+        match value {
+            "none" => Ok(Self::None),
+            "mean" => Ok(Self::Mean),
+            "boltzmann" => Ok(Self::Boltzmann),
+            "directional" => Ok(Self::Directional),
+            "directional_gain" => Ok(Self::DirectionalGain),
+            other => Err(CoreError::InvalidConfig(format!(
+                "era_split_mode must be 'none', 'mean', 'boltzmann', 'directional', or 'directional_gain' (got '{other}')"
+            ))),
+        }
+    }
+}
+
+/// Configuration for era-aware split selection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EraSplitConfig {
+    pub mode: EraSplitMode,
+    pub max_buckets: usize,
+    pub min_active_eras: usize,
+    pub boltzmann_beta: f32,
+    pub directional_power: f32,
+}
+
+impl Default for EraSplitConfig {
+    fn default() -> Self {
+        Self {
+            mode: EraSplitMode::None,
+            max_buckets: 64,
+            min_active_eras: 2,
+            boltzmann_beta: 0.0,
+            directional_power: 1.0,
+        }
+    }
+}
+
 /// DART tree-weight normalization policy.  Mirrors LightGBM/MART
 /// terminology — see `crates/engine/src/dart.rs` for how the policy
 /// affects per-round leaf-weight rescaling.
@@ -210,6 +276,11 @@ pub enum DartSampleType {
 ///   gradients, fit a new tree, then rescale per `normalize_type`.
 ///   Requires per-stump `tree_weight: f32` in the artifact (back-compat:
 ///   missing field defaults to 1.0).  See `crates/engine/src/dart.rs`.
+/// * `Mvs { reg }`: Minimal Variance Sampling (Ibragimov & Gusev, NeurIPS
+///   2019) — importance-sample rows with probability proportional to
+///   `sqrt(sum_k (g_{i,k}^2 + lambda * h_{i,k}^2))` under `row_subsample`,
+///   reweighting selected gradients/hessians by `1 / p` for unbiasedness.
+///   See `crates/engine/src/sampling.rs`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BoostingMode {
     Standard,
@@ -230,6 +301,11 @@ pub enum BoostingMode {
         /// reproduces always-drop behaviour.
         skip_drop: f32,
     },
+    Mvs {
+        /// Regularization constant `lambda` in `w_i = sqrt(sum_k (g_{i,k}^2 + lambda * h_{i,k}^2))`.
+        /// `None` uses the adaptive per-round estimate `max(sum(g^2) / max(sum(h^2), 1e-12), 1e-6)`.
+        reg: Option<f32>,
+    },
 }
 
 impl BoostingMode {
@@ -241,6 +317,7 @@ impl BoostingMode {
             Self::Standard => "standard",
             Self::Goss { .. } => "goss",
             Self::Dart { .. } => "dart",
+            Self::Mvs { .. } => "mvs",
         }
     }
 }
@@ -400,6 +477,9 @@ pub struct TrainParams {
     /// Sketch width (columns that score splits). Must be at least 1 when a
     /// sketch is set; a width of K or more scores on all K classes.
     pub multiclass_sketch_dim: usize,
+    /// Optional era-aware split selection config (DeLise, arXiv:2309.14496).
+    /// `None` (default) uses standard pooled split scoring.
+    pub era_split_config: Option<EraSplitConfig>,
 }
 
 impl Default for TrainParams {
@@ -446,6 +526,7 @@ impl Default for TrainParams {
             quantized_grad_bits: None,
             multiclass_sketch: MulticlassSketch::None,
             multiclass_sketch_dim: 5,
+            era_split_config: None,
         }
     }
 }

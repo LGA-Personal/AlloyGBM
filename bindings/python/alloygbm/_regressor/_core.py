@@ -161,6 +161,21 @@ def _validate_grn_strength(value: object) -> float:
     return strength
 
 
+def _validate_mvs_reg(value: object) -> float | None:
+    if value is None:
+        return None
+    message = "mvs_reg must be None or a finite float >= 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        reg = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(reg) or reg < 0.0:
+        raise ValueError(message)
+    return reg
+
+
 def _validate_grn_form(value: object) -> str:
     if value not in _GRN_FORMS:
         raise ValueError(f"grn_form must be one of {_GRN_FORMS}, got {value!r}")
@@ -217,6 +232,63 @@ def _validate_quantized_grad_bits(value: object) -> int:
     return bits
 
 
+_ERA_SPLIT_MODES = ("none", "mean", "boltzmann", "directional", "directional_gain")
+
+
+def _validate_era_split_mode(value: object) -> str:
+    if not isinstance(value, str) or value not in _ERA_SPLIT_MODES:
+        raise ValueError(
+            f"era_split_mode must be one of {_ERA_SPLIT_MODES}, got {value!r}"
+        )
+    return value
+
+
+def _validate_era_split_buckets(value: object) -> int:
+    message = "era_split_buckets must be an integer in [1, 256]"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise ValueError(message)
+    buckets = int(value)
+    if not 1 <= buckets <= 256:
+        raise ValueError(message)
+    return buckets
+
+
+def _validate_era_split_min_eras(value: object) -> int:
+    message = "era_split_min_eras must be an integer >= 1"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise ValueError(message)
+    min_eras = int(value)
+    if min_eras < 1:
+        raise ValueError(message)
+    return min_eras
+
+
+def _validate_era_split_beta(value: object) -> float:
+    message = "era_split_beta must be a finite float"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        beta = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(beta):
+        raise ValueError(message)
+    return beta
+
+
+def _validate_era_split_directional_power(value: object) -> float:
+    message = "era_split_directional_power must be a finite float > 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        power = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(power) or power <= 0.0:
+        raise ValueError(message)
+    return power
+
+
 def _validate_n_jobs(value: object) -> int | None:
     if value is None:
         return None
@@ -238,6 +310,20 @@ def _validate_pl_split_candidates(value: object) -> int:
         raise ValueError(
             "pl_split_candidates must be an integer between 0 and 4294967295"
         )
+    return normalized
+
+
+def _validate_tail_bin_fraction(value: object) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("tail_bin_fraction must be a finite float in [0.0, 0.5]")
+    try:
+        normalized = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "tail_bin_fraction must be a finite float in [0.0, 0.5]"
+        ) from exc
+    if not math.isfinite(normalized) or not (0.0 <= normalized <= 0.5):
+        raise ValueError("tail_bin_fraction must be a finite float in [0.0, 0.5]")
     return normalized
 
 
@@ -271,6 +357,7 @@ class _GBMEstimatorCore(
         continuous_binning_strategy: str = "quantile",
         continuous_binning_max_bins: int = 256,
         quantile_sketch_max_rows: int | None = None,
+        tail_bin_fraction: float = 0.0,
         feature_bundling: str = "off",
         categorical_feature_index: int | None = None,
         categorical_feature_indices: list[int] | None = None,
@@ -314,6 +401,7 @@ class _GBMEstimatorCore(
         dart_normalize_type: str = "tree",
         dart_sample_type: str = "uniform",
         dart_skip_drop: float = 0.5,
+        mvs_reg: float | None = None,
         tweedie_variance_power: float = 1.5,
         poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
@@ -328,6 +416,11 @@ class _GBMEstimatorCore(
         quantized_grad_bits: int = 4,
         multiclass_sketch: str = "none",
         multiclass_sketch_dim: int = 5,
+        era_split_mode: str = "none",
+        era_split_buckets: int = 64,
+        era_split_min_eras: int = 2,
+        era_split_beta: float = 0.0,
+        era_split_directional_power: float = 1.0,
         categorical_encoding_folds: int = 5,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
@@ -401,6 +494,7 @@ class _GBMEstimatorCore(
         )
         if sketch_max_rows is not None and sketch_max_rows <= 0:
             raise ValueError("quantile_sketch_max_rows must be greater than 0 when set")
+        normalized_tail_bin_fraction = _validate_tail_bin_fraction(tail_bin_fraction)
         if feature_bundling not in {"off", "exact"}:
             raise ValueError("feature_bundling must be 'off' or 'exact'")
         if monotone_constraints is not None:
@@ -651,6 +745,7 @@ class _GBMEstimatorCore(
         self.continuous_binning_strategy = str(continuous_binning_strategy)
         self.continuous_binning_max_bins = max_bins
         self.quantile_sketch_max_rows = sketch_max_rows
+        self.tail_bin_fraction = normalized_tail_bin_fraction
         self.feature_bundling = str(feature_bundling)
         self.categorical_feature_index = (
             int(categorical_feature_index)
@@ -714,6 +809,7 @@ class _GBMEstimatorCore(
         self.dart_normalize_type = str(dart_normalize_type)
         self.dart_sample_type = str(dart_sample_type)
         self.dart_skip_drop = float(dart_skip_drop)
+        self.mvs_reg = _validate_mvs_reg(mvs_reg)
         self.tweedie_variance_power = float(tweedie_variance_power)
         self.poisson_max_delta_step = float(poisson_max_delta_step)
         self.quantile_alpha = float(quantile_alpha)
@@ -728,6 +824,13 @@ class _GBMEstimatorCore(
         self.quantized_grad_bits = _validate_quantized_grad_bits(quantized_grad_bits)
         self.multiclass_sketch = _validate_multiclass_sketch(multiclass_sketch)
         self.multiclass_sketch_dim = _validate_multiclass_sketch_dim(multiclass_sketch_dim)
+        self.era_split_mode = _validate_era_split_mode(era_split_mode)
+        self.era_split_buckets = _validate_era_split_buckets(era_split_buckets)
+        self.era_split_min_eras = _validate_era_split_min_eras(era_split_min_eras)
+        self.era_split_beta = _validate_era_split_beta(era_split_beta)
+        self.era_split_directional_power = _validate_era_split_directional_power(
+            era_split_directional_power
+        )
         self.categorical_encoding_folds = _validate_categorical_encoding_folds(
             categorical_encoding_folds
         )
@@ -770,6 +873,7 @@ class _GBMEstimatorCore(
         continuous_binning_strategy: str = "quantile",
         continuous_binning_max_bins: int = 256,
         quantile_sketch_max_rows: int | None = None,
+        tail_bin_fraction: float = 0.0,
         feature_bundling: str = "off",
         categorical_feature_index: int | None = None,
         categorical_feature_indices: list[int] | None = None,
@@ -813,6 +917,7 @@ class _GBMEstimatorCore(
         dart_normalize_type: str = "tree",
         dart_sample_type: str = "uniform",
         dart_skip_drop: float = 0.5,
+        mvs_reg: float | None = None,
         tweedie_variance_power: float = 1.5,
         poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
@@ -827,6 +932,11 @@ class _GBMEstimatorCore(
         quantized_grad_bits: int = 4,
         multiclass_sketch: str = "none",
         multiclass_sketch_dim: int = 5,
+        era_split_mode: str = "none",
+        era_split_buckets: int = 64,
+        era_split_min_eras: int = 2,
+        era_split_beta: float = 0.0,
+        era_split_directional_power: float = 1.0,
         categorical_encoding_folds: int = 5,
     ) -> None:
         self.learning_rate = learning_rate
@@ -847,6 +957,7 @@ class _GBMEstimatorCore(
         self.continuous_binning_strategy = continuous_binning_strategy
         self.continuous_binning_max_bins = continuous_binning_max_bins
         self.quantile_sketch_max_rows = quantile_sketch_max_rows
+        self.tail_bin_fraction = tail_bin_fraction
         self.feature_bundling = feature_bundling
         self.categorical_feature_index = categorical_feature_index
         self.categorical_feature_indices = categorical_feature_indices
@@ -890,6 +1001,7 @@ class _GBMEstimatorCore(
         self.dart_normalize_type = dart_normalize_type
         self.dart_sample_type = dart_sample_type
         self.dart_skip_drop = dart_skip_drop
+        self.mvs_reg = mvs_reg
         self.tweedie_variance_power = tweedie_variance_power
         self.poisson_max_delta_step = poisson_max_delta_step
         self.quantile_alpha = quantile_alpha
@@ -904,6 +1016,11 @@ class _GBMEstimatorCore(
         self.quantized_grad_bits = quantized_grad_bits
         self.multiclass_sketch = multiclass_sketch
         self.multiclass_sketch_dim = multiclass_sketch_dim
+        self.era_split_mode = era_split_mode
+        self.era_split_buckets = era_split_buckets
+        self.era_split_min_eras = era_split_min_eras
+        self.era_split_beta = era_split_beta
+        self.era_split_directional_power = era_split_directional_power
         self.categorical_encoding_folds = categorical_encoding_folds
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
@@ -944,6 +1061,7 @@ class _GBMEstimatorCore(
             f"continuous_binning_strategy='{self.continuous_binning_strategy}', "
             f"continuous_binning_max_bins={self.continuous_binning_max_bins}, "
             f"quantile_sketch_max_rows={self.quantile_sketch_max_rows}, "
+            f"tail_bin_fraction={self.tail_bin_fraction}, "
             f"feature_bundling='{self.feature_bundling}', "
             f"categorical_feature_index={self.categorical_feature_index}, "
             f"categorical_feature_indices={self.categorical_feature_indices}, "
@@ -987,6 +1105,7 @@ class _GBMEstimatorCore(
             f"dart_normalize_type='{self.dart_normalize_type}', "
             f"dart_sample_type='{self.dart_sample_type}', "
             f"dart_skip_drop={self.dart_skip_drop}, "
+            f"mvs_reg={self.mvs_reg}, "
             f"poisson_max_delta_step={self.poisson_max_delta_step}, "
             f"quantile_alpha={self.quantile_alpha}, "
             f"n_jobs={self.n_jobs}, "
@@ -1000,6 +1119,11 @@ class _GBMEstimatorCore(
             f"quantized_grad_bits={self.quantized_grad_bits}, "
             f"multiclass_sketch='{self.multiclass_sketch}', "
             f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
+            f"era_split_mode='{self.era_split_mode}', "
+            f"era_split_buckets={self.era_split_buckets}, "
+            f"era_split_min_eras={self.era_split_min_eras}, "
+            f"era_split_beta={self.era_split_beta}, "
+            f"era_split_directional_power={self.era_split_directional_power}, "
             f"categorical_encoding_folds={self.categorical_encoding_folds}"
             ")"
         )
@@ -1026,6 +1150,7 @@ class _GBMEstimatorCore(
             "continuous_binning_strategy": self.continuous_binning_strategy,
             "continuous_binning_max_bins": self.continuous_binning_max_bins,
             "quantile_sketch_max_rows": self.quantile_sketch_max_rows,
+            "tail_bin_fraction": self.tail_bin_fraction,
             "feature_bundling": self.feature_bundling,
             "categorical_feature_index": self.categorical_feature_index,
             "categorical_feature_indices": self.categorical_feature_indices,
@@ -1069,6 +1194,7 @@ class _GBMEstimatorCore(
             "dart_normalize_type": self.dart_normalize_type,
             "dart_sample_type": self.dart_sample_type,
             "dart_skip_drop": self.dart_skip_drop,
+            "mvs_reg": self.mvs_reg,
             "tweedie_variance_power": self.tweedie_variance_power,
             "poisson_max_delta_step": self.poisson_max_delta_step,
             "quantile_alpha": self.quantile_alpha,
@@ -1083,6 +1209,11 @@ class _GBMEstimatorCore(
             "quantized_grad_bits": self.quantized_grad_bits,
             "multiclass_sketch": self.multiclass_sketch,
             "multiclass_sketch_dim": self.multiclass_sketch_dim,
+            "era_split_mode": self.era_split_mode,
+            "era_split_buckets": self.era_split_buckets,
+            "era_split_min_eras": self.era_split_min_eras,
+            "era_split_beta": self.era_split_beta,
+            "era_split_directional_power": self.era_split_directional_power,
             "categorical_encoding_folds": self.categorical_encoding_folds,
         }
 
@@ -1107,6 +1238,7 @@ class _GBMEstimatorCore(
             "continuous_binning_strategy",
             "continuous_binning_max_bins",
             "quantile_sketch_max_rows",
+            "tail_bin_fraction",
             "feature_bundling",
             "categorical_feature_index",
             "categorical_feature_indices",
@@ -1150,6 +1282,7 @@ class _GBMEstimatorCore(
             "dart_normalize_type",
             "dart_sample_type",
             "dart_skip_drop",
+            "mvs_reg",
             "tweedie_variance_power",
             "poisson_max_delta_step",
             "quantile_alpha",
@@ -1164,6 +1297,11 @@ class _GBMEstimatorCore(
             "quantized_grad_bits",
             "multiclass_sketch",
             "multiclass_sketch_dim",
+            "era_split_mode",
+            "era_split_buckets",
+            "era_split_min_eras",
+            "era_split_beta",
+            "era_split_directional_power",
             "categorical_encoding_folds",
         }
         unknown = sorted(set(params) - allowed)
@@ -1277,6 +1415,22 @@ class _GBMEstimatorCore(
         if "multiclass_sketch_dim" in params:
             self.multiclass_sketch_dim = _validate_multiclass_sketch_dim(
                 params["multiclass_sketch_dim"]
+            )
+        if "era_split_mode" in params:
+            self.era_split_mode = _validate_era_split_mode(params["era_split_mode"])
+        if "era_split_buckets" in params:
+            self.era_split_buckets = _validate_era_split_buckets(
+                params["era_split_buckets"]
+            )
+        if "era_split_min_eras" in params:
+            self.era_split_min_eras = _validate_era_split_min_eras(
+                params["era_split_min_eras"]
+            )
+        if "era_split_beta" in params:
+            self.era_split_beta = _validate_era_split_beta(params["era_split_beta"])
+        if "era_split_directional_power" in params:
+            self.era_split_directional_power = _validate_era_split_directional_power(
+                params["era_split_directional_power"]
             )
         if "categorical_encoding_folds" in params:
             self.categorical_encoding_folds = _validate_categorical_encoding_folds(
@@ -1393,6 +1547,12 @@ class _GBMEstimatorCore(
             if sketch_max_rows != self.quantile_sketch_max_rows and self._is_fitted:
                 self._reset_fitted_state()
             self.quantile_sketch_max_rows = sketch_max_rows
+
+        if "tail_bin_fraction" in params:
+            tail_bin_fraction = _validate_tail_bin_fraction(params["tail_bin_fraction"])
+            if tail_bin_fraction != self.tail_bin_fraction and self._is_fitted:
+                self._reset_fitted_state()
+            self.tail_bin_fraction = tail_bin_fraction
 
         if "feature_bundling" in params:
             feature_bundling = str(params["feature_bundling"])
@@ -1717,6 +1877,8 @@ class _GBMEstimatorCore(
                     f"got {params['dart_skip_drop']!r}"
                 )
             self.dart_skip_drop = value
+        if "mvs_reg" in params:
+            self.mvs_reg = _validate_mvs_reg(params["mvs_reg"])
         if "tweedie_variance_power" in params:
             v = float(params["tweedie_variance_power"])
             self.tweedie_variance_power = v
@@ -1801,7 +1963,13 @@ class _GBMEstimatorCore(
             "continuous_binning_strategy",
             "continuous_binning_max_bins",
             "quantile_sketch_max_rows",
+            "tail_bin_fraction",
             "feature_bundling",
+            "era_split_mode",
+            "era_split_buckets",
+            "era_split_min_eras",
+            "era_split_beta",
+            "era_split_directional_power",
         }
         for full_name, value in params.items():
             name, delimiter, nested_name = full_name.partition("__")
@@ -1817,7 +1985,7 @@ class _GBMEstimatorCore(
                 if (
                     self._is_fitted
                     and name in fitted_sensitive_params
-                    and getattr(self, name) is not value
+                    and getattr(self, name) != value
                 ):
                     invalidate_fitted_state = True
                 setattr(self, name, value)
@@ -1850,6 +2018,7 @@ class _GBMEstimatorCore(
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
@@ -1875,6 +2044,7 @@ class _GBMEstimatorCore(
                     categorical_feature_values=categorical_feature_values,
                     categorical_feature_values_list=categorical_feature_values_list,
                     time_index=time_index,
+                    eras=eras,
                     init_model=init_model,
                     eval_metric=eval_metric,
                     factor_exposures=factor_exposures
@@ -1897,6 +2067,7 @@ class _GBMEstimatorCore(
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
@@ -1940,6 +2111,7 @@ class _GBMEstimatorCore(
             "categorical_feature_values": categorical_feature_values,
             "categorical_feature_values_list": categorical_feature_values_list,
             "time_index": time_index,
+            "eras": eras,
             "init_model": init_model,
             "eval_metric": eval_metric,
             "factor_exposures": factor_exposures,
@@ -1952,7 +2124,19 @@ class _GBMEstimatorCore(
         mode = self._auto_rounds_mode(targets, fit_kwargs)
         if mode == _auto_rounds.MODE_HOLDOUT:
             self._check_holdout_inputs(X, targets, fit_kwargs)
-            split = self._auto_rounds_split(targets, group, time_index)
+            validated_holdout_eras = (
+                self._validate_eras(eras, len(targets)) if eras is not None else None
+            )
+            holdout_time_index = (
+                time_index
+                if time_index is not None
+                else (
+                    validated_holdout_eras
+                    if self.era_split_mode != "none"
+                    else None
+                )
+            )
+            split = self._auto_rounds_split(targets, group, holdout_time_index)
             if split is not None and not self._split_has_weight_on_both_sides(
                 sample_weight, split
             ):
@@ -2181,6 +2365,7 @@ class _GBMEstimatorCore(
             or self.neutralization == "split_penalty"
             or self.interaction_constraints
             or (self.max_cat_threshold > 0 and self.categorical_feature_indices)
+            or self.era_split_mode != "none"
         )
         if not supported:
             return "per_class_trees"
@@ -2221,6 +2406,54 @@ class _GBMEstimatorCore(
                 )
             kwargs["quantized_grad_bits"] = int(self.quantized_grad_bits)
         return kwargs
+
+    def _era_split_kwargs(
+        self,
+        validated_eras: list[int] | None,
+        validated_time_index: list[int] | None,
+    ) -> dict:
+        """Native kwargs for opt-in Era Splitting / Directional Era Splitting.
+
+        Returns an empty dict when ``era_split_mode == "none"`` so default fits
+        keep calling the native bridge identically.
+        """
+        if self.era_split_mode == "none":
+            return {}
+        if self.leaf_model == "linear":
+            raise ValueError(
+                "era_split_mode is not supported with leaf_model='linear'"
+            )
+        if self.training_mode == "morph":
+            raise ValueError(
+                "era_split_mode is not supported with training_mode='morph'"
+            )
+        if self.neutralization == "split_penalty" and float(self.factor_penalty) > 0.0:
+            raise ValueError(
+                "era_split_mode is not supported with neutralization='split_penalty' and factor_penalty > 0"
+            )
+        if self.quantized_grad:
+            raise ValueError(
+                "era_split_mode is not supported with quantized gradients"
+            )
+        if self.leaf_solver == "dro" and float(self.dro_radius) > 0.0:
+            raise ValueError(
+                "era_split_mode is not supported with leaf_solver='dro' and dro_radius > 0"
+            )
+        effective_eras = (
+            validated_eras if validated_eras is not None else validated_time_index
+        )
+        if effective_eras is None:
+            raise ValueError(
+                "era_split_mode requires 'eras' or 'time_index' to be provided in fit()"
+            )
+        return {
+            "era_split_mode": self.era_split_mode,
+            "era_split_buckets": int(self.era_split_buckets),
+            "era_split_min_eras": int(self.era_split_min_eras),
+            "era_split_beta": float(self.era_split_beta),
+            "era_split_directional_power": float(self.era_split_directional_power),
+            "eras": effective_eras,
+        }
 
     def _resolved_learning_rate(self, mode: str, init_model: object | None) -> float:
         if self.learning_rate != _auto_rounds.AUTO:
@@ -2287,6 +2520,8 @@ class _GBMEstimatorCore(
             holdout_kwargs["eval_group"] = take(fit_kwargs["group"], valid_idx)
         if fit_kwargs["time_index"] is not None:
             holdout_kwargs["time_index"] = take(fit_kwargs["time_index"], train_idx)
+        if fit_kwargs["eras"] is not None:
+            holdout_kwargs["eras"] = take(fit_kwargs["eras"], train_idx)
         if fit_kwargs["categorical_feature_values"] is not None:
             holdout_kwargs["categorical_feature_values"] = take(
                 fit_kwargs["categorical_feature_values"], train_idx
@@ -2351,7 +2586,12 @@ class _GBMEstimatorCore(
             "refit_rounds": rounds,
             "holdout_fit_seconds": holdout_seconds,
             "holdout_split": (
-                "latest_periods" if fit_kwargs["time_index"] is not None else "random"
+                "latest_periods"
+                if (
+                    fit_kwargs["time_index"] is not None
+                    or (self.era_split_mode != "none" and fit_kwargs["eras"] is not None)
+                )
+                else "random"
             ),
         }
         return self
@@ -2370,6 +2610,7 @@ class _GBMEstimatorCore(
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
@@ -2553,6 +2794,21 @@ class _GBMEstimatorCore(
                     f"but X has {feature_count} features"
                 )
 
+        if (
+            self.boosting_mode == "mvs"
+            and self.training_policy == "manual"
+            and self.row_subsample >= 1.0
+        ):
+            import warnings
+
+            warnings.warn(
+                "boosting_mode='mvs' has no effect when training_policy='manual' and "
+                "row_subsample=1.0; set row_subsample < 1.0 (or use training_policy='auto') "
+                "to enable Minimal Variance Sampling.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         # Validate sample_weight if provided.
         validated_sample_weights: list[float] | None = None
         if sample_weight is not None:
@@ -2580,6 +2836,7 @@ class _GBMEstimatorCore(
                     y = targets
                     group = self._repeat_arraylike_rows(group, repeats)
                     time_index = self._repeat_arraylike_rows(time_index, repeats)
+                    eras = self._repeat_arraylike_rows(eras, repeats)
                     factor_exposures = self._repeat_arraylike_rows(
                         factor_exposures, repeats
                     )
@@ -2667,6 +2924,10 @@ class _GBMEstimatorCore(
         validated_time_index = (
             self._validate_time_index(time_index, row_count) if time_index is not None else None
         )
+        validated_eras = (
+            self._validate_eras(eras, row_count) if eras is not None else None
+        )
+        era_split_kwargs = self._era_split_kwargs(validated_eras, validated_time_index)
 
         validation_X: object | None = None
         validation_targets: list[float] | None = None
@@ -2895,6 +3156,7 @@ class _GBMEstimatorCore(
                     continuous_binning_strategy=self.continuous_binning_strategy,
                     continuous_binning_max_bins=self.continuous_binning_max_bins,
                     quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                    tail_bin_fraction=self.tail_bin_fraction,
                     feature_bundling=self.feature_bundling,
                     objective=self._objective_name(),
                     monotone_constraints=self._resolve_monotone_constraints(feature_count),
@@ -2955,6 +3217,9 @@ class _GBMEstimatorCore(
                     dart_skip_drop=(
                         self.dart_skip_drop if self.boosting_mode == "dart" else None
                     ),
+                    mvs_reg=(
+                        self.mvs_reg if self.boosting_mode == "mvs" else None
+                    ),
                     tweedie_variance_power=(
                         self.tweedie_variance_power
                         if self._objective_name() == "tweedie"
@@ -2976,6 +3241,7 @@ class _GBMEstimatorCore(
                     **self._split_noise_kwargs(),
                     **self._multiclass_strategy_kwargs(),
                     **self._leaf_math_kwargs(),
+                    **era_split_kwargs,
                     **ranking_sigma_kwargs,
                 )
                 return self._finalize_training_result(
@@ -3068,6 +3334,7 @@ class _GBMEstimatorCore(
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
                 quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
                 feature_bundling=self.feature_bundling,
                 objective=self._objective_name(),
                 monotone_constraints=self._resolve_monotone_constraints(feature_count),
@@ -3126,6 +3393,9 @@ class _GBMEstimatorCore(
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
                 ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
@@ -3147,6 +3417,7 @@ class _GBMEstimatorCore(
                 **self._split_noise_kwargs(),
                 **self._multiclass_strategy_kwargs(),
                 **self._leaf_math_kwargs(),
+                **era_split_kwargs,
                 **ranking_sigma_kwargs,
             )
         else:
@@ -3189,6 +3460,7 @@ class _GBMEstimatorCore(
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
                 quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
                 feature_bundling=self.feature_bundling,
                 objective=self._objective_name(),
                 monotone_constraints=self._resolve_monotone_constraints(feature_count),
@@ -3247,6 +3519,9 @@ class _GBMEstimatorCore(
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
                 ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
@@ -3268,6 +3543,7 @@ class _GBMEstimatorCore(
                 **self._split_noise_kwargs(),
                 **self._multiclass_strategy_kwargs(),
                 **self._leaf_math_kwargs(),
+                **era_split_kwargs,
                 **ranking_sigma_kwargs,
             )
 
@@ -3503,6 +3779,11 @@ class _GBMEstimatorCore(
                 "glm_hessian, grn_strength and quantized_grad require a native alloygbm build "
                 "with training summary support"
             )
+        if self.era_split_mode != "none":
+            raise RuntimeError(
+                "era_split_mode requires a native alloygbm build "
+                "with training summary support"
+            )
         if eval_set is not None:
             raise RuntimeError(
                 "eval_set requires a native alloygbm build with training summary support"
@@ -3592,7 +3873,9 @@ class _GBMEstimatorCore(
                         quantile_cuts = init_continuous_feature_quantile_cuts
                     else:
                         quantile_cuts = self._derive_continuous_feature_quantile_cuts(
-                            rows, self.continuous_binning_max_bins
+                            rows,
+                            self.continuous_binning_max_bins,
+                            tail_bin_fraction=self.tail_bin_fraction,
                         )
                     self._continuous_feature_quantile_cuts = quantile_cuts
                     self._continuous_feature_sorted_values = None
@@ -3704,6 +3987,7 @@ class _GBMEstimatorCore(
                             row_count,
                             dense_feature_count,
                             self.continuous_binning_max_bins,
+                            tail_bin_fraction=self.tail_bin_fraction,
                         )
                     self._continuous_feature_quantile_cuts = quantile_cuts
                     self._continuous_feature_sorted_values = None
@@ -3748,6 +4032,7 @@ class _GBMEstimatorCore(
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
                 quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
                 objective=self._objective_name(),
                 leaf_model=self.leaf_model,
                 pl_split_candidates=self.pl_split_candidates,
@@ -3788,6 +4073,9 @@ class _GBMEstimatorCore(
                 ),
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
@@ -3834,6 +4122,7 @@ class _GBMEstimatorCore(
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
                 quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
                 objective=self._objective_name(),
                 leaf_model=self.leaf_model,
                 pl_split_candidates=self.pl_split_candidates,
@@ -3874,6 +4163,9 @@ class _GBMEstimatorCore(
                 ),
                 dart_skip_drop=(
                     self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power

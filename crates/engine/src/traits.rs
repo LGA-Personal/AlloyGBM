@@ -6,8 +6,8 @@ use alloygbm_core::{
 use crate::error::{EngineError, EngineResult};
 use crate::quantized_grad::QuantizedGradients;
 use crate::split_options::{
-    CategoricalFeatureInfo, FactorSplitContext, LinearContext, MorphContext, PreparedLinearSplit,
-    SplitNoise, SplitSelectionOptions, SplitShortlist,
+    CategoricalFeatureInfo, EraSplitContext, FactorSplitContext, LinearContext, MorphContext,
+    PreparedLinearSplit, SplitNoise, SplitSelectionOptions, SplitShortlist,
 };
 use crate::types::ObjectiveFamily;
 
@@ -171,6 +171,21 @@ pub trait BackendOps: Sync {
             categorical_features,
             morph,
         )
+    }
+    /// Era-aware split selection (DeLise, arXiv:2309.14496).
+    #[allow(clippy::too_many_arguments)]
+    fn best_split_era(
+        &self,
+        _histograms: &HistogramBundle,
+        _options: SplitSelectionOptions,
+        _feature_weights: &[f32],
+        _categorical_features: &[CategoricalFeatureInfo],
+        _era_context: &EraSplitContext<'_>,
+        _noise: Option<SplitNoise>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        Err(EngineError::NotImplemented(
+            "best_split_era not implemented for this backend".to_string(),
+        ))
     }
     fn apply_split(
         &self,

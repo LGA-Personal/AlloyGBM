@@ -30,7 +30,11 @@ from .ranker import (
     DEFAULT_LAMBDARANK_TRUNCATION_LEVEL,
     GBMRanker,
 )
-from ._regressor._core import _validate_n_jobs
+from ._regressor._core import (
+    _validate_mvs_reg,
+    _validate_n_jobs,
+    _validate_tail_bin_fraction,
+)
 from ._regressor._quantization import _QuantizationMixin
 from ._regressor._shap import _ShapMixin
 
@@ -154,6 +158,10 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
                     "quantile_sketch_max_rows must be greater than 0 when set"
                 )
             self._per_label_kwargs["quantile_sketch_max_rows"] = normalized
+        if "tail_bin_fraction" in self._per_label_kwargs:
+            self._per_label_kwargs["tail_bin_fraction"] = _validate_tail_bin_fraction(
+                self._per_label_kwargs["tail_bin_fraction"]
+            )
         feature_bundling = str(
             self._per_label_kwargs.get("feature_bundling", "off")
         )
@@ -210,6 +218,10 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
     def quantile_sketch_max_rows(self) -> int | None:
         value = self._per_label_kwargs.get("quantile_sketch_max_rows")
         return int(value) if value is not None else None
+
+    @property
+    def tail_bin_fraction(self) -> float:
+        return float(self._per_label_kwargs.get("tail_bin_fraction", 0.0))
 
     @property
     def feature_bundling(self) -> str:
@@ -282,6 +294,10 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
                     "quantile_sketch_max_rows must be greater than 0 when set"
                 )
             params["quantile_sketch_max_rows"] = normalized
+        if "tail_bin_fraction" in params:
+            params["tail_bin_fraction"] = _validate_tail_bin_fraction(
+                params["tail_bin_fraction"]
+            )
         if "n_jobs" in params:
             params["n_jobs"] = _validate_n_jobs(params["n_jobs"])
         if "feature_bundling" in params:
@@ -441,6 +457,7 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         "continuous_binning_strategy",
         "continuous_binning_max_bins",
         "quantile_sketch_max_rows",
+        "tail_bin_fraction",
         # v0.10.2 Phase 1: small/medium joint-trainer features.
         "min_split_gain",
         "row_subsample",
@@ -458,7 +475,7 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         # the requested columns before the trainer sees them.
         "categorical_feature_indices",
         "max_cat_threshold",
-        # v0.10.3: joint boosting modes — GOSS, DART.
+        # v0.10.3: joint boosting modes — GOSS, DART; MVS.
         "boosting_mode",
         "goss_top_rate",
         "goss_other_rate",
@@ -467,6 +484,7 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         "dart_normalize_type",
         "dart_sample_type",
         "dart_skip_drop",
+        "mvs_reg",
         # v0.10.4: MorphBoost on joint trainer. `training_mode="morph"`
         # activates the MorphBoost split-gain blend + LR schedule + leaf
         # shrinkage + depth penalty. Other values ("auto", "manual") are
@@ -941,6 +959,16 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         joint_lambdarank_normalize = GBMRanker._validate_lambdarank_normalize(
             kw.get("lambdarank_normalize", DEFAULT_LAMBDARANK_NORMALIZE)
         )
+        joint_row_subsample = float(kw.get("row_subsample", 1.0))
+        if kw.get("boosting_mode") == "mvs" and joint_row_subsample >= 1.0:
+            import warnings
+
+            warnings.warn(
+                "boosting_mode='mvs' has no effect on the joint trainer when "
+                "row_subsample=1.0; set row_subsample < 1.0 to enable Minimal Variance Sampling.",
+                UserWarning,
+                stacklevel=2,
+            )
         (
             artifact,
             baselines,
@@ -991,6 +1019,7 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
             continuous_binning_strategy=self.continuous_binning_strategy,
             continuous_binning_max_bins=self.continuous_binning_max_bins,
             quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+            tail_bin_fraction=self.tail_bin_fraction,
             # v0.10.3: joint boosting_mode (GOSS / DART).
             boosting_mode=str(kw.get("boosting_mode", "standard")),
             goss_top_rate=(
@@ -1016,6 +1045,7 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
                 if str(kw.get("boosting_mode", "standard")) == "dart"
                 else None
             ),
+            mvs_reg=_validate_mvs_reg(kw.get("mvs_reg")),
             # v0.10.3: joint warm-start.
             init_artifact_bytes=init_artifact,
             init_baselines=init_baselines,

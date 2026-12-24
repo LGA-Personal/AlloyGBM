@@ -8,10 +8,11 @@ use crate::categorical_bridge::{
 };
 use crate::errors::engine_error_to_pyerr;
 use crate::params::{
-    build_train_params, parse_boosting_mode, parse_dro_config, parse_factor_exposure_matrix,
-    parse_leaf_model, parse_leaf_solver, parse_morph_config_from_pydict, parse_multiclass_hessian,
-    parse_multiclass_sketch, parse_multiclass_strategy, parse_neutralization_config,
-    parse_training_policy, parse_tree_growth, validate_neutralization_leaf_model,
+    build_train_params, parse_boosting_mode, parse_dro_config, parse_era_split_config,
+    parse_factor_exposure_matrix, parse_leaf_model, parse_leaf_solver,
+    parse_morph_config_from_pydict, parse_multiclass_hessian, parse_multiclass_sketch,
+    parse_multiclass_strategy, parse_neutralization_config, parse_training_policy,
+    parse_tree_growth, validate_neutralization_leaf_model,
 };
 use crate::pyclasses::{
     NativeFeatureBundlingDiagnostics, NativeResolvedTrainingPolicy, NativeTrainingResult,
@@ -209,6 +210,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     continuous_binning_strategy: ContinuousBinningStrategy,
     continuous_binning_max_bins: usize,
     quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
     feature_bundling: &str,
     objective: &str,
     ranking_sigma: f32,
@@ -222,10 +224,19 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     max_cat_threshold: usize,
     init_continuous_feature_quantile_cuts: Option<&[Vec<f32>]>,
     max_fit_seconds: Option<f64>,
+    eras: Option<Vec<i64>>,
 ) -> Result<NativeTrainingResult, EngineError> {
     if !matches!(feature_bundling, "off" | "exact") {
         return Err(EngineError::InvalidConfig(format!(
             "feature_bundling must be 'off' or 'exact', got '{feature_bundling}'"
+        )));
+    }
+    if let Some(ref era_values) = eras
+        && era_values.len() != row_count
+    {
+        return Err(EngineError::InvalidConfig(format!(
+            "eras length {} does not match row_count {row_count}",
+            era_values.len()
         )));
     }
     let mut feature_bundling_diagnostics =
@@ -258,6 +269,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
         continuous_binning_strategy,
         continuous_binning_max_bins,
         quantile_sketch_max_rows,
+        tail_bin_fraction,
         need_dense_values,
         BinnedLayout::ColumnMajor,
         init_continuous_feature_quantile_cuts,
@@ -590,10 +602,13 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
             neutralization_skip_cols.push(cat.feature_index);
         }
     }
-    let trainer = Trainer::new(params)?
+    let mut trainer = Trainer::new(params)?
         .with_categorical_features(native_cat_infos.clone())
         .with_neutralization_skip_cols(neutralization_skip_cols)
         .with_fit_time_limit_seconds(remaining)?;
+    if let Some(era_values) = eras {
+        trainer = trainer.with_era_ids(era_values);
+    }
     let backend = CpuBackend;
     let native_start = Instant::now();
 
@@ -998,6 +1013,7 @@ fn target_encoding_unknown_bins_for_python(
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
     quantile_sketch_max_rows=None,
+    tail_bin_fraction=0.0,
     objective="squared_error",
     morph_config=None,
     leaf_model="constant",
@@ -1021,13 +1037,20 @@ fn target_encoding_unknown_bins_for_python(
     dart_normalize_type=None,
     dart_sample_type=None,
     dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
     ranking_sigma=1.0,
     lambdarank_truncation_level=None::<usize>,
     lambdarank_normalize=false,
-    n_jobs=None::<FitThreadCount>
+    n_jobs=None::<FitThreadCount>,
+    era_split_mode="none",
+    era_split_buckets=64,
+    era_split_min_eras=2,
+    era_split_beta=0.0,
+    era_split_directional_power=1.0,
+    eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact(
@@ -1055,6 +1078,7 @@ pub(crate) fn train_regression_artifact(
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
     quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
     objective: &str,
     morph_config: Option<pyo3::Bound<'_, pyo3::types::PyDict>>,
     leaf_model: &str,
@@ -1078,6 +1102,7 @@ pub(crate) fn train_regression_artifact(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -1085,6 +1110,12 @@ pub(crate) fn train_regression_artifact(
     lambdarank_truncation_level: Option<usize>,
     lambdarank_normalize: bool,
     n_jobs: Option<FitThreadCount>,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+    eras: Option<Vec<i64>>,
 ) -> PyResult<Vec<u8>> {
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
     let parsed_morph_config = morph_config
@@ -1118,8 +1149,9 @@ pub(crate) fn train_regression_artifact(
         dart_normalize_type,
         dart_sample_type,
         dart_skip_drop,
+        mvs_reg,
     )?;
-    let params = build_train_params(
+    let mut params = build_train_params(
         learning_rate,
         max_depth,
         row_subsample,
@@ -1151,6 +1183,14 @@ pub(crate) fn train_regression_artifact(
         pl_split_candidates,
         colsample_bynode,
     );
+    apply_era_split_params(
+        &mut params,
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
 
     let categorical_spec = resolve_categorical_spec(
         categorical_feature_index,
@@ -1193,6 +1233,7 @@ pub(crate) fn train_regression_artifact(
                 continuous_binning_strategy,
                 continuous_binning_max_bins,
                 quantile_sketch_max_rows,
+                tail_bin_fraction,
                 "off",
                 objective_name.as_str(),
                 ranking_sigma,
@@ -1206,6 +1247,7 @@ pub(crate) fn train_regression_artifact(
                 0,    // max_cat_threshold (disabled for non-summary paths)
                 None, // init_continuous_feature_quantile_cuts
                 None, // max_fit_seconds
+                eras,
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -1239,6 +1281,7 @@ pub(crate) fn train_regression_artifact(
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
     quantile_sketch_max_rows=None,
+    tail_bin_fraction=0.0,
     objective="squared_error",
     morph_config=None,
     leaf_model="constant",
@@ -1262,13 +1305,20 @@ pub(crate) fn train_regression_artifact(
     dart_normalize_type=None,
     dart_sample_type=None,
     dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
     ranking_sigma=1.0,
     lambdarank_truncation_level=None::<usize>,
     lambdarank_normalize=false,
-    n_jobs=None::<FitThreadCount>
+    n_jobs=None::<FitThreadCount>,
+    era_split_mode="none",
+    era_split_buckets=64,
+    era_split_min_eras=2,
+    era_split_beta=0.0,
+    era_split_directional_power=1.0,
+    eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense(
@@ -1298,6 +1348,7 @@ pub(crate) fn train_regression_artifact_dense(
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
     quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
     objective: &str,
     morph_config: Option<pyo3::Bound<'_, pyo3::types::PyDict>>,
     leaf_model: &str,
@@ -1321,6 +1372,7 @@ pub(crate) fn train_regression_artifact_dense(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -1328,6 +1380,12 @@ pub(crate) fn train_regression_artifact_dense(
     lambdarank_truncation_level: Option<usize>,
     lambdarank_normalize: bool,
     n_jobs: Option<FitThreadCount>,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+    eras: Option<Vec<i64>>,
 ) -> PyResult<Vec<u8>> {
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
     let parsed_morph_config = morph_config
@@ -1361,8 +1419,9 @@ pub(crate) fn train_regression_artifact_dense(
         dart_normalize_type,
         dart_sample_type,
         dart_skip_drop,
+        mvs_reg,
     )?;
-    let params = build_train_params(
+    let mut params = build_train_params(
         learning_rate,
         max_depth,
         row_subsample,
@@ -1394,6 +1453,14 @@ pub(crate) fn train_regression_artifact_dense(
         pl_split_candidates,
         colsample_bynode,
     );
+    apply_era_split_params(
+        &mut params,
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
     let categorical_spec = resolve_categorical_spec(
         categorical_feature_index,
         categorical_feature_values,
@@ -1432,6 +1499,7 @@ pub(crate) fn train_regression_artifact_dense(
                 continuous_binning_strategy,
                 continuous_binning_max_bins,
                 quantile_sketch_max_rows,
+                tail_bin_fraction,
                 "off",
                 objective_name.as_str(),
                 ranking_sigma,
@@ -1445,6 +1513,7 @@ pub(crate) fn train_regression_artifact_dense(
                 0,    // max_cat_threshold (disabled for non-summary paths)
                 None, // init_continuous_feature_quantile_cuts
                 None, // max_fit_seconds
+                eras,
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -1489,6 +1558,7 @@ pub(crate) fn train_regression_artifact_dense(
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
     quantile_sketch_max_rows=None,
+    tail_bin_fraction=0.0,
     feature_bundling="off",
     objective="squared_error",
     monotone_constraints=Vec::new(),
@@ -1528,6 +1598,7 @@ pub(crate) fn train_regression_artifact_dense(
     dart_normalize_type=None,
     dart_sample_type=None,
     dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
@@ -1545,7 +1616,13 @@ pub(crate) fn train_regression_artifact_dense(
     quantized_grad_bits=None::<u8>,
     multiclass_sketch="none",
     multiclass_sketch_dim=5,
-    max_fit_seconds=None::<f64>
+    max_fit_seconds=None::<f64>,
+    era_split_mode="none",
+    era_split_buckets=64,
+    era_split_min_eras=2,
+    era_split_beta=0.0,
+    era_split_directional_power=1.0,
+    eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_with_summary(
@@ -1586,6 +1663,7 @@ pub(crate) fn train_regression_artifact_with_summary(
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
     quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
     feature_bundling: &str,
     objective: &str,
     monotone_constraints: Vec<i8>,
@@ -1625,6 +1703,7 @@ pub(crate) fn train_regression_artifact_with_summary(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -1643,6 +1722,12 @@ pub(crate) fn train_regression_artifact_with_summary(
     multiclass_sketch: &str,
     multiclass_sketch_dim: usize,
     max_fit_seconds: Option<f64>,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+    eras: Option<Vec<i64>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
@@ -1678,6 +1763,7 @@ pub(crate) fn train_regression_artifact_with_summary(
         dart_normalize_type,
         dart_sample_type,
         dart_skip_drop,
+        mvs_reg,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -1727,6 +1813,14 @@ pub(crate) fn train_regression_artifact_with_summary(
     params.multiclass_sketch =
         parse_multiclass_sketch(multiclass_sketch).map_err(engine_error_to_pyerr)?;
     params.multiclass_sketch_dim = multiclass_sketch_dim;
+    apply_era_split_params(
+        &mut params,
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -1789,6 +1883,7 @@ pub(crate) fn train_regression_artifact_with_summary(
                 continuous_binning_strategy,
                 continuous_binning_max_bins,
                 quantile_sketch_max_rows,
+                tail_bin_fraction,
                 feature_bundling,
                 objective_name.as_str(),
                 ranking_sigma,
@@ -1802,6 +1897,7 @@ pub(crate) fn train_regression_artifact_with_summary(
                 max_cat_threshold,
                 init_continuous_feature_quantile_cuts.as_deref(),
                 max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
+                eras,
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -1917,6 +2013,7 @@ mod tests {
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
     quantile_sketch_max_rows=None,
+    tail_bin_fraction=0.0,
     feature_bundling="off",
     objective="squared_error",
     monotone_constraints=Vec::new(),
@@ -1956,6 +2053,7 @@ mod tests {
     dart_normalize_type=None,
     dart_sample_type=None,
     dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
@@ -1973,7 +2071,13 @@ mod tests {
     quantized_grad_bits=None::<u8>,
     multiclass_sketch="none",
     multiclass_sketch_dim=5,
-    max_fit_seconds=None::<f64>
+    max_fit_seconds=None::<f64>,
+    era_split_mode="none",
+    era_split_buckets=64,
+    era_split_min_eras=2,
+    era_split_beta=0.0,
+    era_split_directional_power=1.0,
+    eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense_with_summary(
@@ -2017,6 +2121,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
     quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
     feature_bundling: &str,
     objective: &str,
     monotone_constraints: Vec<i8>,
@@ -2056,6 +2161,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -2074,6 +2180,12 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     multiclass_sketch: &str,
     multiclass_sketch_dim: usize,
     max_fit_seconds: Option<f64>,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+    eras: Option<Vec<i64>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
@@ -2109,6 +2221,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         dart_normalize_type,
         dart_sample_type,
         dart_skip_drop,
+        mvs_reg,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -2158,6 +2271,14 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     params.multiclass_sketch =
         parse_multiclass_sketch(multiclass_sketch).map_err(engine_error_to_pyerr)?;
     params.multiclass_sketch_dim = multiclass_sketch_dim;
+    apply_era_split_params(
+        &mut params,
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -2201,6 +2322,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
                 continuous_binning_strategy,
                 continuous_binning_max_bins,
                 quantile_sketch_max_rows,
+                tail_bin_fraction,
                 feature_bundling,
                 objective_name.as_str(),
                 ranking_sigma,
@@ -2214,6 +2336,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
                 max_cat_threshold,
                 init_continuous_feature_quantile_cuts.as_deref(),
                 max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
+                eras,
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -2289,6 +2412,7 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
     quantile_sketch_max_rows=None,
+    tail_bin_fraction=0.0,
     feature_bundling="off",
     objective="squared_error",
     monotone_constraints=Vec::new(),
@@ -2328,6 +2452,7 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     dart_normalize_type=None,
     dart_sample_type=None,
     dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
@@ -2345,7 +2470,13 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     quantized_grad_bits=None::<u8>,
     multiclass_sketch="none",
     multiclass_sketch_dim=5,
-    max_fit_seconds=None::<f64>
+    max_fit_seconds=None::<f64>,
+    era_split_mode="none",
+    era_split_buckets=64,
+    era_split_min_eras=2,
+    era_split_beta=0.0,
+    era_split_directional_power=1.0,
+    eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
@@ -2389,6 +2520,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
     quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
     feature_bundling: &str,
     objective: &str,
     monotone_constraints: Vec<i8>,
@@ -2428,6 +2560,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
@@ -2446,6 +2579,12 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     multiclass_sketch: &str,
     multiclass_sketch_dim: usize,
     max_fit_seconds: Option<f64>,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+    eras: Option<Vec<i64>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
@@ -2487,6 +2626,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         dart_normalize_type,
         dart_sample_type,
         dart_skip_drop,
+        mvs_reg,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -2536,6 +2676,14 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     params.multiclass_sketch =
         parse_multiclass_sketch(multiclass_sketch).map_err(engine_error_to_pyerr)?;
     params.multiclass_sketch_dim = multiclass_sketch_dim;
+    apply_era_split_params(
+        &mut params,
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -2579,6 +2727,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
                 continuous_binning_strategy,
                 continuous_binning_max_bins,
                 quantile_sketch_max_rows,
+                tail_bin_fraction,
                 feature_bundling,
                 objective_name.as_str(),
                 ranking_sigma,
@@ -2592,6 +2741,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
                 max_cat_threshold,
                 init_continuous_feature_quantile_cuts.as_deref(),
                 max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
+                eras,
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -2614,5 +2764,25 @@ fn apply_leaf_math_params(
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
     params.grn_strength = grn_strength;
     params.quantized_grad_bits = quantized_grad_bits;
+    Ok(())
+}
+
+/// Parse the opt-in era-splitting kwargs onto `params`. Default `"none"` leaves
+/// `params.era_split_config` as `None`.
+fn apply_era_split_params(
+    params: &mut TrainParams,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+) -> PyResult<()> {
+    params.era_split_config = parse_era_split_config(
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
     Ok(())
 }

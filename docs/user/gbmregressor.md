@@ -128,7 +128,7 @@ one-dimensional inputs are rejected before native training.
 ## Boosting Mode
 
 - `boosting_mode: str = "standard"`
-  - Per-round sample-selection strategy.  Three values are accepted:
+  - Per-round sample-selection strategy.  Four values are accepted:
     - `"standard"` (default) — uniform row subsampling under
       `row_subsample`.  Byte-identical to v0.7.5.
     - `"goss"` — LightGBM-style **G**radient-based **O**ne-**S**ide
@@ -145,6 +145,22 @@ one-dimensional inputs are rejected before native training.
       dropped trees + the new tree so the prediction sum stays
       unbiased.  Reduces over-specialization of late trees; can
       improve generalization on noisy data.
+    - `"mvs"` — **M**inimal **V**ariance **S**ampling (CatBoost-style,
+      Ibragimov et al., NeurIPS 2019).  Importance-samples rows using
+      `row_subsample` and `p_i = min(1, sqrt(g_i^2 + reg) / t)`,
+      reweighting selected rows by `1 / p_i` so gradient sums stay
+      unbiased.  Requires an effective `row_subsample < 1.0`; under
+      `training_policy="manual"` with `row_subsample=1.0` (or on the
+      joint trainer with `row_subsample=1.0`), MVS is a no-op and
+      emits a `UserWarning`.  In cross-dataset benchmarks, MVS was
+      slightly worse than uniform subsampling at `row_subsample=0.8`
+      (~1.8% higher RMSE on 22 regression sets, ~1.4% higher log loss
+      on 24 classification sets) and roughly flat to slightly better at
+      aggressive subsampling (`0.5` and `0.2`).
+- `mvs_reg: float | None = None`
+  - Non-negative regularization term inside `sqrt(g_i^2 + reg)` when
+    `boosting_mode="mvs"`.  `None` uses the CatBoost adaptive default
+    (squared mean gradient magnitude per round).
 - `goss_top_rate: float = 0.2`
   - Top-by-gradient kept fraction when `boosting_mode="goss"`.  Must
     be in `(0, 1)`.
@@ -410,6 +426,18 @@ machine.
   - Optional positive row cap for quantile-cut construction. When a fit has
     more rows than the cap, AlloyGBM derives cuts from a deterministic,
     evenly distributed row sample. `None` preserves exact full-column sorting.
+- `tail_bin_fraction: float = 0.0`
+  - Fraction (in `[0.0, 0.5]`) of the **data-bin budget** reserved for the
+    extreme lower and upper 2% tails under `continuous_binning_strategy="quantile"`.
+    Note that the tail mass itself is fixed at 2% of total weight per side —
+    `tail_bin_fraction` controls how many bins those extreme 2% tails receive
+    (split evenly across both sides, reclaiming unused bulk budget on heavily
+    spiked features), not what fraction of rows counts as tail. Total bins
+    remain `<= continuous_binning_max_bins` (8-bit `u8` storage is preserved
+    at `256`). Default `0.0` keeps standard greedy borders. Moving bins to the
+    tails reduces resolution in the bulk and can hurt RMSE when signal lives
+    mostly in the middle of the distribution (see
+    `docs/benchmarks/tail_bin_fraction_v1.md`).
 - `feature_bundling: str = "off"`
   - `"exact"` enables deterministic, zero-conflict bundling of sparse numeric
     features during training. `"off"` preserves the standard matrix layout.
@@ -503,6 +531,58 @@ value when the training categories are numbers, so `2.0` matches the category
 convention. NaN gets the missing-category bin when training saw missing
 values. Unseen categories, and NaN when training had no missing values, get
 the bin of the global target mean.
+
+## Era Splitting
+
+Opt-in split scoring across discrete eras (time periods or regimes) to prefer
+features whose effect stays consistent across eras rather than spiking in a
+single era.
+
+- `era_split_mode: str = "none"`
+  - `"none"` (default): standard pooled split scoring. Byte-identical to
+    prior releases.
+  - `"mean"`: averages normalized per-era gains. Note: in regime-shift
+    benchmarks, `"mean"` hurt unseen-era RMSE relative to `"none"` (`1.108x`
+    RMSE), so prefer `"directional"` or `"directional_gain"`.
+  - `"boltzmann"`: Boltzmann-weighted aggregation of per-era normalized gains
+    using `era_split_beta`.
+  - `"directional"`: scores splits by cross-era directional agreement
+    (recommended for regime-shift panels; improved unseen-era RMSE to
+    `0.932x` `"none"` with auto policy and `0.908x` with manual policy on
+    4/4 seeds, while staying neutral on no-shift panels).
+  - `"directional_gain"`: combines directional agreement (raised to
+    `era_split_directional_power`) with pooled gain.
+- `era_split_buckets: int = 64`
+  - Maximum number of era buckets (`1` to `256`). When there are more distinct
+    eras than buckets, consecutive eras are grouped chronologically into
+    buckets for histogram accumulation.
+- `era_split_min_eras: int = 2`
+  - Minimum number of active eras (eras with rows on both sides of the split)
+    required for era-based scoring at a split.
+- `era_split_beta: float = 0.0`
+  - Inverse temperature for `era_split_mode="boltzmann"`. At the default
+    `0.0` every era gets the same weight, so `"boltzmann"` scores splits
+    exactly like `"mean"`; set it explicitly to change that. Negative
+    values (for example `-2.0`) down-weight eras where a split gains the
+    most, emphasizing worst-case/consistent eras; positive values do the
+    opposite.
+- `era_split_directional_power: float = 1.0`
+  - Exponent applied to directional agreement in
+    `era_split_mode="directional_gain"`.
+- `eras` (`fit(..., eras=...)`)
+  - Optional 1D array of era labels aligned with training rows. Falls back to
+    `time_index` when omitted.
+
+Notes and trade-offs:
+- **Speed:** fitting is typically 3–9× slower than `era_split_mode="none"`
+  because each node rebuilds per-era histograms from its rows without the
+  parent-minus-child subtraction trick.
+- **Active-era denominator:** directional agreement is computed over active
+  eras only (eras with rows on both sides of the split), matching Falcata's
+  `TrainEraSplit`. Deep nodes that span only 2–3 eras can therefore achieve
+  agreement `1.0` more easily than shallow nodes spanning all eras.
+- **Artifacts:** zero binary artifact format changes; saved models use the
+  standard v1 format.
 
 ## DRO Leaf Solver
 

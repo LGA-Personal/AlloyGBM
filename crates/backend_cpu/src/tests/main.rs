@@ -180,6 +180,7 @@ fn fixture_params() -> TrainParams {
         quantized_grad_bits: None,
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
+        era_split_config: None,
     }
 }
 
@@ -4741,4 +4742,353 @@ fn quantized_gradient_training_is_reproducible_and_close_to_float() {
         final_loss(&quantized),
         final_loss(&float)
     );
+}
+
+#[test]
+fn era_splitting_prefers_persistent_feature_over_regime_spike() {
+    use alloygbm_core::{EraSplitConfig, EraSplitMode};
+    use alloygbm_engine::EraSplitContext;
+
+    let num_eras = 10_usize;
+    let rows_per_era = 20_usize;
+    let rows = num_eras * rows_per_era;
+    let features = 2_usize;
+    let mut bins = Vec::with_capacity(rows * features);
+    let mut gradients = Vec::with_capacity(rows);
+    let mut eras = Vec::with_capacity(rows);
+    for era in 0..num_eras {
+        let f0_eff = if era == 0 { 50.0_f32 } else { -2.0_f32 };
+        let f1_eff = 2.2_f32;
+        for r in 0..rows_per_era {
+            let f0 = if (r % 2) == 0 { 0_u8 } else { 1_u8 };
+            let f1 = if ((r / 2) % 2) == 0 { 0_u8 } else { 1_u8 };
+            let y =
+                (if f0 == 1 { f0_eff } else { -f0_eff }) + (if f1 == 1 { f1_eff } else { -f1_eff });
+            bins.push(f0);
+            bins.push(f1);
+            gradients.push(GradientPair {
+                grad: -y,
+                hess: 1.0,
+            });
+            eras.push(era as u8);
+        }
+    }
+    let matrix = BinnedMatrix::new(rows, features, 1, bins).expect("matrix");
+    let row_indices = (0..rows as u32).collect::<Vec<_>>();
+    let node = NodeSlice::new(0, row_indices.clone()).expect("node");
+    let tiles = vec![FeatureTile::new(0, features as u32).expect("tile")];
+    let hist = CpuBackend
+        .build_histograms(&matrix, &gradients, &node, &tiles)
+        .expect("hist");
+    let options = SplitSelectionOptions::default();
+
+    // Standard pooled split picks feature 0 (pooled effect +3.2 vs +2.2).
+    let standard = CpuBackend
+        .best_split_with_options(&hist, options, &[], &[])
+        .expect("standard")
+        .expect("split");
+    assert_eq!(standard.feature_index, 0);
+
+    // Directional, directional_gain, and boltzmann(beta=-2.0) pick feature 1.
+    for (mode, beta) in [
+        (EraSplitMode::Directional, 0.0),
+        (EraSplitMode::DirectionalGain, 0.0),
+        (EraSplitMode::Boltzmann, -2.0),
+    ] {
+        let ctx = EraSplitContext {
+            binned_matrix: &matrix,
+            gradients: &gradients,
+            row_indices: &row_indices,
+            era_buckets: &eras,
+            num_buckets: num_eras,
+            config: EraSplitConfig {
+                mode,
+                max_buckets: 64,
+                min_active_eras: 2,
+                boltzmann_beta: beta,
+                directional_power: 1.0,
+            },
+            min_split_gain: 0.0,
+            monotone_constraints: &[],
+        };
+        let split = CpuBackend
+            .best_split_era(&hist, options, &[], &[], &ctx, None)
+            .expect("era split")
+            .expect("split found");
+        assert_eq!(
+            split.feature_index, 1,
+            "mode {:?} (beta={beta}) should prefer persistent feature 1",
+            mode
+        );
+    }
+
+    // Mean mode is also valid and dominated by era 0 spike (picks feature 0).
+    let mean_ctx = EraSplitContext {
+        binned_matrix: &matrix,
+        gradients: &gradients,
+        row_indices: &row_indices,
+        era_buckets: &eras,
+        num_buckets: num_eras,
+        config: EraSplitConfig {
+            mode: EraSplitMode::Mean,
+            max_buckets: 64,
+            min_active_eras: 2,
+            boltzmann_beta: 0.0,
+            directional_power: 1.0,
+        },
+        min_split_gain: 0.0,
+        monotone_constraints: &[],
+    };
+    let mean_split = CpuBackend
+        .best_split_era(&hist, options, &[], &[], &mean_ctx, None)
+        .expect("mean era split")
+        .expect("split found");
+    assert_eq!(mean_split.feature_index, 0);
+
+    // Boltzmann(beta=0.0) reduces exactly to Mean.
+    let boltz0_ctx = EraSplitContext {
+        config: EraSplitConfig {
+            mode: EraSplitMode::Boltzmann,
+            boltzmann_beta: 0.0,
+            ..mean_ctx.config
+        },
+        ..mean_ctx
+    };
+    let boltz0_split = CpuBackend
+        .best_split_era(&hist, options, &[], &[], &boltz0_ctx, None)
+        .expect("boltzmann beta=0")
+        .expect("split found");
+    assert_eq!(boltz0_split.feature_index, mean_split.feature_index);
+    assert_eq!(boltz0_split.threshold_bin, mean_split.threshold_bin);
+}
+
+#[test]
+fn era_splitting_handles_categorical_and_missing_values() {
+    use alloygbm_core::{EraSplitConfig, EraSplitMode, MISSING_BIN_U8};
+    use alloygbm_engine::EraSplitContext;
+
+    let rows = 40_usize;
+    let mut bins = Vec::with_capacity(rows * 2);
+    let mut gradients = Vec::with_capacity(rows);
+    let mut eras = Vec::with_capacity(rows);
+    for era in 0..4_u8 {
+        for r in 0..10_usize {
+            let cat = (r % 4) as u8;
+            let num = if r == 9 {
+                MISSING_BIN_U8
+            } else {
+                (r % 2) as u8
+            };
+            let y = if cat == 0 || cat == 2 {
+                3.0_f32
+            } else {
+                -3.0_f32
+            } + if num == 1 || num == MISSING_BIN_U8 {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
+            bins.push(cat);
+            bins.push(num);
+            gradients.push(GradientPair {
+                grad: -y,
+                hess: 1.0,
+            });
+            eras.push(era);
+        }
+    }
+    let matrix = BinnedMatrix::new(rows, 2, 3, bins).expect("matrix");
+    let row_indices = (0..rows as u32).collect::<Vec<_>>();
+    let node = NodeSlice::new(0, row_indices.clone()).expect("node");
+    let tiles = vec![FeatureTile::new(0, 2).expect("tile")];
+    let hist = CpuBackend
+        .build_histograms(&matrix, &gradients, &node, &tiles)
+        .expect("hist");
+    let cat_info = [CategoricalFeatureInfo {
+        feature_index: 0,
+        num_categories: 4,
+    }];
+    let ctx = EraSplitContext {
+        binned_matrix: &matrix,
+        gradients: &gradients,
+        row_indices: &row_indices,
+        era_buckets: &eras,
+        num_buckets: 4,
+        config: EraSplitConfig {
+            mode: EraSplitMode::DirectionalGain,
+            max_buckets: 64,
+            min_active_eras: 2,
+            boltzmann_beta: 0.0,
+            directional_power: 1.0,
+        },
+        min_split_gain: 0.0,
+        monotone_constraints: &[],
+    };
+    let cat_split = CpuBackend
+        .best_split_era(
+            &hist,
+            SplitSelectionOptions::default(),
+            &[],
+            &cat_info,
+            &ctx,
+            None,
+        )
+        .expect("cat era split")
+        .expect("split found");
+    assert!(cat_split.is_categorical);
+    assert_eq!(cat_split.feature_index, 0);
+    assert!(cat_split.categorical_bitset.is_some());
+
+    // Numeric-only with missing values learns default_left=false when missing aligns with bin 1.
+    let num_only_hist = CpuBackend
+        .build_histograms(
+            &matrix,
+            &gradients,
+            &node,
+            &[FeatureTile::new(1, 2).unwrap()],
+        )
+        .expect("num hist");
+    let num_split = CpuBackend
+        .best_split_era(
+            &num_only_hist,
+            SplitSelectionOptions::default(),
+            &[],
+            &[],
+            &ctx,
+            None,
+        )
+        .expect("num missing era split")
+        .expect("split found");
+    assert!(!num_split.is_categorical);
+    assert_eq!(num_split.feature_index, 1);
+    assert!(!num_split.default_left);
+}
+
+#[test]
+fn era_splitting_end_to_end_level_leaf_multiclass_and_determinism() {
+    use alloygbm_core::{EraSplitConfig, EraSplitMode};
+    use alloygbm_engine::MultiClassSoftmaxObjective;
+
+    let rows = 120_usize;
+    let features = 3_usize;
+    let mut values = Vec::with_capacity(rows * features);
+    let mut targets = Vec::with_capacity(rows);
+    let mut mc_targets = Vec::with_capacity(rows);
+    let mut eras = Vec::with_capacity(rows);
+    let mut bins = Vec::with_capacity(rows * features);
+    for i in 0..rows {
+        let era = (i / 20) as i64;
+        let x0 = ((i * 7) % 11) as f32 / 10.0;
+        let x1 = ((i * 13) % 17) as f32 / 16.0;
+        let x2 = ((i * 5) % 13) as f32 / 12.0;
+        values.extend([x0, x1, x2]);
+        bins.extend([(x0 * 10.0) as u8, (x1 * 16.0) as u8, (x2 * 12.0) as u8]);
+        targets.push(2.0 * x0 - x1 + 0.3 * era as f32);
+        mc_targets.push((i % 3) as f32);
+        eras.push(era);
+    }
+    let matrix = BinnedMatrix::new(rows, features, 16, bins).expect("matrix");
+    let dataset = TrainingDataset {
+        matrix: DatasetMatrix::new(rows, features, values.clone()).expect("dm"),
+        targets,
+        sample_weights: None,
+        time_index: None,
+        group_id: None,
+        factor_exposures: None,
+    };
+
+    // EraSplitMode::None matches default TrainParams byte-identically.
+    let base_bytes = Trainer::new(TrainParams {
+        max_depth: 3,
+        seed: 7,
+        ..TrainParams::default()
+    })
+    .unwrap()
+    .fit_iterations(&dataset, &matrix, &CpuBackend, &SquaredErrorObjective, 5)
+    .unwrap()
+    .to_artifact_bytes()
+    .unwrap();
+    let none_bytes = Trainer::new(TrainParams {
+        max_depth: 3,
+        seed: 7,
+        era_split_config: Some(EraSplitConfig::default()),
+        ..TrainParams::default()
+    })
+    .unwrap()
+    .fit_iterations(&dataset, &matrix, &CpuBackend, &SquaredErrorObjective, 5)
+    .unwrap()
+    .to_artifact_bytes()
+    .unwrap();
+    assert_eq!(base_bytes, none_bytes);
+
+    // Level-wise and leaf-wise with n_jobs=1 vs n_jobs=4 are byte-identical.
+    for (growth, max_leaves) in [(TreeGrowth::Level, None), (TreeGrowth::Leaf, Some(6))] {
+        let params = TrainParams {
+            max_depth: 4,
+            max_leaves,
+            tree_growth: growth,
+            seed: 42,
+            deterministic: true,
+            era_split_config: Some(EraSplitConfig {
+                mode: EraSplitMode::DirectionalGain,
+                max_buckets: 8,
+                min_active_eras: 2,
+                boltzmann_beta: 0.0,
+                directional_power: 1.5,
+            }),
+            ..TrainParams::default()
+        };
+        let fit_in_threads = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                Trainer::new(params.clone())
+                    .unwrap()
+                    .with_era_ids(eras.clone())
+                    .fit_iterations(&dataset, &matrix, &CpuBackend, &SquaredErrorObjective, 5)
+                    .unwrap()
+                    .to_artifact_bytes()
+                    .unwrap()
+            })
+        };
+        assert_eq!(fit_in_threads(1), fit_in_threads(4));
+    }
+
+    // Multiclass works with era splitting.
+    let mc_dataset = TrainingDataset {
+        matrix: DatasetMatrix::new(rows, features, values).expect("dm"),
+        targets: mc_targets,
+        sample_weights: None,
+        time_index: Some(eras),
+        group_id: None,
+        factor_exposures: None,
+    };
+    let mc_params = TrainParams {
+        max_depth: 3,
+        seed: 11,
+        era_split_config: Some(EraSplitConfig {
+            mode: EraSplitMode::Directional,
+            max_buckets: 6,
+            min_active_eras: 2,
+            boltzmann_beta: 0.0,
+            directional_power: 1.0,
+        }),
+        ..TrainParams::default()
+    };
+    let mc_trainer = Trainer::new(mc_params).unwrap();
+    let mc_controls = mc_trainer
+        .iteration_controls_for_policy(&mc_dataset, &matrix, 4, TrainingPolicyMode::Manual)
+        .unwrap();
+    let mc_summary = mc_trainer
+        .fit_multiclass_iterations_with_summary(
+            &mc_dataset,
+            &matrix,
+            &CpuBackend,
+            &MultiClassSoftmaxObjective::new(3).unwrap(),
+            mc_controls,
+        )
+        .expect("multiclass era split fit");
+    assert_eq!(mc_summary.rounds_completed, 4);
 }

@@ -1,6 +1,6 @@
 use alloygbm_core::{
-    BinnedMatrix, DroConfig, FactorExposureMatrix, LinearLeaf, MISSING_BIN_U8, MorphConfig,
-    MorphPrecomputed, SplitCandidate,
+    BinnedMatrix, DroConfig, EraSplitConfig, FactorExposureMatrix, GradientPair, LinearLeaf,
+    MISSING_BIN_U8, MorphConfig, MorphPrecomputed, SplitCandidate,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,4 +156,17 @@ impl LinearContext {
     pub fn d(&self) -> usize {
         self.regressor_features.len()
     }
+}
+
+/// Per-node context for era-aware split selection (DeLise, arXiv:2309.14496).
+#[derive(Debug, Clone, Copy)]
+pub struct EraSplitContext<'a> {
+    pub binned_matrix: &'a BinnedMatrix,
+    pub gradients: &'a [GradientPair],
+    pub row_indices: &'a [u32],
+    pub era_buckets: &'a [u8],
+    pub num_buckets: usize,
+    pub config: EraSplitConfig,
+    pub min_split_gain: f32,
+    pub monotone_constraints: &'a [i8],
 }
