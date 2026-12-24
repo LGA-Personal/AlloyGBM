@@ -108,6 +108,8 @@ class _PersistenceMixin:
             self._ovr_target_encoding_ = None
         if not hasattr(self, "feature_bundling"):
             self.feature_bundling = "off"
+        if not hasattr(self, "tail_bin_fraction"):
+            self.tail_bin_fraction = 0.0
         if self._is_fitted and not hasattr(self, "feature_bundling_diagnostics_"):
             self.feature_bundling_diagnostics_ = {
                 "active": False,
