@@ -377,6 +377,7 @@ class GBMRegressorContractTests(unittest.TestCase):
                         "continuous_binning_strategy": "quantile",
                         "continuous_binning_max_bins": 256,
                         "quantile_sketch_max_rows": None,
+                        "tail_bin_fraction": 0.0,
                         "objective": "squared_error",
                         "leaf_model": "constant",
                         "pl_split_candidates": 0,

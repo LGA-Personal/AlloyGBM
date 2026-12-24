@@ -11,7 +11,20 @@ use crate::linear_leaf::{
     distribute_linear_terms_for_row, leaf_constant_part, model_has_linear_leaves,
     scale_model_by_tree_weight,
 };
+use crate::quadrature::{
+    NODES_4, NODES_8, NODES_16, NODES_32, WEIGHTS_4, WEIGHTS_8, WEIGHTS_16, WEIGHTS_32,
+    pairwise_sum, select_quad_order,
+};
 use crate::types::{ShapExplanationBatch, ShapInteractionBatch};
+
+/// Maximum tree depth handled by Gauss-Legendre Quadrature TreeSHAP
+/// (`N = 32` integrates degree `<= 63` polynomials exactly, i.e., paths
+/// with `<= 64` distinct features). Deeper trees fall back to the legacy
+/// Lundberg recursive implementation.
+#[cfg(not(test))]
+const MAX_QUAD_DEPTH: usize = 64;
+#[cfg(test)]
+pub(crate) const MAX_QUAD_DEPTH: usize = 64;
 
 /// Standard tree node used by TreeSHAP. Converts from AlloyGBM's stump-based
 /// representation where each stump carries left/right leaf values into a
@@ -42,6 +55,7 @@ impl StdTreeNode {
     }
 
     /// Cover-weighted sum of leaf values. Divide by `cover()` to get E[f_tree(x)].
+    #[cfg(test)]
     pub(crate) fn cover_weighted_value_sum(&self) -> f64 {
         match self {
             Self::Leaf { value, cover } => value * cover,
@@ -377,27 +391,595 @@ fn ts_recurse(
     }
 }
 
-/// Compute SHAP values for a single row using pre-built standard trees.
-fn tree_shap_row(
-    trees: &[StdTreeNode],
+/// Contiguous node in [`FlatShapTree`] with precomputed child cover ratios.
+#[derive(Debug, Clone, Copy)]
+struct FlatShapNode {
+    is_leaf: bool,
+    leaf_value: f64,
+    feature_index: usize,
+    threshold: f32,
+    default_left: bool,
+    is_categorical: bool,
+    /// Offset into [`FlatShapTree::cat_bitsets`], or `usize::MAX` when no bitset is attached.
+    cat_bitset_start: usize,
+    cat_bitset_len: usize,
+    left_child: usize,
+    right_child: usize,
+    left_zero_fraction: f64,
+    right_zero_fraction: f64,
+}
+
+/// Flattened, cache-friendly tree representation built once per tree before
+/// parallel row traversal. Eliminates repeated recursive `cover()` walks and
+/// pointer chasing through boxed `StdTreeNode`s.
+#[derive(Debug, Clone)]
+pub(crate) struct FlatShapTree {
+    nodes: Vec<FlatShapNode>,
+    cat_bitsets: Vec<u8>,
+    max_depth: usize,
+    cover: f64,
+    cover_weighted_value_sum: f64,
+}
+
+impl FlatShapTree {
+    pub(crate) fn from_std_tree(root: &StdTreeNode) -> Self {
+        let mut nodes = Vec::new();
+        let mut cat_bitsets = Vec::new();
+        let (_, cover, cover_weighted_value_sum, max_depth) =
+            Self::flatten_node(root, &mut nodes, &mut cat_bitsets);
+        Self {
+            nodes,
+            cat_bitsets,
+            max_depth,
+            cover,
+            cover_weighted_value_sum,
+        }
+    }
+
+    fn flatten_node(
+        node: &StdTreeNode,
+        nodes: &mut Vec<FlatShapNode>,
+        cat_bitsets: &mut Vec<u8>,
+    ) -> (usize, f64, f64, usize) {
+        match node {
+            StdTreeNode::Leaf { value, cover } => {
+                let idx = nodes.len();
+                nodes.push(FlatShapNode {
+                    is_leaf: true,
+                    leaf_value: *value,
+                    feature_index: 0,
+                    threshold: 0.0,
+                    default_left: false,
+                    is_categorical: false,
+                    cat_bitset_start: usize::MAX,
+                    cat_bitset_len: 0,
+                    left_child: 0,
+                    right_child: 0,
+                    left_zero_fraction: 0.0,
+                    right_zero_fraction: 0.0,
+                });
+                (idx, *cover, *value * *cover, 0)
+            }
+            StdTreeNode::Internal {
+                feature_index,
+                threshold,
+                default_left,
+                is_categorical,
+                categorical_bitset,
+                left,
+                right,
+            } => {
+                let idx = nodes.len();
+                // Reserve parent slot in pre-order so root is always index 0.
+                nodes.push(FlatShapNode {
+                    is_leaf: false,
+                    leaf_value: 0.0,
+                    feature_index: *feature_index,
+                    threshold: *threshold,
+                    default_left: *default_left,
+                    is_categorical: *is_categorical,
+                    cat_bitset_start: usize::MAX,
+                    cat_bitset_len: 0,
+                    left_child: 0,
+                    right_child: 0,
+                    left_zero_fraction: 0.5,
+                    right_zero_fraction: 0.5,
+                });
+                let (cat_bitset_start, cat_bitset_len) = match categorical_bitset {
+                    Some(bs) => {
+                        let start = cat_bitsets.len();
+                        cat_bitsets.extend_from_slice(bs);
+                        (start, bs.len())
+                    }
+                    None => (usize::MAX, 0),
+                };
+                let (left_idx, left_cover, left_weighted, left_depth) =
+                    Self::flatten_node(left, nodes, cat_bitsets);
+                let (right_idx, right_cover, right_weighted, right_depth) =
+                    Self::flatten_node(right, nodes, cat_bitsets);
+                let node_cover = left_cover + right_cover;
+                let (left_zero_fraction, right_zero_fraction) = if node_cover > 0.0 {
+                    (left_cover / node_cover, right_cover / node_cover)
+                } else {
+                    (0.5, 0.5)
+                };
+                let slot = &mut nodes[idx];
+                slot.cat_bitset_start = cat_bitset_start;
+                slot.cat_bitset_len = cat_bitset_len;
+                slot.left_child = left_idx;
+                slot.right_child = right_idx;
+                slot.left_zero_fraction = left_zero_fraction;
+                slot.right_zero_fraction = right_zero_fraction;
+                (
+                    idx,
+                    node_cover,
+                    left_weighted + right_weighted,
+                    left_depth.max(right_depth) + 1,
+                )
+            }
+        }
+    }
+
+    #[inline]
+    fn goes_left(&self, node: &FlatShapNode, row: &[f32], use_float_compare: bool) -> bool {
+        // Exact parity with legacy `ts_recurse` split direction logic.
+        row.get(node.feature_index)
+            .map(|v| {
+                if node.is_categorical {
+                    let cat_id = *v as u16;
+                    if node.cat_bitset_start == usize::MAX {
+                        node.default_left
+                    } else {
+                        let byte_idx = (cat_id / 8) as usize;
+                        let bit_idx = (cat_id % 8) as usize;
+                        let bs = &self.cat_bitsets
+                            [node.cat_bitset_start..node.cat_bitset_start + node.cat_bitset_len];
+                        byte_idx < bs.len() && (bs[byte_idx] & (1 << bit_idx)) != 0
+                    }
+                } else if use_float_compare {
+                    *v < node.threshold
+                } else {
+                    *v <= node.threshold
+                }
+            })
+            .unwrap_or(node.default_left)
+    }
+}
+
+/// Prepared tree ready for parallel SHAP evaluation.
+/// Trees with `max_depth <= MAX_QUAD_DEPTH` store only the flat array; deeper
+/// trees retain the boxed `StdTreeNode` for the legacy Lundberg fallback.
+pub(crate) enum PreparedShapTree {
+    Quad(FlatShapTree),
+    Legacy(StdTreeNode),
+}
+
+#[cfg(test)]
+impl PreparedShapTree {
+    pub(crate) fn from_std_tree(std_tree: StdTreeNode) -> Self {
+        let flat = FlatShapTree::from_std_tree(&std_tree);
+        if flat.max_depth <= MAX_QUAD_DEPTH {
+            Self::Quad(flat)
+        } else {
+            Self::Legacy(std_tree)
+        }
+    }
+}
+
+/// Stack frame for iterative Gauss-Legendre Quadrature TreeSHAP DFS.
+#[derive(Clone, Copy)]
+struct QuadDfsFrame<const N: usize> {
+    node: usize,
+    stage: u8,
+    feat: usize,
+    cold_child: usize,
+    cold_wf: f64,
+    old_z: f64,
+    old_o: bool,
+    has_old: bool,
+    edge_z: f64,
+    edge_o: bool,
+    p: [f64; N],
+    q: [f64; N],
+    edge_delta: [f64; N],
+}
+
+impl<const N: usize> QuadDfsFrame<N> {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            node: 0,
+            stage: 0,
+            feat: 0,
+            cold_child: 0,
+            cold_wf: 0.0,
+            old_z: 1.0,
+            old_o: true,
+            has_old: false,
+            edge_z: 1.0,
+            edge_o: true,
+            p: [0.0; N],
+            q: [0.0; N],
+            edge_delta: [0.0; N],
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn compute_quad_child_edge<const N: usize>(
+    t: &[f64; N],
+    p_parent: &[f64; N],
+    old_z: f64,
+    old_o: bool,
+    has_old: bool,
+    new_z: f64,
+    new_o: bool,
+    p_child: &mut [f64; N],
+    delta_out: &mut [f64; N],
+) {
+    if has_old && !old_o && !new_o {
+        let ratio = if old_z != 0.0 { new_z / old_z } else { 0.0 };
+        for q in 0..N {
+            p_child[q] = p_parent[q] * ratio;
+            delta_out[q] = 0.0;
+        }
+        return;
+    }
+
+    let num_new = if new_o { 1.0 - new_z } else { -new_z };
+    if has_old {
+        let num_old = if old_o { 1.0 - old_z } else { -old_z };
+        for q in 0..N {
+            let tq = t[q];
+            let omt = 1.0 - tq;
+            let new_g = if new_o { omt * new_z + tq } else { omt * new_z };
+            let old_g = if old_o { omt * old_z + tq } else { omt * old_z };
+            p_child[q] = p_parent[q] * (new_g / old_g);
+            delta_out[q] = (num_new / new_g) - (num_old / old_g);
+        }
+    } else {
+        for q in 0..N {
+            let tq = t[q];
+            let omt = 1.0 - tq;
+            let new_g = if new_o { omt * new_z + tq } else { omt * new_z };
+            p_child[q] = p_parent[q] * new_g;
+            delta_out[q] = num_new / new_g;
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::needless_range_loop)]
+fn accumulate_edge<const N: usize, const INTERACTIONS: bool>(
+    ancestors: &[QuadDfsFrame<N>],
+    cur: &mut QuadDfsFrame<N>,
+    child: &QuadDfsFrame<N>,
+    w: &[f64; N],
+    feature_count: usize,
+    out: &mut [f64],
+) {
+    let f = cur.feat;
+    if f < feature_count {
+        let mut term = [0.0_f64; N];
+        for q in 0..N {
+            term[q] = (w[q] * child.q[q]) * cur.edge_delta[q];
+        }
+        let first_order = pairwise_sum(&term);
+        if !INTERACTIONS {
+            out[f] += first_order;
+        } else {
+            out[f * feature_count + f] += first_order;
+            for anc in ancestors {
+                let af = anc.feat;
+                if af == f || af >= feature_count {
+                    continue;
+                }
+                let mut inter_term = [0.0_f64; N];
+                for q in 0..N {
+                    inter_term[q] = term[q] * anc.edge_delta[q];
+                }
+                let val = 0.5 * pairwise_sum(&inter_term);
+                out[af * feature_count + f] += val;
+                out[f * feature_count + af] += val;
+                out[af * feature_count + af] -= val;
+                out[f * feature_count + f] -= val;
+            }
+        }
+    }
+    for q in 0..N {
+        cur.q[q] += child.q[q];
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn quad_tree_shap_dfs<const N: usize, const INTERACTIONS: bool>(
+    tree: &FlatShapTree,
+    row: &[f32],
+    feature_count: usize,
+    use_float_compare: bool,
+    t: &[f64; N],
+    w: &[f64; N],
+    out: &mut [f64],
+    st: &mut [QuadDfsFrame<N>],
+) {
+    let mut d: usize = 0;
+    st[0].node = 0;
+    st[0].stage = 0;
+    st[0].p = [1.0; N];
+
+    loop {
+        let stage = st[d].stage;
+        if stage == 0 {
+            let node = tree.nodes[st[d].node];
+            if node.is_leaf {
+                let cur = &mut st[d];
+                for q in 0..N {
+                    cur.q[q] = node.leaf_value * cur.p[q];
+                }
+                if d == 0 {
+                    break;
+                }
+                d -= 1;
+                continue;
+            }
+
+            let f = node.feature_index;
+            let goes_left = tree.goes_left(&node, row, use_float_compare);
+            let (hot, cold, hot_wf, cold_wf) = if goes_left {
+                (
+                    node.left_child,
+                    node.right_child,
+                    node.left_zero_fraction,
+                    node.right_zero_fraction,
+                )
+            } else {
+                (
+                    node.right_child,
+                    node.left_child,
+                    node.right_zero_fraction,
+                    node.left_zero_fraction,
+                )
+            };
+
+            let mut old_z = 1.0_f64;
+            let mut old_o = true;
+            let mut has_old = false;
+            for k in (0..d).rev() {
+                if st[k].feat == f {
+                    old_z = st[k].edge_z;
+                    old_o = st[k].edge_o;
+                    has_old = true;
+                    break;
+                }
+            }
+
+            let (left_slice, right_slice) = st.split_at_mut(d + 1);
+            let cur = &mut left_slice[d];
+            let child = &mut right_slice[0];
+            cur.feat = f;
+            cur.cold_child = cold;
+            cur.cold_wf = cold_wf;
+            cur.old_z = old_z;
+            cur.old_o = old_o;
+            cur.has_old = has_old;
+            cur.q = [0.0; N];
+
+            let hot_zf = hot_wf * old_z;
+            if hot_zf > 0.0 || old_o {
+                compute_quad_child_edge(
+                    t,
+                    &cur.p,
+                    old_z,
+                    old_o,
+                    has_old,
+                    hot_zf,
+                    old_o,
+                    &mut child.p,
+                    &mut cur.edge_delta,
+                );
+                cur.edge_z = hot_zf;
+                cur.edge_o = old_o;
+                cur.stage = 1;
+                child.node = hot;
+                child.stage = 0;
+                d += 1;
+            } else {
+                let cold_zf = cold_wf * old_z;
+                if cold_zf > 0.0 {
+                    compute_quad_child_edge(
+                        t,
+                        &cur.p,
+                        old_z,
+                        old_o,
+                        has_old,
+                        cold_zf,
+                        false,
+                        &mut child.p,
+                        &mut cur.edge_delta,
+                    );
+                    cur.edge_z = cold_zf;
+                    cur.edge_o = false;
+                    cur.stage = 2;
+                    child.node = cold;
+                    child.stage = 0;
+                    d += 1;
+                } else if d == 0 {
+                    break;
+                } else {
+                    d -= 1;
+                }
+            }
+        } else if stage == 1 {
+            let (left_slice, right_slice) = st.split_at_mut(d + 1);
+            let (ancestors, cur_slice) = left_slice.split_at_mut(d);
+            let cur = &mut cur_slice[0];
+            let child = &mut right_slice[0];
+            accumulate_edge::<N, INTERACTIONS>(ancestors, cur, child, w, feature_count, out);
+
+            let cold_zf = cur.cold_wf * cur.old_z;
+            if cold_zf > 0.0 {
+                compute_quad_child_edge(
+                    t,
+                    &cur.p,
+                    cur.old_z,
+                    cur.old_o,
+                    cur.has_old,
+                    cold_zf,
+                    false,
+                    &mut child.p,
+                    &mut cur.edge_delta,
+                );
+                cur.edge_z = cold_zf;
+                cur.edge_o = false;
+                cur.stage = 2;
+                child.node = cur.cold_child;
+                child.stage = 0;
+                d += 1;
+            } else if d == 0 {
+                break;
+            } else {
+                d -= 1;
+            }
+        } else {
+            let (left_slice, right_slice) = st.split_at_mut(d + 1);
+            let (ancestors, cur_slice) = left_slice.split_at_mut(d);
+            let cur = &mut cur_slice[0];
+            let child = &right_slice[0];
+            accumulate_edge::<N, INTERACTIONS>(ancestors, cur, child, w, feature_count, out);
+            if d == 0 {
+                break;
+            }
+            d -= 1;
+        }
+    }
+}
+
+fn dispatch_quad<const INTERACTIONS: bool>(
+    tree: &FlatShapTree,
+    row: &[f32],
+    feature_count: usize,
+    use_float_compare: bool,
+    out: &mut [f64],
+) {
+    match select_quad_order(tree.max_depth) {
+        4 => {
+            let mut stack = [QuadDfsFrame::<4>::empty(); 10];
+            quad_tree_shap_dfs::<4, INTERACTIONS>(
+                tree,
+                row,
+                feature_count,
+                use_float_compare,
+                &NODES_4,
+                &WEIGHTS_4,
+                out,
+                &mut stack,
+            );
+        }
+        8 => {
+            let mut stack = [QuadDfsFrame::<8>::empty(); 18];
+            quad_tree_shap_dfs::<8, INTERACTIONS>(
+                tree,
+                row,
+                feature_count,
+                use_float_compare,
+                &NODES_8,
+                &WEIGHTS_8,
+                out,
+                &mut stack,
+            );
+        }
+        16 => {
+            let mut stack = [QuadDfsFrame::<16>::empty(); 34];
+            quad_tree_shap_dfs::<16, INTERACTIONS>(
+                tree,
+                row,
+                feature_count,
+                use_float_compare,
+                &NODES_16,
+                &WEIGHTS_16,
+                out,
+                &mut stack,
+            );
+        }
+        _ => {
+            let mut stack = vec![QuadDfsFrame::<32>::empty(); tree.max_depth + 2];
+            quad_tree_shap_dfs::<32, INTERACTIONS>(
+                tree,
+                row,
+                feature_count,
+                use_float_compare,
+                &NODES_32,
+                &WEIGHTS_32,
+                out,
+                &mut stack,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn quad_tree_shap_tree(
+    tree: &FlatShapTree,
+    row: &[f32],
+    use_float_compare: bool,
+    phi: &mut [f64],
+) {
+    let feature_count = phi.len();
+    dispatch_quad::<false>(tree, row, feature_count, use_float_compare, phi);
+}
+
+#[cfg(test)]
+pub(crate) fn quad_tree_shap_interactions_tree(
+    tree: &FlatShapTree,
+    row: &[f32],
+    feature_count: usize,
+    use_float_compare: bool,
+    matrix_flat: &mut [f64],
+) {
+    dispatch_quad::<true>(tree, row, feature_count, use_float_compare, matrix_flat);
+}
+
+/// Legacy Lundberg recursive TreeSHAP for a single tree.
+/// Used as the runtime fallback for trees with `max_depth > MAX_QUAD_DEPTH`
+/// and as the exact `f64` parity oracle in unit tests.
+pub(crate) fn legacy_tree_shap_tree(
+    tree: &StdTreeNode,
+    row: &[f32],
+    use_float_compare: bool,
+    phi: &mut [f64],
+) {
+    let mut path = Vec::with_capacity(32);
+    ts_recurse(
+        tree,
+        row,
+        &mut path,
+        0,
+        phi,
+        1.0,
+        1.0,
+        usize::MAX,
+        use_float_compare,
+    );
+}
+
+/// Compute SHAP values for a single row using prepared trees.
+pub(crate) fn tree_shap_row(
+    trees: &[PreparedShapTree],
     row: &[f32],
     feature_count: usize,
     use_float_compare: bool,
 ) -> Vec<f64> {
     let mut phi = vec![0.0_f64; feature_count];
     for tree in trees {
-        let mut path = Vec::with_capacity(32);
-        ts_recurse(
-            tree,
-            row,
-            &mut path,
-            0,
-            &mut phi,
-            1.0,
-            1.0,
-            usize::MAX,
-            use_float_compare,
-        );
+        match tree {
+            PreparedShapTree::Quad(flat) => {
+                dispatch_quad::<false>(flat, row, feature_count, use_float_compare, &mut phi);
+            }
+            PreparedShapTree::Legacy(std_tree) => {
+                legacy_tree_shap_tree(std_tree, row, use_float_compare, &mut phi);
+            }
+        }
     }
     phi
 }
@@ -618,87 +1200,113 @@ fn ts_recurse_conditioning(
     }
 }
 
-/// Compute pairwise SHAP interactions for a single row using pre-built
-/// standard trees (Lundberg Algorithm 2).  For each feature j: run TreeSHAP
-/// with j conditioned ON and OFF; the half-difference attributes the
-/// off-diagonal `Φ_ij`.  The diagonal is filled from the row-marginal
-/// invariant `Σ_j Φ_ij == φ_i`.
+/// Legacy Lundberg Algorithm 2 pairwise SHAP interactions for a single tree.
+/// Used as the runtime fallback for trees with `max_depth > MAX_QUAD_DEPTH`
+/// and as the exact `f64` parity oracle in unit tests.
 #[allow(clippy::needless_range_loop)]
-pub(crate) fn tree_shap_interactions_row(
-    trees: &[StdTreeNode],
+pub(crate) fn legacy_tree_shap_interactions_tree(
+    tree: &StdTreeNode,
     row: &[f32],
     feature_count: usize,
     use_float_compare: bool,
-) -> Vec<Vec<f64>> {
-    let mut matrix = vec![vec![0.0_f64; feature_count]; feature_count];
+    matrix_flat: &mut [f64],
+) {
+    let mut phi = vec![0.0_f64; feature_count];
+    legacy_tree_shap_tree(tree, row, use_float_compare, &mut phi);
 
-    // Standard per-feature SHAP for the diagonal.
-    let phi = tree_shap_row(trees, row, feature_count, use_float_compare);
+    let mut row_off_diag = vec![0.0_f64; feature_count];
+    let mut phi_on = vec![0.0_f64; feature_count];
+    let mut phi_off = vec![0.0_f64; feature_count];
+    let mut path_on = Vec::with_capacity(32);
+    let mut path_off = Vec::with_capacity(32);
 
     for j in 0..feature_count {
-        let mut phi_on = vec![0.0_f64; feature_count];
-        let mut phi_off = vec![0.0_f64; feature_count];
-        for tree in trees {
-            let mut path_on = Vec::with_capacity(32);
-            let mut path_off = Vec::with_capacity(32);
-            ts_recurse_conditioning(
-                tree,
-                row,
-                &mut path_on,
-                0,
-                &mut phi_on,
-                1.0,
-                1.0,
-                usize::MAX,
-                use_float_compare,
-                j,
-                ConditioningMode::On,
-                1.0,
-            );
-            ts_recurse_conditioning(
-                tree,
-                row,
-                &mut path_off,
-                0,
-                &mut phi_off,
-                1.0,
-                1.0,
-                usize::MAX,
-                use_float_compare,
-                j,
-                ConditioningMode::Off,
-                1.0,
-            );
-        }
+        phi_on.fill(0.0);
+        phi_off.fill(0.0);
+        path_on.clear();
+        path_off.clear();
+        ts_recurse_conditioning(
+            tree,
+            row,
+            &mut path_on,
+            0,
+            &mut phi_on,
+            1.0,
+            1.0,
+            usize::MAX,
+            use_float_compare,
+            j,
+            ConditioningMode::On,
+            1.0,
+        );
+        ts_recurse_conditioning(
+            tree,
+            row,
+            &mut path_off,
+            0,
+            &mut phi_off,
+            1.0,
+            1.0,
+            usize::MAX,
+            use_float_compare,
+            j,
+            ConditioningMode::Off,
+            1.0,
+        );
         for i in 0..feature_count {
             if i == j {
                 continue;
             }
-            matrix[i][j] = 0.5 * (phi_on[i] - phi_off[i]);
+            let val = 0.5 * (phi_on[i] - phi_off[i]);
+            matrix_flat[i * feature_count + j] += val;
+            row_off_diag[i] += val;
         }
     }
 
-    // Diagonal from row-marginal invariant.
     for i in 0..feature_count {
-        let off_diag: f64 = (0..feature_count)
-            .filter(|&k| k != i)
-            .map(|k| matrix[i][k])
-            .sum();
-        matrix[i][i] = phi[i] - off_diag;
+        matrix_flat[i * feature_count + i] += phi[i] - row_off_diag[i];
     }
-
-    matrix
 }
 
-/// Compute SHAP values for multiple rows using TreeSHAP.
-pub(crate) fn explain_rows_tree_shap(
-    model: &TrainedModel,
-    rows: &[Vec<f32>],
-    binning: Option<&BinningContext>,
-) -> ShapResult<ShapExplanationBatch> {
-    validate_rows(rows, model.feature_count)?;
+/// Compute pairwise SHAP interactions for a single row using prepared trees.
+pub(crate) fn tree_shap_interactions_row(
+    trees: &[PreparedShapTree],
+    row: &[f32],
+    feature_count: usize,
+    use_float_compare: bool,
+) -> Vec<f64> {
+    let mut matrix_flat = vec![0.0_f64; feature_count * feature_count];
+    for tree in trees {
+        match tree {
+            PreparedShapTree::Quad(flat) => {
+                dispatch_quad::<true>(
+                    flat,
+                    row,
+                    feature_count,
+                    use_float_compare,
+                    &mut matrix_flat,
+                );
+            }
+            PreparedShapTree::Legacy(std_tree) => {
+                legacy_tree_shap_interactions_tree(
+                    std_tree,
+                    row,
+                    feature_count,
+                    use_float_compare,
+                    &mut matrix_flat,
+                );
+            }
+        }
+    }
+    matrix_flat
+}
 
-    // Build node lookup and standard trees once for all rows.
+/// Build prepared trees and compute `expected_value` once per model call.
+fn build_prepared_trees(
+    model: &TrainedModel,
+    baseline: Option<&[f32]>,
+    binning: Option<&BinningContext>,
+) -> ShapResult<(Vec<PreparedShapTree>, f32)> {
     let mut nodes_map: HashMap<u64, &TrainedStump> = HashMap::new();
     let mut tree_roots: Vec<u32> = Vec::new();
     for stump in &model.stumps {
@@ -711,10 +1319,7 @@ pub(crate) fn explain_rows_tree_shap(
     tree_roots.sort_unstable();
     tree_roots.dedup();
 
-    let baseline = model.feature_baseline.as_deref();
-    let has_linear = model_has_linear_leaves(model);
-
-    let mut std_trees = Vec::with_capacity(tree_roots.len());
+    let mut prepared_trees = Vec::with_capacity(tree_roots.len());
     let mut expected_value_f64 = model.baseline_prediction as f64;
 
     for &tree_id in &tree_roots {
@@ -725,30 +1330,49 @@ pub(crate) fn explain_rows_tree_shap(
         let root_cover = root_stump.split.left_stats.row_count as f64
             + root_stump.split.right_stats.row_count as f64;
 
-        let tree = build_std_tree(tree_id, 0, 0.0, root_cover, &nodes_map, baseline, binning);
+        let std_tree = build_std_tree(tree_id, 0, 0.0, root_cover, &nodes_map, baseline, binning);
+        let flat = FlatShapTree::from_std_tree(&std_tree);
 
         // E[f_tree(x)] = cover-weighted average leaf value (computed on the
         // constant-part tree).  For linear leaves, the row-dependent
         // deviations sum to 0 in expectation in standardized PL coordinates,
         // so the expected_value is the same under either decomposition.
-        let tree_cover = tree.cover();
-        if tree_cover > 0.0 {
-            expected_value_f64 += tree.cover_weighted_value_sum() / tree_cover;
+        if flat.cover > 0.0 {
+            expected_value_f64 += flat.cover_weighted_value_sum / flat.cover;
         }
 
-        std_trees.push(tree);
+        if flat.max_depth <= MAX_QUAD_DEPTH {
+            prepared_trees.push(PreparedShapTree::Quad(flat));
+        } else {
+            prepared_trees.push(PreparedShapTree::Legacy(std_tree));
+        }
     }
 
-    let expected_value = expected_value_f64 as f32;
+    Ok((prepared_trees, expected_value_f64 as f32))
+}
+
+/// Compute SHAP values for multiple rows using Gauss-Legendre Quadrature
+/// TreeSHAP (with legacy Lundberg fallback for `max_depth > 64`).
+pub(crate) fn explain_rows_tree_shap(
+    model: &TrainedModel,
+    rows: &[Vec<f32>],
+    binning: Option<&BinningContext>,
+) -> ShapResult<ShapExplanationBatch> {
+    validate_rows(rows, model.feature_count)?;
+
+    let baseline = model.feature_baseline.as_deref();
+    let has_linear = model_has_linear_leaves(model);
+    let (prepared_trees, expected_value) = build_prepared_trees(model, baseline, binning)?;
     let use_float_compare = binning.is_some();
 
-    // Rows are independent given the shared `std_trees`; explain them in
+    // Rows are independent given the shared `prepared_trees`; explain them in
     // parallel. Ordering is preserved by the indexed collect.
     let row_contributions = rows
         .par_iter()
         .enumerate()
         .map(|(row_index, row)| {
-            let mut phi = tree_shap_row(&std_trees, row, model.feature_count, use_float_compare);
+            let mut phi =
+                tree_shap_row(&prepared_trees, row, model.feature_count, use_float_compare);
             if has_linear {
                 distribute_linear_terms_for_row(model, row, baseline, binning, &mut phi);
             }
@@ -813,61 +1437,36 @@ pub(crate) fn explain_interactions_from_model(
         );
     }
 
-    // Build node lookup and standard trees once for all rows.
-    let mut nodes_map: HashMap<u64, &TrainedStump> = HashMap::new();
-    let mut tree_roots: Vec<u32> = Vec::new();
-    for stump in &model.stumps {
-        let (tree_id, local_id) = decode_tree_node_id(stump.split.node_id);
-        nodes_map.insert(tree_local_key(tree_id, local_id), stump);
-        if local_id == 0 {
-            tree_roots.push(tree_id);
-        }
-    }
-    tree_roots.sort_unstable();
-    tree_roots.dedup();
-
     let baseline = model.feature_baseline.as_deref();
-    let mut std_trees = Vec::with_capacity(tree_roots.len());
-    let mut expected_value_f64 = model.baseline_prediction as f64;
-
-    for &tree_id in &tree_roots {
-        let root_key = tree_local_key(tree_id, 0);
-        let root_stump = nodes_map.get(&root_key).ok_or_else(|| {
-            ShapError::ContractViolation(format!("missing root stump for tree {tree_id}"))
-        })?;
-        let root_cover = root_stump.split.left_stats.row_count as f64
-            + root_stump.split.right_stats.row_count as f64;
-        let tree = build_std_tree(tree_id, 0, 0.0, root_cover, &nodes_map, baseline, binning);
-        let tree_cover = tree.cover();
-        if tree_cover > 0.0 {
-            expected_value_f64 += tree.cover_weighted_value_sum() / tree_cover;
-        }
-        std_trees.push(tree);
-    }
-
-    let expected_value = expected_value_f64 as f32;
+    let (prepared_trees, expected_value) = build_prepared_trees(model, baseline, binning)?;
     let use_float_compare = binning.is_some();
-
+    let feature_count = model.feature_count;
     let has_linear = model_has_linear_leaves(model);
-    // Rows are independent given the shared `std_trees`; explain them in
+
+    // Rows are independent given the shared `prepared_trees`; explain them in
     // parallel. Ordering is preserved by the indexed collect.
     let all_matrices: Vec<Vec<Vec<f32>>> = rows
         .par_iter()
         .map(|row| {
-            let mut matrix_f64 =
-                tree_shap_interactions_row(&std_trees, row, model.feature_count, use_float_compare);
+            let mut matrix_flat =
+                tree_shap_interactions_row(&prepared_trees, row, feature_count, use_float_compare);
 
             if has_linear {
-                let mut linear_phi = vec![0.0_f64; model.feature_count];
+                let mut linear_phi = vec![0.0_f64; feature_count];
                 distribute_linear_terms_for_row(model, row, baseline, binning, &mut linear_phi);
-                for i in 0..model.feature_count {
-                    matrix_f64[i][i] += linear_phi[i];
+                for i in 0..feature_count {
+                    matrix_flat[i * feature_count + i] += linear_phi[i];
                 }
             }
 
-            matrix_f64
-                .into_iter()
-                .map(|inner| inner.into_iter().map(|v| v as f32).collect())
+            (0..feature_count)
+                .map(|i| {
+                    let row_start = i * feature_count;
+                    matrix_flat[row_start..row_start + feature_count]
+                        .iter()
+                        .map(|&v| v as f32)
+                        .collect()
+                })
                 .collect()
         })
         .collect();
