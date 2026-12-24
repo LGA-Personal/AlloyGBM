@@ -61,7 +61,7 @@ mod types;
 pub use build_round::build_joint_round;
 pub use fit::{
     build_joint_metadata, fit_joint_multi_output, fit_joint_multi_output_with_categorical,
-    fit_joint_multi_output_with_warm_start,
+    fit_joint_multi_output_with_context, fit_joint_multi_output_with_warm_start,
 };
 pub use types::{
     JointObjective, JointPredictor, JointRoundResult, JointTrainingSummary, JointWarmStartState,

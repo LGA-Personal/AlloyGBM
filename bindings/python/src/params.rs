@@ -155,6 +155,7 @@ pub(crate) fn build_train_params(
     leaf_solver: LeafSolverKind,
     dro_config: Option<DroConfig>,
     neutralization_config: Option<FactorNeutralizationConfig>,
+    neutralization_per_era: bool,
     boosting_mode: BoostingMode,
     tweedie_variance_power: f32,
     poisson_max_delta_step: f32,
@@ -186,6 +187,7 @@ pub(crate) fn build_train_params(
         leaf_solver,
         dro_config,
         neutralization_config,
+        neutralization_per_era,
         boosting_mode,
         tweedie_variance_power,
         poisson_max_delta_step,
@@ -307,9 +309,10 @@ pub(crate) fn parse_neutralization_config(
         "pre_target" => NeutralizationKind::PreTarget,
         "per_round_gradient" => NeutralizationKind::PerRoundGradient,
         "split_penalty" => NeutralizationKind::SplitPenalty,
+        "exposure_penalty" => NeutralizationKind::ExposurePenalty,
         other => {
             return Err(PyValueError::new_err(format!(
-                "neutralization must be 'none', 'pre_target', 'per_round_gradient', or 'split_penalty', got '{other}'"
+                "neutralization must be 'none', 'pre_target', 'per_round_gradient', 'split_penalty', or 'exposure_penalty', got '{other}'"
             )));
         }
     };
@@ -323,9 +326,13 @@ pub(crate) fn parse_neutralization_config(
             "factor_penalty must be finite and >= 0",
         ));
     }
-    if kind != NeutralizationKind::SplitPenalty && factor_penalty != 0.0 {
+    if !matches!(
+        kind,
+        NeutralizationKind::SplitPenalty | NeutralizationKind::ExposurePenalty
+    ) && factor_penalty != 0.0
+    {
         return Err(PyValueError::new_err(
-            "factor_penalty is only valid with neutralization='split_penalty'",
+            "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'",
         ));
     }
     Ok(match kind {

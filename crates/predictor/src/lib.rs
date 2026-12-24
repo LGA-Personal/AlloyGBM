@@ -2427,6 +2427,7 @@ mod tests {
             dro_config: None,
             leaf_model: LeafModelKind::Constant,
             neutralization_config: None,
+            neutralization_per_era: false,
             boosting_mode: alloygbm_core::BoostingMode::Standard,
             tweedie_variance_power: 1.5,
             poisson_max_delta_step: 0.7,

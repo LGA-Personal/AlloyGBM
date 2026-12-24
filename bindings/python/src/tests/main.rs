@@ -474,6 +474,7 @@ fn fixture_params() -> TrainParams {
         leaf_solver: alloygbm_core::LeafSolverKind::Standard,
         dro_config: None,
         neutralization_config: None,
+        neutralization_per_era: false,
         boosting_mode: alloygbm_core::BoostingMode::Standard,
         tweedie_variance_power: 1.5,
         poisson_max_delta_step: 0.7,
@@ -1401,6 +1402,7 @@ fn legacy_multiclass_categorical_artifact_predicts_but_refuses_resave() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
     let bytes = model
         .to_artifact_bytes()

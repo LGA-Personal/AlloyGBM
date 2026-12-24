@@ -298,9 +298,14 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
                 "factor_penalty must be finite and >= 0".to_string(),
             ));
         }
-        if config.kind != NeutralizationKind::SplitPenalty && config.split_penalty != 0.0 {
+        if !matches!(
+            config.kind,
+            NeutralizationKind::SplitPenalty | NeutralizationKind::ExposurePenalty
+        ) && config.split_penalty != 0.0
+        {
             return Err(CoreError::InvalidConfig(
-                "factor_penalty is only valid with neutralization='split_penalty'".to_string(),
+                "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'"
+                    .to_string(),
             ));
         }
         if config.kind == NeutralizationKind::SplitPenalty
@@ -310,6 +315,16 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
                 "neutralization='split_penalty' requires leaf_model='constant'".to_string(),
             ));
         }
+    }
+    if params.neutralization_per_era
+        && !params
+            .neutralization_config
+            .is_some_and(|config| config.kind == NeutralizationKind::ExposurePenalty)
+    {
+        return Err(CoreError::InvalidConfig(
+            "neutralization_per_era is only valid with neutralization='exposure_penalty'"
+                .to_string(),
+        ));
     }
 
     if params.leaf_solver == LeafSolverKind::Dro {

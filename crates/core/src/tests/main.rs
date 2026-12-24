@@ -1787,6 +1787,8 @@ fn neutralization_metadata_roundtrips_all_kinds() {
                 ridge_lambda: 1.5e-3,
                 split_penalty: 0.25,
             },
+            per_era: false,
+            feature_only: false,
         };
         let bytes = encode_neutralization_metadata_payload(&payload);
         let decoded = decode_neutralization_metadata_payload(&bytes).unwrap();
@@ -1802,6 +1804,8 @@ fn neutralization_metadata_rejects_bad_version() {
             ridge_lambda: 1e-6,
             split_penalty: 0.0,
         },
+        per_era: false,
+        feature_only: false,
     });
     bytes[0] = 2; // bump version byte
     assert!(decode_neutralization_metadata_payload(&bytes).is_err());
@@ -1809,15 +1813,22 @@ fn neutralization_metadata_rejects_bad_version() {
 
 #[test]
 fn neutralization_metadata_rejects_bad_kind() {
-    let mut bytes = encode_neutralization_metadata_payload(&NeutralizationMetadataPayload {
-        config: FactorNeutralizationConfig {
-            kind: NeutralizationKind::PerRoundGradient,
-            ridge_lambda: 1e-6,
-            split_penalty: 0.0,
-        },
-    });
-    bytes[2] = 99; // bogus kind byte
-    assert!(decode_neutralization_metadata_payload(&bytes).is_err());
+    for bad_kind in [4_u8, 99_u8] {
+        let mut bytes = encode_neutralization_metadata_payload(&NeutralizationMetadataPayload {
+            config: FactorNeutralizationConfig {
+                kind: NeutralizationKind::PerRoundGradient,
+                ridge_lambda: 1e-6,
+                split_penalty: 0.0,
+            },
+            per_era: false,
+            feature_only: false,
+        });
+        bytes[2] = bad_kind;
+        assert!(
+            decode_neutralization_metadata_payload(&bytes).is_err(),
+            "kind byte {bad_kind} must be rejected"
+        );
+    }
 }
 
 #[test]
@@ -1828,6 +1839,8 @@ fn neutralization_metadata_rejects_trailing_bytes() {
             ridge_lambda: 1e-6,
             split_penalty: 0.1,
         },
+        per_era: false,
+        feature_only: false,
     });
     bytes.push(0);
 
@@ -2316,4 +2329,66 @@ fn append_parts_matches_append() {
             .is_err(),
         "two features need three offsets"
     );
+}
+
+#[test]
+fn exposure_penalty_metadata_round_trips_every_flag_combination() {
+    for (per_era, feature_only) in [(false, false), (true, false), (false, true), (true, true)] {
+        let payload = NeutralizationMetadataPayload {
+            config: FactorNeutralizationConfig {
+                kind: NeutralizationKind::ExposurePenalty,
+                ridge_lambda: 1e-6,
+                split_penalty: 7.5,
+            },
+            per_era,
+            feature_only,
+        };
+        let (kind, bytes) = encode_any_neutralization_metadata_section(&payload);
+        assert_eq!(kind, ModelSectionKind::ExposurePenaltyMetadata);
+        assert_eq!(kind.to_u32(), 15);
+        assert_eq!(ModelSectionKind::from_u32(15), kind);
+        assert_eq!(bytes, encode_exposure_penalty_metadata_payload(&payload));
+        assert_eq!(
+            decode_exposure_penalty_metadata_payload(&bytes).unwrap(),
+            payload
+        );
+    }
+}
+
+#[test]
+fn non_exposure_neutralization_still_uses_kind_14() {
+    let payload = NeutralizationMetadataPayload::from_config(FactorNeutralizationConfig {
+        kind: NeutralizationKind::PerRoundGradient,
+        ridge_lambda: 1e-3,
+        split_penalty: 0.0,
+    });
+    let (kind, bytes) = encode_any_neutralization_metadata_section(&payload);
+    assert_eq!(kind, ModelSectionKind::NeutralizationMetadata);
+    assert_eq!(bytes, encode_neutralization_metadata_payload(&payload));
+}
+
+#[test]
+fn exposure_penalty_metadata_rejects_malformed_payloads() {
+    let good = encode_exposure_penalty_metadata_payload(&NeutralizationMetadataPayload {
+        config: FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda: 1e-6,
+            split_penalty: 2.0,
+        },
+        per_era: true,
+        feature_only: false,
+    });
+    let mut bad_version = good.clone();
+    bad_version[0] = 2;
+    assert!(decode_exposure_penalty_metadata_payload(&bad_version).is_err());
+    let mut bad_flags = good.clone();
+    bad_flags[2] = 0b100;
+    assert!(decode_exposure_penalty_metadata_payload(&bad_flags).is_err());
+    let mut negative_penalty = good.clone();
+    negative_penalty[3..7].copy_from_slice(&(-1.0_f32).to_le_bytes());
+    assert!(decode_exposure_penalty_metadata_payload(&negative_penalty).is_err());
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert!(decode_exposure_penalty_metadata_payload(&trailing).is_err());
+    assert!(decode_exposure_penalty_metadata_payload(&good[..10]).is_err());
 }

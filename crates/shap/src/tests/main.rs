@@ -2701,6 +2701,7 @@ fn quad_treeshap_multiclass_and_joint_per_output_parity() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
     let mc_bytes = mc_model.to_artifact_bytes().expect("mc serializes");
     let rows = fixture_rows();

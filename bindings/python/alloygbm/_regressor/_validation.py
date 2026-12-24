@@ -195,6 +195,9 @@ class _ValidationMixin:
                 raise ValueError("factor_exposures were provided but neutralization='none'")
             return None, 0, 0, None
         if factor_exposures is None:
+            if self.neutralization == "exposure_penalty":
+                self.factor_exposure_diagnostics_ = None
+                return None, 0, 0, None
             raise ValueError("factor_exposures are required when neutralization is active")
         import numpy as np
 
@@ -372,6 +375,7 @@ class _ValidationMixin:
         self._fit_neutralization = self.neutralization
         self._fit_factor_neutralization_lambda = self.factor_neutralization_lambda
         self._fit_factor_penalty = self.factor_penalty
+        self._fit_neutralization_per_era = self.neutralization_per_era
 
     def _fitted_neutralization_contract(self) -> tuple[str, float, float]:
         fit_neutralization = getattr(self, "_fit_neutralization", None)
@@ -384,6 +388,12 @@ class _ValidationMixin:
         if fit_penalty is None:
             fit_penalty = getattr(self, "factor_penalty", 0.0)
         return str(fit_neutralization), float(fit_lambda), float(fit_penalty)
+
+    def _fitted_neutralization_per_era(self) -> bool:
+        fit_per_era = getattr(self, "_fit_neutralization_per_era", None)
+        if fit_per_era is None:
+            return bool(getattr(self, "neutralization_per_era", False))
+        return bool(fit_per_era)
 
     @staticmethod
     def _raise_if_neutralized_warm_start_contract(
@@ -399,8 +409,10 @@ class _ValidationMixin:
         the model size and surface a sensitive dataset), so the contract is
         positional — passing a different matrix changes which directions are
         projected away and breaks numerical equivalence to fresh training.
+        ``exposure_penalty`` permits ``factor_exposures=None`` because it can
+        neutralize directly against the training numerical features.
         """
-        if fit_neutralization == "none":
+        if fit_neutralization in ("none", "exposure_penalty"):
             return
         if factor_exposures is None:
             raise ValueError(
@@ -416,18 +428,18 @@ class _ValidationMixin:
         init_penalty: float | None,
         *,
         origin: str,
+        init_per_era: bool | None = None,
     ) -> None:
         """Reject warm-start when the init model's neutralization mode (or
-        its ``factor_neutralization_lambda`` / ``factor_penalty``) does not
-        match the current estimator.
+        its ``factor_neutralization_lambda`` / ``factor_penalty`` /
+        ``neutralization_per_era``) does not match the current estimator.
 
         Resuming training under a different mode silently changes the
         boosting path (e.g. ``per_round_gradient`` projects gradients each
         round while ``pre_target`` residualizes the targets once), so the
         resumed model is not equivalent to a fresh ``N+M``-round fit under
         either configuration.  We therefore require an exact match for
-        ``neutralization``, ``factor_neutralization_lambda``, and
-        ``factor_penalty``.
+        ``neutralization`` and the hyperparameters consumed by that mode.
 
         ``origin`` is ``"init_model"`` or ``"warm_start"`` and is used to
         produce a user-facing error message that names the offending
@@ -442,22 +454,32 @@ class _ValidationMixin:
             )
         if init_neutralization == "none":
             return
-        # Lambda comparison — None matches None; otherwise require numerical
-        # equality (these are user-supplied floats, so an exact match is the
-        # correct contract).
-        if init_lambda != self.factor_neutralization_lambda:
+        # Lambda comparison — exposure_penalty does not consume ridge lambda.
+        if (
+            init_neutralization != "exposure_penalty"
+            and init_lambda != self.factor_neutralization_lambda
+        ):
             raise ValueError(
                 f"{origin} factor_neutralization_lambda={init_lambda!r} does not "
                 f"match current estimator factor_neutralization_lambda="
                 f"{self.factor_neutralization_lambda!r}"
             )
-        # split_penalty only consumes factor_penalty; other modes ignore it,
-        # so the mismatch only matters when both sides are split_penalty.
-        if init_neutralization == "split_penalty" and init_penalty != self.factor_penalty:
+        # split_penalty and exposure_penalty consume factor_penalty; other modes ignore it.
+        if (
+            init_neutralization in ("split_penalty", "exposure_penalty")
+            and init_penalty != self.factor_penalty
+        ):
             raise ValueError(
                 f"{origin} factor_penalty={init_penalty!r} does not match "
                 f"current estimator factor_penalty={self.factor_penalty!r}"
             )
+        if init_neutralization == "exposure_penalty" and init_per_era is not None:
+            curr_per_era = bool(getattr(self, "neutralization_per_era", False))
+            if bool(init_per_era) != curr_per_era:
+                raise ValueError(
+                    f"{origin} neutralization_per_era={bool(init_per_era)!r} does not match "
+                    f"current estimator neutralization_per_era={curr_per_era!r}"
+                )
 
     @staticmethod
     def _build_evals_result(summary: object) -> dict:

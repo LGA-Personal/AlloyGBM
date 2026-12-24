@@ -572,6 +572,35 @@ leaf scaling when storing leaves. ``split_penalty`` performs additional
 factor-exposure work during split search and should be treated as the slowest
 neutralization mode until production-scale benchmarks justify stronger claims.
 
+``neutralization="exposure_penalty"`` adds a spectral-normalized,
+learning-rate-damped exposure penalty that penalizes the correlation of the
+running ensemble predictions with risk factors using ``factor_penalty`` as λ.
+When ``factor_exposures`` is provided, it penalizes exposure to those columns;
+when omitted (feature-only mode), it penalizes exposure to numeric input
+features while skipping native and target-encoded categorical columns.
+``neutralization_per_era: bool = False`` computes and applies the exposure
+penalty independently per era using ``time_index``.
+
+For fixed global ``factor_exposures``, ``per_round_gradient`` generally
+achieves stronger neutralization and higher alpha correlation than
+``exposure_penalty`` across λ values. Prefer ``exposure_penalty`` for
+per-era rotating exposures (``neutralization_per_era=True``) or feature-only
+neutralization without a separate exposure matrix.
+
+Known limitations:
+
+- Empirical quantile leaf refinement (``objective="quantile"``) is skipped
+  whenever ``exposure_penalty`` is active, which can degrade quantile
+  calibration even at small λ (e.g., ``0.902 → 0.936`` at the 0.9 quantile
+  with λ = 0.1).
+
+Saved models record the ``exposure_penalty`` settings (λ,
+``neutralization_per_era``, and whether it neutralized against the training
+features) in their own ``ExposurePenaltyMetadata`` artifact section (kind 15),
+so they survive ``save_model`` / ``load_model``, pickling and raw
+``artifact_bytes``. Earlier 1.x readers skip that section and still load and
+predict with the model. Prediction never reads it.
+
 Compatibility:
 
 .. list-table::

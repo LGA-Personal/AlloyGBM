@@ -141,6 +141,13 @@ pub enum ModelSectionKind {
     /// gradients/targets/split-gains; the trained leaf values already bake in
     /// the projection). Absent when `neutralization_config` is None / inert.
     NeutralizationMetadata,
+    /// Optional artifact section recording the `exposure_penalty`
+    /// neutralization settings (penalty, ridge lambda, per-era and
+    /// feature-only flags) that were active during training. Metadata only:
+    /// prediction never reads it. Kept apart from `NeutralizationMetadata`
+    /// (kind 14) so 1.x readers that predate it skip it as an unknown section
+    /// instead of rejecting an unknown kind-14 payload.
+    ExposurePenaltyMetadata,
     Unknown(u32),
 }
 
@@ -161,6 +168,7 @@ impl ModelSectionKind {
             Self::DartTreeWeights => 12,
             Self::MultiOutputLeafValues => 13,
             Self::NeutralizationMetadata => 14,
+            Self::ExposurePenaltyMetadata => 15,
             Self::Unknown(value) => value,
         }
     }
@@ -181,6 +189,7 @@ impl ModelSectionKind {
             12 => Self::DartTreeWeights,
             13 => Self::MultiOutputLeafValues,
             14 => Self::NeutralizationMetadata,
+            15 => Self::ExposurePenaltyMetadata,
             other => Self::Unknown(other),
         }
     }
@@ -946,9 +955,29 @@ pub fn decode_optional_dro_metadata_artifact_section(
 
 /// Optional artifact section recording the factor neutralization configuration.
 /// Metadata only — prediction never reads it. Mirrors `DroMetadataPayload`.
+///
+/// `per_era` and `feature_only` only apply to `NeutralizationKind::ExposurePenalty`,
+/// which is written to its own `ExposurePenaltyMetadata` section (kind 15); the
+/// kind-14 codec ignores them and decodes them as `false`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NeutralizationMetadataPayload {
     pub config: FactorNeutralizationConfig,
+    /// `exposure_penalty` was computed per era (`neutralization_per_era=True`).
+    pub per_era: bool,
+    /// `exposure_penalty` neutralized against the training features because no
+    /// `factor_exposures` were supplied.
+    pub feature_only: bool,
+}
+
+impl NeutralizationMetadataPayload {
+    /// Payload for a non-exposure-penalty config (both flags `false`).
+    pub fn from_config(config: FactorNeutralizationConfig) -> Self {
+        Self {
+            config,
+            per_era: false,
+            feature_only: false,
+        }
+    }
 }
 
 pub fn encode_neutralization_metadata_payload(payload: &NeutralizationMetadataPayload) -> Vec<u8> {
@@ -959,6 +988,10 @@ pub fn encode_neutralization_metadata_payload(payload: &NeutralizationMetadataPa
         NeutralizationKind::PreTarget => 1,
         NeutralizationKind::PerRoundGradient => 2,
         NeutralizationKind::SplitPenalty => 3,
+        // ExposurePenalty omits the NeutralizationMetadata section to keep
+        // v1.0.0 binary artifacts forward-compatible; fall back to 0 if a
+        // caller invokes this helper directly.
+        NeutralizationKind::ExposurePenalty => 0,
     });
     buf.extend_from_slice(&payload.config.ridge_lambda.to_le_bytes());
     buf.extend_from_slice(&payload.config.split_penalty.to_le_bytes());
@@ -1003,12 +1036,81 @@ pub fn decode_neutralization_metadata_payload(
             "neutralization metadata split_penalty must be finite and >= 0".to_string(),
         ));
     }
-    Ok(NeutralizationMetadataPayload {
-        config: FactorNeutralizationConfig {
+    Ok(NeutralizationMetadataPayload::from_config(
+        FactorNeutralizationConfig {
             kind,
             ridge_lambda,
             split_penalty,
         },
+    ))
+}
+
+const EXPOSURE_PENALTY_METADATA_LEN: usize = 11;
+const EXPOSURE_PENALTY_FLAG_PER_ERA: u8 = 0b01;
+const EXPOSURE_PENALTY_FLAG_FEATURE_ONLY: u8 = 0b10;
+
+/// Encode the `ExposurePenaltyMetadata` section (kind 15): a `u16` version,
+/// a flags byte (bit 0 per-era, bit 1 feature-only), then the penalty
+/// (`split_penalty`) and `ridge_lambda` as little-endian `f32`.
+pub fn encode_exposure_penalty_metadata_payload(
+    payload: &NeutralizationMetadataPayload,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(EXPOSURE_PENALTY_METADATA_LEN);
+    buf.extend_from_slice(&1u16.to_le_bytes()); // version
+    let mut flags = 0u8;
+    if payload.per_era {
+        flags |= EXPOSURE_PENALTY_FLAG_PER_ERA;
+    }
+    if payload.feature_only {
+        flags |= EXPOSURE_PENALTY_FLAG_FEATURE_ONLY;
+    }
+    buf.push(flags);
+    buf.extend_from_slice(&payload.config.split_penalty.to_le_bytes());
+    buf.extend_from_slice(&payload.config.ridge_lambda.to_le_bytes());
+    buf
+}
+
+pub fn decode_exposure_penalty_metadata_payload(
+    bytes: &[u8],
+) -> CoreResult<NeutralizationMetadataPayload> {
+    if bytes.len() != EXPOSURE_PENALTY_METADATA_LEN {
+        return Err(CoreError::Validation(format!(
+            "exposure penalty metadata section length must be {EXPOSURE_PENALTY_METADATA_LEN} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let version = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if version != 1 {
+        return Err(CoreError::Validation(format!(
+            "unsupported exposure penalty metadata version: {version}"
+        )));
+    }
+    let flags = bytes[2];
+    if flags & !(EXPOSURE_PENALTY_FLAG_PER_ERA | EXPOSURE_PENALTY_FLAG_FEATURE_ONLY) != 0 {
+        return Err(CoreError::Validation(format!(
+            "exposure penalty metadata contains unknown flags: {flags}"
+        )));
+    }
+    let split_penalty = f32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
+    if !split_penalty.is_finite() || split_penalty < 0.0 {
+        return Err(CoreError::Validation(
+            "exposure penalty metadata penalty must be finite and >= 0".to_string(),
+        ));
+    }
+    let ridge_lambda = f32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]);
+    if !ridge_lambda.is_finite() || ridge_lambda < 0.0 {
+        return Err(CoreError::Validation(
+            "exposure penalty metadata ridge_lambda must be finite and >= 0".to_string(),
+        ));
+    }
+    Ok(NeutralizationMetadataPayload {
+        config: FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda,
+            split_penalty,
+        },
+        per_era: flags & EXPOSURE_PENALTY_FLAG_PER_ERA != 0,
+        feature_only: flags & EXPOSURE_PENALTY_FLAG_FEATURE_ONLY != 0,
     })
 }
 
@@ -1023,6 +1125,45 @@ pub fn decode_optional_neutralization_metadata_artifact_section(
     Ok(Some(decode_neutralization_metadata_payload(
         &section.payload,
     )?))
+}
+
+/// Read the training-time neutralization record from either the
+/// `NeutralizationMetadata` (kind 14) or the `ExposurePenaltyMetadata`
+/// (kind 15) section. An artifact carries at most one of the two.
+pub fn decode_optional_any_neutralization_metadata_artifact_section(
+    sections: &[ModelArtifactSection],
+) -> CoreResult<Option<NeutralizationMetadataPayload>> {
+    let standard = decode_optional_neutralization_metadata_artifact_section(sections)?;
+    let exposure =
+        match optional_single_section(sections, ModelSectionKind::ExposurePenaltyMetadata)? {
+            Some(section) => Some(decode_exposure_penalty_metadata_payload(&section.payload)?),
+            None => None,
+        };
+    match (standard, exposure) {
+        (Some(_), Some(_)) => Err(CoreError::Validation(
+            "artifact must not contain both NeutralizationMetadata and ExposurePenaltyMetadata sections"
+                .to_string(),
+        )),
+        (standard, exposure) => Ok(standard.or(exposure)),
+    }
+}
+
+/// Encode a neutralization record as `(section kind, payload)`: exposure
+/// penalty goes to its own kind-15 section, every other kind to kind 14.
+pub fn encode_any_neutralization_metadata_section(
+    payload: &NeutralizationMetadataPayload,
+) -> (ModelSectionKind, Vec<u8>) {
+    if payload.config.kind == NeutralizationKind::ExposurePenalty {
+        (
+            ModelSectionKind::ExposurePenaltyMetadata,
+            encode_exposure_penalty_metadata_payload(payload),
+        )
+    } else {
+        (
+            ModelSectionKind::NeutralizationMetadata,
+            encode_neutralization_metadata_payload(payload),
+        )
+    }
 }
 
 // ── Linear-leaf coefficients section ─────────────────────────────────────────

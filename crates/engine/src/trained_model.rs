@@ -5,18 +5,18 @@ use alloygbm_core::{
     FeatureBaselinePayload, LeafValue, LinearLeaf, LinearLeafCoefficientsPayload, LinearLeafEntry,
     MODEL_FORMAT_V1, ModelMetadata, ModelSectionKind, MorphMetadataPayload,
     NativeCategoricalSplitsPayload, NeutralizationMetadataPayload,
+    decode_optional_any_neutralization_metadata_artifact_section,
     decode_optional_categorical_state_section_v1, decode_optional_dart_tree_weights_section,
     decode_optional_dro_metadata_artifact_section, decode_optional_feature_baseline_section,
     decode_optional_linear_leaf_coefficients_section,
     decode_optional_morph_metadata_artifact_section,
-    decode_optional_native_categorical_splits_section,
-    decode_optional_neutralization_metadata_artifact_section, deserialize_model_artifact_v1,
-    encode_categorical_state_payload_v1, encode_dart_tree_weights_payload,
-    encode_dro_metadata_payload, encode_feature_baseline_payload,
+    decode_optional_native_categorical_splits_section, deserialize_model_artifact_v1,
+    encode_any_neutralization_metadata_section, encode_categorical_state_payload_v1,
+    encode_dart_tree_weights_payload, encode_dro_metadata_payload, encode_feature_baseline_payload,
     encode_linear_leaf_coefficients_payload, encode_morph_metadata_payload,
-    encode_native_categorical_splits_payload, encode_neutralization_metadata_payload,
-    format_required_section_auto_mode_error, format_required_section_mode_error,
-    serialize_model_artifact_v1, validate_categorical_state_payload_v1,
+    encode_native_categorical_splits_payload, format_required_section_auto_mode_error,
+    format_required_section_mode_error, serialize_model_artifact_v1,
+    validate_categorical_state_payload_v1,
 };
 
 use crate::artifact::{
@@ -242,13 +242,11 @@ impl TrainedModel {
                 encode_dro_metadata_payload(dro),
             ));
         }
-        // Neutralization metadata section (optional — only for joint artifacts with
-        // factor neutralization active at training time).
+        // Neutralization metadata section (optional — joint artifacts with factor
+        // neutralization active at training time, and any artifact trained with
+        // `exposure_penalty`, which is written to its own kind-15 section).
         if let Some(neut) = self.neutralization_metadata.as_ref() {
-            sections.push((
-                ModelSectionKind::NeutralizationMetadata,
-                encode_neutralization_metadata_payload(neut),
-            ));
+            sections.push(encode_any_neutralization_metadata_section(neut));
         }
         // Linear leaf coefficients section (optional — only for pl-tree artifacts)
         {
@@ -512,7 +510,7 @@ impl TrainedModel {
         model.dro_metadata = decode_optional_dro_metadata_artifact_section(&parsed.sections)
             .map_err(EngineError::from)?;
         model.neutralization_metadata =
-            decode_optional_neutralization_metadata_artifact_section(&parsed.sections)
+            decode_optional_any_neutralization_metadata_artifact_section(&parsed.sections)
                 .map_err(EngineError::from)?;
 
         // Decode optional linear leaf coefficients section and backfill LeafValue::Linear on stumps.
