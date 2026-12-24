@@ -1858,6 +1858,7 @@ mod tests {
             objective: "multiclass_softmax".to_string(),
             morph_metadata: None,
             dro_metadata: None,
+            neutralization_metadata: None,
         };
 
         let weights = multiclass_warm_start_dart_weights(&model)

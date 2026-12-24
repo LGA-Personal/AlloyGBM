@@ -9311,6 +9311,7 @@ fn test_multiclass_trained_model_artifact_roundtrip() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
 
     let bytes = model.to_artifact_bytes().expect("serialize should succeed");
@@ -9356,6 +9357,7 @@ fn multiclass_artifact_rejects_metadata_class_count_mismatch() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
     let bytes = model.to_artifact_bytes().expect("artifact serializes");
     let parsed = deserialize_model_artifact_v1(&bytes).expect("artifact decodes");
@@ -9385,6 +9387,7 @@ fn multiclass_artifact_rejects_non_multiclass_objective() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
     let parsed = deserialize_model_artifact_v1(&model.to_artifact_bytes().unwrap()).unwrap();
     let mut metadata = parsed.contract.metadata;
@@ -9412,6 +9415,7 @@ fn multiclass_serialization_rejects_non_multiclass_objective() {
         objective: "squared_error".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
 
     let error = model
@@ -9438,6 +9442,7 @@ fn multiclass_dart_artifact_roundtrip_preserves_class_major_stump_weights() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
 
     let bytes = model.to_artifact_bytes().expect("serialize DART model");
@@ -9481,6 +9486,7 @@ fn multiclass_artifact_roundtrip_preserves_native_categorical_bitsets() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
 
     let bytes = model
@@ -9636,6 +9642,7 @@ fn test_multiclass_trained_model_rounds_completed() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
     assert_eq!(model.rounds_completed(), 4);
 }
@@ -10423,6 +10430,8 @@ fn trained_model_roundtrips_neutralization_metadata_when_some() {
                 ridge_lambda: 5e-4,
                 split_penalty: 0.0,
             },
+            per_era: false,
+            feature_only: false,
         }),
     };
     let bytes = model.to_artifact_bytes().expect("encode");
@@ -11360,8 +11369,10 @@ fn exposure_penalty_per_era_handles_rotating_factor_signs() {
 }
 
 #[test]
-fn exposure_penalty_trainer_modes_and_omits_neutralization_metadata() {
-    use alloygbm_core::{FactorNeutralizationConfig, NeutralizationKind};
+fn exposure_penalty_trainer_modes_record_exposure_penalty_metadata() {
+    use alloygbm_core::{
+        FactorNeutralizationConfig, NeutralizationKind, NeutralizationMetadataPayload,
+    };
 
     let controls =
         IterationControls::new(3, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("valid controls");
@@ -11369,7 +11380,8 @@ fn exposure_penalty_trainer_modes_and_omits_neutralization_metadata() {
     let mut dataset = sample_dataset();
     dataset.time_index = Some(vec![0, 0, 1, 1]);
 
-    // Feature-only global regression, omitting NeutralizationMetadata section.
+    // Feature-only global regression: the settings go to the kind-15
+    // ExposurePenaltyMetadata section, never to kind 14.
     let params = TrainParams {
         neutralization_config: Some(FactorNeutralizationConfig {
             kind: NeutralizationKind::ExposurePenalty,
@@ -11388,7 +11400,12 @@ fn exposure_penalty_trainer_modes_and_omits_neutralization_metadata() {
             controls,
         )
         .expect("exposure_penalty regression fit");
-    assert!(summary.model.neutralization_metadata.is_none());
+    let expected = NeutralizationMetadataPayload {
+        config: params.neutralization_config.expect("config"),
+        per_era: false,
+        feature_only: true,
+    };
+    assert_eq!(summary.model.neutralization_metadata, Some(expected));
     let artifact = summary.model.to_artifact_bytes().expect("serialize");
     let parsed = deserialize_model_artifact_v1(&artifact).expect("deserialize");
     assert!(
@@ -11397,6 +11414,17 @@ fn exposure_penalty_trainer_modes_and_omits_neutralization_metadata() {
             .iter()
             .all(|s| s.descriptor.kind != ModelSectionKind::NeutralizationMetadata)
     );
+    assert_eq!(
+        parsed
+            .sections
+            .iter()
+            .filter(|s| s.descriptor.kind == ModelSectionKind::ExposurePenaltyMetadata)
+            .count(),
+        1
+    );
+    let reloaded = TrainedModel::from_artifact_bytes(&artifact).expect("reload");
+    assert_eq!(reloaded.neutralization_metadata, Some(expected));
+    assert_eq!(reloaded.to_artifact_bytes().expect("reserialize"), artifact);
     assert!(
         summary
             .diagnostics_per_round
@@ -11423,7 +11451,23 @@ fn exposure_penalty_trainer_modes_and_omits_neutralization_metadata() {
             controls,
         )
         .expect("exposure_penalty poisson fit");
-    assert!(glm_summary.model.neutralization_metadata.is_none());
+    let glm_expected = NeutralizationMetadataPayload {
+        config: params.neutralization_config.expect("config"),
+        per_era: true,
+        feature_only: false,
+    };
+    assert_eq!(
+        glm_summary.model.neutralization_metadata,
+        Some(glm_expected)
+    );
+    let glm_reloaded = TrainedModel::from_artifact_bytes(
+        &glm_summary
+            .model
+            .to_artifact_bytes()
+            .expect("glm serialize"),
+    )
+    .expect("glm reload");
+    assert_eq!(glm_reloaded.neutralization_metadata, Some(glm_expected));
 
     // Multiclass softmax with exposure_penalty and factor_exposures=None.
     let mut mc_dataset = dataset.clone();
@@ -11439,6 +11483,30 @@ fn exposure_penalty_trainer_modes_and_omits_neutralization_metadata() {
         )
         .expect("exposure_penalty multiclass fit");
     assert!(!mc_summary.diagnostics_per_round.is_empty());
+    assert_eq!(mc_summary.model.neutralization_metadata, Some(expected));
+    let mc_artifact = mc_summary.model.to_artifact_bytes().expect("mc serialize");
+    let mc_reloaded = MultiClassTrainedModel::from_artifact_bytes(&mc_artifact).expect("mc reload");
+    assert_eq!(mc_reloaded.neutralization_metadata, Some(expected));
+
+    // Configurations without the penalty keep writing no neutralization record.
+    let plain = Trainer::new(TrainParams::default())
+        .expect("valid default params")
+        .fit_iterations_with_summary(
+            &dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &SquaredErrorObjective,
+            controls,
+        )
+        .expect("plain fit");
+    assert!(plain.model.neutralization_metadata.is_none());
+    let plain_parsed =
+        deserialize_model_artifact_v1(&plain.model.to_artifact_bytes().expect("plain bytes"))
+            .expect("plain parse");
+    assert!(plain_parsed.sections.iter().all(|s| {
+        s.descriptor.kind != ModelSectionKind::ExposurePenaltyMetadata
+            && s.descriptor.kind != ModelSectionKind::NeutralizationMetadata
+    }));
 
     // Linear leaves are allowed with exposure_penalty.
     let linear_params = TrainParams {

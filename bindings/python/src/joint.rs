@@ -649,10 +649,15 @@ fn train_joint_multi_label_ranker_in_fit_pool(
         // to do the same here. Compare the EFFECTIVE config (inert configs
         // — kind=None or SplitPenalty-with-zero-penalty — collapse to None,
         // mirroring `effective_neutralization_config` in joint.rs).
+        // `exposure_penalty` is now recorded in the artifact too (kind-15
+        // section), but its resume contract (penalty, per-era) is checked by
+        // the Python wrapper against `_per_label_kwargs`, so leave it out of
+        // this comparison exactly as the current config side does.
         let prior_effective = prior_model
             .neutralization_metadata
             .as_ref()
-            .map(|m| m.config);
+            .map(|m| m.config)
+            .filter(|cfg| cfg.kind != alloygbm_core::NeutralizationKind::ExposurePenalty);
         let curr_effective = parsed_neutralization_config.filter(|cfg| {
             cfg.kind != alloygbm_core::NeutralizationKind::None
                 && cfg.kind != alloygbm_core::NeutralizationKind::ExposurePenalty

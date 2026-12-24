@@ -3185,10 +3185,10 @@ fn joint_dro_radius_zero_omits_dro_metadata() {
 }
 
 #[test]
-fn joint_exposure_penalty_omits_metadata_and_zero_matches_none() {
+fn joint_exposure_penalty_records_metadata_and_zero_matches_none() {
     use alloygbm_core::{
         FactorNeutralizationConfig, ModelSectionKind, NeutralizationKind,
-        deserialize_model_artifact_v1,
+        NeutralizationMetadataPayload, deserialize_model_artifact_v1,
     };
 
     let n_rows = 64;
@@ -3291,7 +3291,12 @@ fn joint_exposure_penalty_omits_metadata_and_zero_matches_none() {
     )
     .expect("active fit")
     .model;
-    assert!(active_model.neutralization_metadata.is_none());
+    let expected = NeutralizationMetadataPayload {
+        config: active_params.neutralization_config.expect("config"),
+        per_era: false,
+        feature_only: true,
+    };
+    assert_eq!(active_model.neutralization_metadata, Some(expected));
     let active_bytes = active_model.to_artifact_bytes().expect("active bytes");
     assert_ne!(none_bytes, active_bytes);
     let parsed = deserialize_model_artifact_v1(&active_bytes).expect("parse");
@@ -3301,6 +3306,14 @@ fn joint_exposure_penalty_omits_metadata_and_zero_matches_none() {
             .iter()
             .all(|s| s.descriptor.kind != ModelSectionKind::NeutralizationMetadata)
     );
+    assert!(
+        parsed
+            .sections
+            .iter()
+            .any(|s| s.descriptor.kind == ModelSectionKind::ExposurePenaltyMetadata)
+    );
+    let reloaded = crate::TrainedModel::from_artifact_bytes(&active_bytes).expect("reload");
+    assert_eq!(reloaded.neutralization_metadata, Some(expected));
 }
 
 #[test]

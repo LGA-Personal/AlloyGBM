@@ -810,3 +810,115 @@ def test_joint_exposure_penalty_save_load_and_warm_start_per_era_mismatch():
         ).fit(X, y_multi, time_index=eras)
         assert resumed.predict(X).shape == (len(X), 2)
         assert np.all(np.isfinite(resumed.predict(X)))
+
+
+def _exposure_penalty_record(artifact_bytes: bytes) -> dict | None:
+    """Decode the kind-15 ExposurePenaltyMetadata section, if present."""
+    _version, section_count, _meta_len = struct.unpack_from("<III", artifact_bytes, 4)
+    record = None
+    for index in range(section_count):
+        kind, sec_offset, sec_len = struct.unpack_from("<IQQ", artifact_bytes, 16 + 20 * index)
+        if kind != 15:
+            continue
+        assert record is None, "at most one ExposurePenaltyMetadata section"
+        assert sec_len == 11
+        version, flags, penalty, ridge_lambda = struct.unpack_from(
+            "<HBff", artifact_bytes, sec_offset
+        )
+        assert version == 1
+        record = {
+            "per_era": bool(flags & 0b01),
+            "feature_only": bool(flags & 0b10),
+            "penalty": penalty,
+            "ridge_lambda": ridge_lambda,
+        }
+    return record
+
+
+def test_saved_model_records_exposure_penalty_settings_and_round_trips():
+    X, y, F, _, _ = _synthetic_alpha_data(n_rows=240, seed=101)
+    eras = np.repeat(np.arange(4, dtype=np.int64), 60)
+
+    per_era = GBMRegressor(
+        n_estimators=12,
+        max_depth=3,
+        learning_rate=0.1,
+        neutralization="exposure_penalty",
+        factor_penalty=7.5,
+        neutralization_per_era=True,
+        seed=23,
+    ).fit(X, y, factor_exposures=F, time_index=eras)
+    record = _exposure_penalty_record(per_era.artifact_bytes)
+    assert record is not None
+    assert record["per_era"] is True
+    assert record["feature_only"] is False
+    assert record["penalty"] == pytest.approx(7.5)
+    kinds = _parse_section_kinds(per_era.artifact_bytes)
+    assert 14 not in kinds
+    assert kinds.count(15) == 1
+
+    preds = per_era.predict(X)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = str(Path(tmp) / "exposure_penalty.agbp")
+        per_era.save_model(path)
+        loaded = GBMRegressor.load_model(path)
+    assert loaded.artifact_bytes == per_era.artifact_bytes
+    assert _exposure_penalty_record(loaded.artifact_bytes) == record
+    assert loaded.neutralization == "exposure_penalty"
+    assert loaded.factor_penalty == pytest.approx(7.5)
+    assert loaded.neutralization_per_era is True
+    np.testing.assert_array_equal(loaded.predict(X), preds)
+
+    unpickled = pickle.loads(pickle.dumps(per_era))
+    assert _exposure_penalty_record(unpickled.artifact_bytes) == record
+    np.testing.assert_array_equal(unpickled.predict(X), preds)
+
+    feature_only = GBMRegressor(
+        n_estimators=8,
+        max_depth=3,
+        neutralization="exposure_penalty",
+        factor_penalty=2.0,
+        seed=23,
+    ).fit(X, y)
+    feature_record = _exposure_penalty_record(feature_only.artifact_bytes)
+    assert feature_record is not None
+    assert feature_record["per_era"] is False
+    assert feature_record["feature_only"] is True
+    assert feature_record["penalty"] == pytest.approx(2.0)
+
+    plain = GBMRegressor(n_estimators=8, max_depth=3, seed=23).fit(X, y)
+    assert _exposure_penalty_record(plain.artifact_bytes) is None
+
+
+def test_multiclass_and_joint_artifacts_record_exposure_penalty_settings():
+    X, y, F, _, _ = _synthetic_alpha_data(n_rows=240, seed=103)
+    labels = np.digitize(y, np.quantile(y, [0.33, 0.66])).astype(np.int64)
+    clf = GBMClassifier(
+        n_estimators=6,
+        max_depth=3,
+        neutralization="exposure_penalty",
+        factor_penalty=3.0,
+        seed=29,
+    ).fit(X, labels, factor_exposures=F)
+    clf_record = _exposure_penalty_record(clf.artifact_bytes)
+    assert clf_record is not None
+    assert clf_record["feature_only"] is False
+    assert clf_record["penalty"] == pytest.approx(3.0)
+
+    eras = np.repeat(np.arange(4, dtype=np.int64), 60)
+    y_multi = np.column_stack([y, -0.5 * y]).astype(np.float32)
+    joint = MultiLabelGBMRanker(
+        multi_label_mode="joint",
+        ranking_objective="squared_error",
+        n_estimators=6,
+        max_depth=3,
+        neutralization="exposure_penalty",
+        factor_penalty=4.0,
+        neutralization_per_era=True,
+        seed=31,
+    ).fit(X, y_multi, time_index=eras)
+    joint_record = _exposure_penalty_record(joint._joint_artifact_bytes)
+    assert joint_record is not None
+    assert joint_record["per_era"] is True
+    assert joint_record["feature_only"] is True
+    assert joint_record["penalty"] == pytest.approx(4.0)

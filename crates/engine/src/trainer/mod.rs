@@ -33,7 +33,7 @@ pub(crate) use tree_build::{
 #[cfg(test)]
 pub(crate) use tree_build::{subtract_histogram_bundle, subtract_histogram_bundle_into};
 pub(crate) use validate::{
-    compute_feature_means_from_matrix, factor_split_context_for_node,
+    compute_feature_means_from_matrix, exposure_penalty_metadata, factor_split_context_for_node,
     gradient_neutralization_config, has_active_exposure_penalty,
     prepare_pre_target_training_dataset, target_variance, validate_gradient_pair_length,
     validate_gradient_pairs, validate_neutralization_fit_contract,
@@ -2395,6 +2395,7 @@ impl Trainer {
                 objective: objective.objective_name().to_string(),
                 morph_metadata,
                 dro_metadata,
+                neutralization_metadata: exposure_penalty_metadata(&self.params, dataset),
             },
             rounds_requested: effective_round_cap,
             effective_round_cap,
@@ -3891,7 +3892,7 @@ impl Trainer {
             morph_metadata,
             dro_metadata,
             feature_baseline,
-            neutralization_metadata: None,
+            neutralization_metadata: exposure_penalty_metadata(&self.params, active_dataset),
         };
         let final_loss = current_loss;
         profile.report(profile_snapshot.as_ref());

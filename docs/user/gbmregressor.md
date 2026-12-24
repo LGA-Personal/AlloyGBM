@@ -665,9 +665,12 @@ running ensemble predictions with risk factors using `factor_penalty` as λ:
   - Empirical quantile leaf refinement (`objective="quantile"`) is skipped
     whenever `exposure_penalty` is active, which can shift quantile coverage
     even at small λ (e.g., `0.902 → 0.936` at the 0.9 quantile with λ = 0.1).
-  - Saved artifacts intentionally omit the `NeutralizationMetadata` section
-    (kind 14) for v1.x binary artifact compatibility, so persisted artifacts
-    do not record `exposure_penalty`, λ, or `neutralization_per_era`.
+- **Saved models:** the artifact records the `exposure_penalty` settings
+  (λ, `neutralization_per_era`, and whether it neutralized against the
+  training features) in its own `ExposurePenaltyMetadata` section (kind 15),
+  so they survive `save_model` / `load_model`, pickling and raw
+  `artifact_bytes`. Earlier 1.x readers skip that section and still load and
+  predict with the model. Prediction never reads it.
 
 Compatibility:
 

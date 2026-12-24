@@ -179,6 +179,26 @@ pub(crate) fn has_active_exposure_penalty(params: &TrainParams) -> bool {
     })
 }
 
+/// Training-time `exposure_penalty` record for the saved artifact: the
+/// penalty settings plus whether they were applied per era and against the
+/// training features (no `factor_exposures`). `None` unless the penalty is
+/// active, so artifacts of every other configuration stay byte-identical.
+pub(crate) fn exposure_penalty_metadata(
+    params: &TrainParams,
+    dataset: &TrainingDataset,
+) -> Option<alloygbm_core::NeutralizationMetadataPayload> {
+    if !has_active_exposure_penalty(params) {
+        return None;
+    }
+    params
+        .neutralization_config
+        .map(|config| alloygbm_core::NeutralizationMetadataPayload {
+            config,
+            per_era: params.neutralization_per_era,
+            feature_only: dataset.factor_exposures.is_none(),
+        })
+}
+
 pub(crate) fn factor_split_context_for_node<'a>(
     params: &TrainParams,
     binned_matrix: &'a BinnedMatrix,

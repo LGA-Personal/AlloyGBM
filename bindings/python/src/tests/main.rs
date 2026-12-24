@@ -1390,6 +1390,7 @@ fn legacy_multiclass_categorical_artifact_predicts_but_refuses_resave() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
     let bytes = model
         .to_artifact_bytes()

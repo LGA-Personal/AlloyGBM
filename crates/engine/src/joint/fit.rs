@@ -972,9 +972,14 @@ fn fit_joint_inner(
         morph_metadata,
         dro_metadata: effective_dro_config(params).map(|cfg| DroMetadataPayload { config: *cfg }),
         feature_baseline: None,
-        neutralization_metadata: effective_neutralization_config(params)
-            .filter(|cfg| cfg.kind != alloygbm_core::NeutralizationKind::ExposurePenalty)
-            .map(|cfg| alloygbm_core::NeutralizationMetadataPayload { config: *cfg }),
+        neutralization_metadata: effective_neutralization_config(params).map(|cfg| {
+            let exposure = cfg.kind == alloygbm_core::NeutralizationKind::ExposurePenalty;
+            alloygbm_core::NeutralizationMetadataPayload {
+                config: *cfg,
+                per_era: exposure && params.neutralization_per_era,
+                feature_only: exposure && factor_exposures.is_none(),
+            }
+        }),
     };
 
     // v0.10.3 warm-start: report TOTAL rounds completed (prior + new)

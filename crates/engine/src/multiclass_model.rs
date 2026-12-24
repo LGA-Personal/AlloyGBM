@@ -2,16 +2,18 @@ use alloygbm_core::{
     CategoricalStatePayloadV1, DartTreeWeightsPayload, Device, DroMetadataPayload, LeafValue,
     LinearLeafCoefficientsPayload, LinearLeafEntry, MAX_MODEL_CLASSES, MAX_MODEL_FEATURES,
     MAX_MODEL_STUMPS, MODEL_FORMAT_V1, ModelMetadata, ModelSectionKind, MorphMetadataPayload,
-    NativeCategoricalSplitsPayload, NodeStats, SplitCandidate,
+    NativeCategoricalSplitsPayload, NeutralizationMetadataPayload, NodeStats, SplitCandidate,
+    decode_optional_any_neutralization_metadata_artifact_section,
     decode_optional_categorical_state_section_v1, decode_optional_dart_tree_weights_section,
     decode_optional_dro_metadata_artifact_section,
     decode_optional_linear_leaf_coefficients_section,
     decode_optional_morph_metadata_artifact_section,
     decode_optional_native_categorical_splits_section, deserialize_model_artifact_v1,
-    encode_categorical_state_payload_v1, encode_dart_tree_weights_payload,
-    encode_dro_metadata_payload, encode_linear_leaf_coefficients_payload,
-    encode_morph_metadata_payload, encode_native_categorical_splits_payload,
-    serialize_model_artifact_v1, validate_categorical_state_payload_v1,
+    encode_any_neutralization_metadata_section, encode_categorical_state_payload_v1,
+    encode_dart_tree_weights_payload, encode_dro_metadata_payload,
+    encode_linear_leaf_coefficients_payload, encode_morph_metadata_payload,
+    encode_native_categorical_splits_payload, serialize_model_artifact_v1,
+    validate_categorical_state_payload_v1,
 };
 
 use crate::artifact::{
@@ -38,6 +40,9 @@ pub struct MultiClassTrainedModel {
     pub morph_metadata: Option<MorphMetadataPayload>,
     /// DRO leaf-solver metadata (None for standard leaf solving).
     pub dro_metadata: Option<DroMetadataPayload>,
+    /// Training-time `exposure_penalty` record (None unless that penalty was
+    /// active). Metadata only; prediction never reads it.
+    pub neutralization_metadata: Option<NeutralizationMetadataPayload>,
 }
 
 impl MultiClassTrainedModel {
@@ -207,6 +212,10 @@ impl MultiClassTrainedModel {
                 ModelSectionKind::DroMetadata,
                 encode_dro_metadata_payload(dro),
             ));
+        }
+        // Exposure-penalty neutralization record (optional — metadata only).
+        if let Some(neut) = self.neutralization_metadata.as_ref() {
+            sections.push(encode_any_neutralization_metadata_section(neut));
         }
         // Linear leaf coefficients section (optional — only for pl-tree artifacts)
         // Multi-class linear leaf serialization: use prefix-sum offsets so each class
@@ -503,6 +512,9 @@ impl MultiClassTrainedModel {
             .map_err(EngineError::from)?;
         let dro_metadata = decode_optional_dro_metadata_artifact_section(&parsed.sections)
             .map_err(EngineError::from)?;
+        let neutralization_metadata =
+            decode_optional_any_neutralization_metadata_artifact_section(&parsed.sections)
+                .map_err(EngineError::from)?;
 
         // Pre-DART multiclass artifacts have no overlay and retain the 1.0
         // defaults assigned while decoding MultiClassTrees.
@@ -567,6 +579,7 @@ impl MultiClassTrainedModel {
             objective: parsed.contract.metadata.objective.clone(),
             morph_metadata,
             dro_metadata,
+            neutralization_metadata,
         })
     }
 }
