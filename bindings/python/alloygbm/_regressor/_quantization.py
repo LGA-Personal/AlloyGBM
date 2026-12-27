@@ -93,8 +93,11 @@ class _QuantizationMixin:
             try:
                 strategy = binning_strategy(payload)
                 readable = True
-            except (RuntimeError, ValueError):
-                # Unreadable bytes: the legacy path below reports the error.
+            except RuntimeError:
+                # Unreadable artifact bytes: the legacy path below reports
+                # the error. A present but unreadable feature binning section
+                # raises ValueError instead, which propagates, so it never
+                # falls back to reading raw values as bin indices.
                 strategy = None
         if strategy is not None:
             try:

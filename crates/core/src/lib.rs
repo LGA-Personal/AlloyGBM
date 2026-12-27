@@ -46,7 +46,7 @@ pub use artifact_format::{
     encode_neutralization_metadata_payload, format_required_section_auto_mode_error,
     format_required_section_mode_error, optional_single_section,
     required_section_compatibility_report, serialize_metadata_json, serialize_model_artifact_v1,
-    validate_categorical_state_payload_v1,
+    validate_categorical_state_payload_v1, validate_feature_binning_payload,
 };
 pub use binned::{
     BinColumn, BinStorage, BinnedLayout, BinnedMatrix, CompactHistogramLayout, MISSING_BIN_U8,

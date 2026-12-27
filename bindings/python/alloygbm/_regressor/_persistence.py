@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from . import _base
 from ._base import _max_data_bin_for_max_bins
 from ._validation import _resolved_training_policy_from_metadata
@@ -462,7 +464,12 @@ class _PersistenceMixin:
             if cuts is None:
                 kwargs["unsupported_reason"] = "quantile cuts are missing"
                 return "unsupported", kwargs
-            kwargs["cuts"] = [[float(v) for v in feature_cuts] for feature_cuts in cuts]
+            # Cuts come from observed values, so they are finite; filter any
+            # stray infinity anyway, since the stored record must be JSON.
+            kwargs["cuts"] = [
+                [float(v) for v in feature_cuts if math.isfinite(float(v))]
+                for feature_cuts in cuts
+            ]
             return "quantile", kwargs
         if strategy == "linear":
             rank_flags = self._continuous_feature_linear_rank_flags
@@ -472,8 +479,19 @@ class _PersistenceMixin:
                 )
                 return "unsupported", kwargs
             mins, maxs = self._require_continuous_feature_bounds()
-            kwargs["mins"] = [float(v) for v in mins]
-            kwargs["maxs"] = [float(v) for v in maxs]
+            # An all-missing column has bounds (inf, -inf). No tree splits on
+            # its values, so any finite stand-in works; use (0, 0), which the
+            # stored record (JSON) can hold.
+            finite_mins: list[float] = []
+            finite_maxs: list[float] = []
+            for low, high in zip(mins, maxs):
+                low, high = float(low), float(high)
+                if not (math.isfinite(low) and math.isfinite(high)) or low > high:
+                    low, high = 0.0, 0.0
+                finite_mins.append(low)
+                finite_maxs.append(high)
+            kwargs["mins"] = finite_mins
+            kwargs["maxs"] = finite_maxs
             kwargs["max_data_bin"] = int(
                 _max_data_bin_for_max_bins(self.continuous_binning_max_bins)
             )

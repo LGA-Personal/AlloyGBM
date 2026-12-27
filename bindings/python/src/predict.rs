@@ -828,13 +828,20 @@ pub(crate) fn predictor_predict_raw_dense(
 }
 
 /// The artifact's recorded binning strategy, or `None` when it has no
-/// `FeatureBinning` section.
+/// `FeatureBinning` section. Unreadable artifact bytes raise `RuntimeError`;
+/// a `FeatureBinning` section that is present but can't be decoded raises
+/// `ValueError`, so callers never mistake it for an older artifact.
 #[pyfunction]
 pub(crate) fn artifact_feature_binning_strategy(artifact_bytes: &[u8]) -> PyResult<Option<String>> {
     let parsed = alloygbm_core::deserialize_model_artifact_v1(artifact_bytes)
         .map_err(|error| predictor_error_to_pyerr(PredictorError::Core(error)))?;
     let binning = alloygbm_core::decode_optional_feature_binning_section(&parsed.sections)
-        .map_err(|error| predictor_error_to_pyerr(PredictorError::Core(error)))?;
+        .map_err(|error| {
+            predictor_error_to_pyerr(PredictorError::InvalidInput(format!(
+                "the artifact's feature binning section can't be read ({error}); re-export \
+                 the artifact from the fitted model with this version of AlloyGBM"
+            )))
+        })?;
     Ok(binning.map(|payload| payload.strategy))
 }
 

@@ -2469,3 +2469,28 @@ fn feature_binning_payload_rejects_unknown_format_version() {
     let encoded = encode_feature_binning_payload(&payload);
     assert!(decode_feature_binning_payload(&encoded).is_err());
 }
+
+#[test]
+fn feature_binning_section_rejects_non_finite_values() {
+    let metadata = sample_metadata();
+    let bytes = serialize_model_artifact_v1(
+        &metadata,
+        &[
+            (ModelSectionKind::Trees, vec![1_u8, 2, 3, 4]),
+            (ModelSectionKind::PredictorLayout, vec![9_u8, 8, 7]),
+        ],
+    )
+    .expect("artifact encodes");
+    let payload = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1,
+        strategy: "linear".to_string(),
+        max_data_bin: Some(254),
+        cuts: None,
+        mins: Some(vec![0.0, f32::INFINITY]),
+        maxs: Some(vec![1.0, f32::NEG_INFINITY]),
+        categorical_features: Vec::new(),
+        unsupported_reason: None,
+    };
+    assert!(validate_feature_binning_payload(&payload).is_err());
+    assert!(artifact_with_feature_binning_section(&bytes, &payload).is_err());
+}

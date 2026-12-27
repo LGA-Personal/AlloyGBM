@@ -2065,6 +2065,24 @@ pub fn decode_feature_binning_payload(bytes: &[u8]) -> CoreResult<FeatureBinning
     Ok(payload)
 }
 
+/// JSON has no infinities or NaN (serde_json writes them as `null`, which
+/// then fails to decode), so every stored bound and cut must be finite.
+pub fn validate_feature_binning_payload(payload: &FeatureBinningPayload) -> CoreResult<()> {
+    let non_finite = |values: &[f32]| values.iter().any(|value| !value.is_finite());
+    let bad_cuts = payload
+        .cuts
+        .as_deref()
+        .is_some_and(|cuts| cuts.iter().any(|feature| non_finite(feature)));
+    let bad_bounds = payload.mins.as_deref().is_some_and(non_finite)
+        || payload.maxs.as_deref().is_some_and(non_finite);
+    if bad_cuts || bad_bounds {
+        return Err(CoreError::Validation(
+            "feature binning cuts and bounds must be finite".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn decode_optional_feature_binning_section(
     sections: &[ModelArtifactSection],
 ) -> CoreResult<Option<FeatureBinningPayload>> {
@@ -2080,6 +2098,7 @@ pub fn artifact_with_feature_binning_section(
     artifact_bytes: &[u8],
     payload: &FeatureBinningPayload,
 ) -> CoreResult<Vec<u8>> {
+    validate_feature_binning_payload(payload)?;
     let parsed = deserialize_model_artifact_v1(artifact_bytes)?;
     let metadata = deserialize_metadata_json(&parsed.metadata_json)?;
     let mut sections: Vec<(ModelSectionKind, Vec<u8>)> = parsed

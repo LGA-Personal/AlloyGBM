@@ -151,3 +151,42 @@ def test_save_model_and_pickle_are_unchanged():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         np.testing.assert_allclose(restored.predict(X[:20]), model.predict(X[:20]))
+
+
+def test_predict_from_artifact_linear_binning_with_all_missing_column():
+    """An all-NaN column has infinite bounds, which the JSON record can't hold."""
+    X, y = _regression_data(seed=12)
+    X[:, 2] = np.nan
+    model = GBMRegressor(n_estimators=15, continuous_binning_strategy="linear").fit(X, y)
+    assert native.artifact_feature_binning_strategy(model.artifact_bytes) == "linear"
+    actual = GBMRegressor.predict_from_artifact(model.artifact_bytes, X[:50])
+    np.testing.assert_allclose(actual, model.predict(X[:50]), rtol=1e-6, atol=1e-6)
+
+
+def test_export_rejects_non_finite_binning_bounds():
+    X, y = _regression_data(seed=13)
+    model = GBMRegressor(n_estimators=5).fit(X, y)
+    with pytest.raises(RuntimeError, match="finite"):
+        native.artifact_with_feature_binning(
+            model._artifact_bytes,
+            "linear",
+            mins=[0.0, 0.0, float("inf"), 0.0, 0.0],
+            maxs=[1.0] * 5,
+            max_data_bin=254,
+        )
+
+
+def test_unreadable_binning_section_raises_instead_of_falling_back():
+    """A present but unreadable section must not be read as a pre-1.1.0 artifact."""
+    X, y = _regression_data(seed=14)
+    model = GBMRegressor(n_estimators=5).fit(X, y)
+    payload = model.artifact_bytes
+    # The feature binning section is appended last; bump its format version
+    # to one this reader doesn't know (same length, so offsets stay valid).
+    marker = b'"format_version":1,"strategy"'
+    position = payload.rindex(marker)
+    future = payload[:position] + b'"format_version":9,"strategy"' + payload[position + len(marker):]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ValueError, match="feature binning section"):
+            GBMRegressor.predict_from_artifact(future, X[:5])
