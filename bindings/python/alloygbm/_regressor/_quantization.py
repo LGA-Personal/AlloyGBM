@@ -25,10 +25,16 @@ def _categorical_placeholder(value: object) -> float:
     """Numeric stand-in for a categorical cell in the row matrix.
 
     The bridge rebins categorical columns from their string values, so this
-    number is never used for splitting. It still crosses into Rust as f32, so
-    a label that parses as a finite Python float but overflows f32 (``"7e46"``,
-    ``"3E44"``) must map to 0.0 like NaN and ``"inf"`` labels do; otherwise the
-    native side rejects the row as infinite.
+    number never decides the categorical column's own splits. It still crosses
+    into Rust as f32, so a label that parses as a finite Python float but
+    overflows f32 (``"7e46"``, ``"3E44"``) must map to 0.0 like NaN and
+    ``"inf"`` labels do; otherwise the native side rejects the row as infinite.
+
+    In-range values are kept as they were on purpose: the native side scans
+    every column, placeholders included, when it decides whether the matrix is
+    already pre-binned, so changing them could change how the other columns
+    are binned. The cut-off is ``f32::MAX`` itself, slightly stricter than the
+    half-ULP rounding band above it, matching ``_midpoint_cut``.
     """
     try:
         numeric = float(value)  # type: ignore[arg-type]

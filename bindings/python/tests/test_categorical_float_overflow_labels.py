@@ -116,3 +116,49 @@ def test_overflowing_labels_shap_values():
 )
 def test_categorical_placeholder_stays_in_f32_range(value, expected):
     assert _categorical_placeholder(value) == expected
+
+
+def test_categorical_placeholder_boundaries():
+    from alloygbm._regressor._quantization import _F32_MAX
+
+    assert _categorical_placeholder(10**400) == 0.0  # float() raises OverflowError
+    assert _categorical_placeholder(_F32_MAX) == _F32_MAX
+    assert _categorical_placeholder(-_F32_MAX) == -_F32_MAX
+    assert np.isfinite(np.float32(_categorical_placeholder(_F32_MAX)))
+
+
+def test_multiclass_native_categorical_overflowing_labels():
+    num, cat, y = _data(MIXED)
+    target = _targets("multiclass", y)
+    outputs = []
+    for prefix in ("", "c_"):
+        model = GBMClassifier(n_estimators=30, seed=0, max_cat_threshold=8)
+        model.fit(_frame(num, cat, prefix), target)
+        outputs.append(model.predict_proba(_frame(num, cat, prefix)))
+    assert np.all(np.isfinite(outputs[0]))
+    np.testing.assert_array_equal(outputs[0], outputs[1])
+
+
+@pytest.mark.parametrize("max_cat_threshold", [0, 8], ids=["target_encoded", "native"])
+def test_eval_set_with_overflowing_labels(max_cat_threshold):
+    num, cat, y = _data(MIXED)
+    train, val = slice(0, 300), slice(300, None)
+    outputs = []
+    for prefix in ("", "c_"):
+        frame = _frame(num, cat, prefix)
+        model = GBMRegressor(n_estimators=30, seed=0, max_cat_threshold=max_cat_threshold)
+        model.fit(frame.iloc[train], y[train], eval_set=(frame.iloc[val], y[val]))
+        outputs.append(model.predict(frame.iloc[val]))
+    assert np.all(np.isfinite(outputs[0]))
+    np.testing.assert_array_equal(outputs[0], outputs[1])
+
+
+def test_native_categorical_unseen_overflowing_label_at_predict_time():
+    num, cat, y = _data(["abc", "12", "xyz"])
+    model = GBMClassifier(n_estimators=20, seed=0, max_cat_threshold=8).fit(
+        _frame(num, cat), (y > np.median(y)).astype(int)
+    )
+    test = _frame(num[:10], np.array(["7e46", "1e400", "-3E44", "abc", "12"] * 2))
+    proba = model.predict_proba(test)
+    assert proba.shape == (10, 2)
+    assert np.all(np.isfinite(proba))
