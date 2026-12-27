@@ -2,45 +2,55 @@
 
 ## Requirements
 
-- Python `3.11+`
-- macOS or Linux
-- a supported native Rust wheel, or a local Rust toolchain when building from source
+- Python 3.11 or newer.
+- NumPy 1.24 or newer (installed automatically).
+- Optional: scikit-learn, for `clone`, pipelines, model selection and the
+  estimator checks; pandas, for DataFrame input with named and categorical
+  columns.
 
-## Install From PyPI
+## From PyPI
 
 ```bash
 pip install alloygbm
 ```
 
-This is the preferred path once public wheels are available for your platform.
+The latest release on PyPI is **0.12.10**. It predates most of what this
+documentation describes (automatic rounds and depth, the current auto policy,
+quantile binning by default, callbacks, conformal intervals and more). To use
+the current `main` branch, install from source.
 
-## Install From Source
+Published wheels cover Linux x86_64 (manylinux2014) and macOS arm64. Other
+platforms build from the source distribution, which needs a Rust toolchain.
+
+## From source
+
+You need Rust 1.92 or newer (`rustup` reads the pinned version from
+`rust-toolchain.toml`) and [maturin](https://www.maturin.rs/):
 
 ```bash
+git clone https://github.com/LGA-Personal/AlloyGBM.git
+cd AlloyGBM
 python -m pip install --upgrade maturin
 maturin develop --manifest-path bindings/python/Cargo.toml --release
 ```
 
-This builds the native Rust extension in-place against your current Python
-environment.
+`maturin develop` builds the native extension and installs it into the active
+virtual environment. To build a wheel instead:
 
-## Verify The Install
+```bash
+maturin build --manifest-path bindings/python/Cargo.toml --release
+```
+
+## Check the install
 
 ```python
 import alloygbm
 
-print(alloygbm.native_runtime_info())
+print(alloygbm.__version__)
+info = alloygbm.native_runtime_info()
+print(info.name, info.version)   # the loaded native extension
 ```
 
-You should see runtime information for the loaded native extension module.
-
-## Notes
-
-- AlloyGBM uses a native extension module, so installation is not pure Python.
-- The public Python package name is `alloygbm`.
-- If native import fails, rebuild or reinstall the package rather than mixing
-  source-tree imports with an older installed wheel.
-- `1.0.0` wheel support:
-  - macOS `arm64`
-  - Linux `x86_64` via a manylinux-oriented build
-  - Windows is deferred until a later release
+If the import
+fails, reinstall rather than mixing a source checkout with an older installed
+wheel.

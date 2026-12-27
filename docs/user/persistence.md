@@ -1,0 +1,93 @@
+# Saving models
+
+## Choosing a format
+
+| Format | Write | Read | Keeps |
+| --- | --- | --- | --- |
+| Model file | `model.save_model(path)` | `GBMRegressor.load_model(path)` (also `GBMClassifier`, `GBMRanker`) | Parameters, binning borders, category mappings, training history and the native artifact |
+| Pickle | `pickle.dump(model, f)` | `pickle.load(f)` | Everything, including all fitted attributes |
+| Raw artifact | `model.artifact_bytes`, `model.save_artifact(path)` | see [Raw artifacts](#raw-artifacts) | Trees only |
+
+Use `save_model` / `load_model` or pickle to serve a model. Both predict exactly
+like the original.
+
+### Model file
+
+`save_model` writes a single file: the bytes `AGBP`, a JSON metadata header
+(constructor parameters, binning borders, category mappings, training history)
+and the native artifact. No file extension is required; this documentation
+uses `.agbp`.
+
+`load_model` returns a fitted estimator. It does not restore
+`rounds_completed_`, `stop_reason_`, `max_depth_`, `fit_timing_`,
+`diagnostics_per_round_` or `factor_exposure_diagnostics_`; pickle keeps them.
+
+### Pickle
+
+Estimators pickle with all fitted state. The pickled class path is the public
+one (`alloygbm.regressor.GBMRegressor`). A model with a callable custom
+objective cannot be pickled.
+
+### MultiLabelGBMRanker
+
+`MultiLabelGBMRanker.save_model` / `load_model` write a bundle (`MLRK`, format
+version 3). In independent mode the bundle contains pickled sub-models, so
+loading runs `pickle.loads`: **only load files you trust**, as with any pickle.
+
+## Raw artifacts
+
+`artifact_bytes` is the native model artifact: the bytes `AGBM` followed by
+versioned sections (trees, predictor layout, and optional sections for
+categorical splits, linear-leaf coefficients, DART weights, multi-output
+leaves, MorphBoost, DRO, neutralization and exposure-penalty metadata, node
+statistics and feature baselines). Readers skip section kinds they do not
+recognize, so newer optional sections do not break older readers. The planned
+1.0 compatibility promise is that a 1.x artifact stays readable by every later
+1.x release.
+
+The artifact stores split thresholds as **bin indices**. The binning borders
+and category mappings live in the Python model, not in the artifact.
+
+:::{warning}
+`GBMRegressor.predict_from_artifact(artifact_bytes, X)` passes `X` to the
+native predictor without binning it, so it only gives correct results when `X`
+already holds bin indices. With ordinary feature values its output is wrong,
+whatever the binning strategy. It also does not support multiclass artifacts.
+Use `save_model` / `load_model` or pickle to serve models until this is fixed.
+:::
+
+## Continuing training
+
+Two ways to add rounds to an existing model:
+
+- `warm_start=True`: calling `fit` again on a fitted estimator keeps its trees
+  and trains `n_estimators` **new** rounds on top.
+- `fit(..., init_model=other_model)`: start from a different fitted model's
+  trees and train `n_estimators` new rounds. `init_model` takes priority over
+  `warm_start`.
+
+```python
+base = GBMRegressor(n_estimators=100, seed=7).fit(X, y)
+more = GBMRegressor(n_estimators=50, seed=7).fit(X, y, init_model=base)
+# more holds 150 rounds
+```
+
+Rules:
+
+- With `n_estimators="auto"`, a continued fit trains a fixed 100 rounds and
+  reuses the earlier fit's learning rate. Pass an integer to control it.
+- `n_estimators_` and `rounds_completed_` count only the latest fit's rounds.
+- The continued model must use the same objective and binning strategy.
+  Changing a binning or feature-bundling parameter with `set_params` discards
+  the fitted model, so the next `fit` starts from scratch.
+- DART models can be continued; the tree weights carry over, and new rounds
+  start fresh dropout bookkeeping.
+- Neutralized models can be continued if you pass the same
+  `factor_exposures` as the first fit and keep `neutralization`,
+  `factor_neutralization_lambda` and `factor_penalty` unchanged. A mismatch
+  raises.
+- MorphBoost continues its gradient statistics, but a continued fit is not
+  identical to one longer fit, because the leaf shrinkage schedule depends on
+  each fit's round count.
+- Joint `MultiLabelGBMRanker` takes `warm_start=True` and `init_model` in its
+  constructor; see [GBMRanker](gbmranker.md#joint-mode).
