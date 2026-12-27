@@ -35,6 +35,10 @@ readiness review itself (originally dated 2026-09-05).
   are now looked up by value when the training labels are numbers, the rule
   target encoding already used. Non-numeric labels keep the positional
   convention.
+- **Dependency security update:** `serde_json` is raised to 1.0.157 (minimum
+  version in `alloygbm-core`) for RUSTSEC-2026-0649, -0650 and -0659. -0650
+  (stack overflow on deeply nested JSON) matters here because the artifact's
+  metadata header is JSON and artifacts can come from untrusted sources.
 - Text columns with the pandas 3 default `str` dtype were cast to float when
   looking up categories at prediction time; they are now matched by label. A
   category label that is not found but reads as a number (a float-valued
