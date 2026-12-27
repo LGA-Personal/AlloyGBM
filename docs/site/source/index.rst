@@ -38,6 +38,7 @@ If you are new to AlloyGBM, start in this order:
    ranker
    morphboost
    validation
+   tuning
    explanations
    benchmarks
 

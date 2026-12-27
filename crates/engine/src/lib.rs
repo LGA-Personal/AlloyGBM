@@ -53,7 +53,9 @@ pub use split_options::{
 };
 
 mod traits;
-pub use traits::{BackendOps, HistogramExecution, ObjectiveOps, PerRoundMetricCallback};
+pub use traits::{
+    BackendOps, HistogramExecution, ObjectiveOps, PerRoundMetricCallback, RoundObserver,
+};
 
 mod objectives;
 mod profiling;
@@ -75,8 +77,8 @@ mod warm_start;
 pub use types::{
     ArtifactCompatibilityMode, ArtifactCompatibilityReport, CategoricalTargetEncodingSpec,
     FitContractEvaluation, IterationControls, IterationDiagnostics, IterationRunSummary,
-    IterationStopReason, NodeDebugStats, ObjectiveFamily, ResolvedTrainingPolicy,
-    TrainRoundSummary, TrainedStump, TrainingPolicyMode, ValidationDatasetRef,
+    IterationStopReason, NodeDebugStats, ObjectiveFamily, ResolvedTrainingPolicy, RoundControl,
+    RoundEvent, TrainRoundSummary, TrainedStump, TrainingPolicyMode, ValidationDatasetRef,
 };
 pub(crate) use types::{IterationExecutionContext, PolicyFitRequest, gradient_l2_norm_only};
 pub use warm_start::{MultiClassWarmStartState, WarmStartState};

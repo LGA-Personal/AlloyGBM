@@ -66,6 +66,35 @@ pub struct Trainer {
     neutralization_skip_cols: Vec<usize>,
     fit_time_limit: Option<std::time::Duration>,
     era_ids: Option<Vec<i64>>,
+    round_observer: Option<RoundObserverHandle>,
+}
+
+/// Shared handle to a [`RoundObserver`]. Equality is identity, so two
+/// trainers compare equal only when they hold the same observer.
+#[derive(Clone)]
+struct RoundObserverHandle(std::sync::Arc<dyn RoundObserver>);
+
+impl std::fmt::Debug for RoundObserverHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoundObserver")
+    }
+}
+
+impl PartialEq for RoundObserverHandle {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Report one accepted round to the observer, if any; `true` means stop.
+fn notify_round_observer(
+    observer: Option<&RoundObserverHandle>,
+    event: RoundEvent,
+) -> EngineResult<bool> {
+    match observer {
+        None => Ok(false),
+        Some(handle) => Ok(handle.0.on_round(&event)? == RoundControl::Stop),
+    }
 }
 
 type MulticlassDartRoundBookkeeping = (Vec<Vec<usize>>, Vec<Vec<usize>>);
@@ -468,7 +497,19 @@ impl Trainer {
             neutralization_skip_cols: Vec::new(),
             fit_time_limit: None,
             era_ids: None,
+            round_observer: None,
         })
+    }
+
+    /// Call `observer` after every accepted boosting round (single-output and
+    /// multiclass fits). The observer can stop training or abort the fit with
+    /// an error; it never changes what a round computes. `None` removes it.
+    pub fn with_round_observer(
+        mut self,
+        observer: Option<std::sync::Arc<dyn RoundObserver>>,
+    ) -> Self {
+        self.round_observer = observer.map(RoundObserverHandle);
+        self
     }
 
     /// Limit a fit cooperatively at complete-round boundaries.
@@ -2412,16 +2453,32 @@ impl Trainer {
 
             rounds_completed += 1;
 
+            let stop_for_observer = notify_round_observer(
+                self.round_observer.as_ref(),
+                RoundEvent {
+                    round: rounds_completed,
+                    training_loss: current_loss,
+                    validation_loss: validation.and(current_validation_loss),
+                    custom_metric: None,
+                },
+            )?;
+
             if stop_for_validation_plateau {
                 stop_reason = IterationStopReason::ValidationLossPlateau;
+                break;
+            }
+            if stop_for_observer {
+                stop_reason = IterationStopReason::CallbackRequested;
                 break;
             }
         }
 
         // Truncate to best validation round if early stopping triggered
         if (stop_reason == IterationStopReason::ValidationLossPlateau
-            || (stop_reason == IterationStopReason::TimeBudgetReached
-                && controls.early_stopping_rounds.is_some()))
+            || (matches!(
+                stop_reason,
+                IterationStopReason::TimeBudgetReached | IterationStopReason::CallbackRequested
+            ) && controls.early_stopping_rounds.is_some()))
             && let Some(best_round) = best_validation_round
             && best_round < rounds_completed
         {
@@ -3826,12 +3883,30 @@ impl Trainer {
             stumps.extend(candidate_round_stumps);
             rounds_completed += 1;
 
+            let stop_for_observer = notify_round_observer(
+                self.round_observer.as_ref(),
+                RoundEvent {
+                    round: rounds_completed,
+                    training_loss: current_loss,
+                    validation_loss: validation.and(current_validation_loss),
+                    custom_metric: if validation.is_some() && custom_metric_callback.is_some() {
+                        custom_metric_per_round.last().copied()
+                    } else {
+                        None
+                    },
+                },
+            )?;
+
             if stop_for_custom_metric_plateau {
                 stop_reason = IterationStopReason::CustomMetricPlateau;
                 break;
             }
             if stop_for_validation_plateau {
                 stop_reason = IterationStopReason::ValidationLossPlateau;
+                break;
+            }
+            if stop_for_observer {
+                stop_reason = IterationStopReason::CallbackRequested;
                 break;
             }
         }
@@ -3846,15 +3921,21 @@ impl Trainer {
         );
 
         // Determine the best round for truncation: custom metric takes priority
+        // An early stop requested by the time budget or a round observer keeps
+        // the best validation round, like a plateau stop, when early stopping
+        // is configured.
+        let cut_short = matches!(
+            stop_reason,
+            IterationStopReason::TimeBudgetReached | IterationStopReason::CallbackRequested
+        );
         let truncation_round = if stop_reason == IterationStopReason::CustomMetricPlateau
-            || (stop_reason == IterationStopReason::TimeBudgetReached
+            || (cut_short
                 && controls.early_stopping_rounds.is_some()
                 && custom_metric_callback.is_some())
         {
             best_custom_metric_round
         } else if stop_reason == IterationStopReason::ValidationLossPlateau
-            || (stop_reason == IterationStopReason::TimeBudgetReached
-                && controls.early_stopping_rounds.is_some())
+            || (cut_short && controls.early_stopping_rounds.is_some())
         {
             best_validation_round
         } else {

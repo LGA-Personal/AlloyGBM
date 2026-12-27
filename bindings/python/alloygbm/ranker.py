@@ -202,6 +202,7 @@ class GBMRanker(_GBMEstimatorCore):
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
+        callbacks: object | None = None,
     ) -> "GBMRanker":
         """Fit the ranker.
 
@@ -223,6 +224,9 @@ class GBMRanker(_GBMEstimatorCore):
             ``eval_set`` is provided.
         eval_metric : callable or None, optional
             Custom evaluation metric. See :meth:`GBMRegressor.fit` for details.
+        callbacks : callable, list of callables or None, optional
+            Per-round callbacks. See :meth:`GBMRegressor.fit` and
+            :mod:`alloygbm.callbacks`.
         """
         self._validate_hyperparameters()
         if group is None:
@@ -340,6 +344,7 @@ class GBMRanker(_GBMEstimatorCore):
             init_model=init_model,
             eval_metric=eval_metric,
             factor_exposures=sorted_factor_exposures,
+            callbacks=callbacks,
         )
         return self
 

@@ -145,6 +145,29 @@ pub enum IterationStopReason {
     ValidationLossPlateau,
     CustomMetricPlateau,
     TimeBudgetReached,
+    /// A [`crate::RoundObserver`] asked training to stop after a round.
+    CallbackRequested,
+}
+
+/// What a [`crate::RoundObserver`] sees after each accepted boosting round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundEvent {
+    /// Number of rounds completed in this fit so far (1-based, counts
+    /// skipped warmup rounds the same way `rounds_completed` does).
+    pub round: usize,
+    /// Training loss after this round.
+    pub training_loss: f32,
+    /// Validation loss after this round, when a validation set is present.
+    pub validation_loss: Option<f32>,
+    /// Custom validation metric after this round, when one is configured.
+    pub custom_metric: Option<f32>,
+}
+
+/// Whether training continues after a [`crate::RoundObserver`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundControl {
+    Continue,
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq)]

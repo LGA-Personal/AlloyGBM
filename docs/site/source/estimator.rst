@@ -915,6 +915,16 @@ attributions as an ``(n_rows, n_features, n_features)`` tensor in
 ``O(T · L · D² · M)`` time via Lundberg et al. (2020) Algorithm 2.
 See :doc:`explanations` for the full contract and scope limits.
 
+Per-round callbacks
+-------------------
+
+``fit(X, y, callbacks=[...])`` calls each callback after every boosting round
+with an ``alloygbm.callbacks.CallbackEnv`` (round, training and validation
+loss, ``eval_metric`` value, automatic-rounds phase). A truthy return stops
+training (``stop_reason_="CallbackRequested"``); an exception aborts ``fit``
+and propagates unchanged. Callbacks never change what a round trains. See
+:doc:`tuning` for Optuna pruning and other tools.
+
 Recommended usage pattern
 -------------------------
 

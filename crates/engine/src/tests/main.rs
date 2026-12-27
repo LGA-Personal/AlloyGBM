@@ -12286,3 +12286,167 @@ fn exposure_penalty_validation_rejects_invalid_configs() {
     .expect_err("missing time_index must fail");
     assert!(err.to_string().contains("time_index"), "{err}");
 }
+
+// -- RoundObserver -----------------------------------------------------------
+
+struct RecordingObserver {
+    events: std::sync::Mutex<Vec<RoundEvent>>,
+    stop_at: Option<usize>,
+    fail_at: Option<usize>,
+}
+
+impl RecordingObserver {
+    fn new(stop_at: Option<usize>, fail_at: Option<usize>) -> Self {
+        Self {
+            events: std::sync::Mutex::new(Vec::new()),
+            stop_at,
+            fail_at,
+        }
+    }
+
+    fn events(&self) -> Vec<RoundEvent> {
+        self.events.lock().expect("observer lock").clone()
+    }
+}
+
+impl RoundObserver for RecordingObserver {
+    fn on_round(&self, event: &RoundEvent) -> EngineResult<RoundControl> {
+        self.events.lock().expect("observer lock").push(*event);
+        if self.fail_at == Some(event.round) {
+            return Err(EngineError::ContractViolation("observer failed".into()));
+        }
+        Ok(if self.stop_at == Some(event.round) {
+            RoundControl::Stop
+        } else {
+            RoundControl::Continue
+        })
+    }
+}
+
+fn fit_with_round_observer(
+    observer: Option<std::sync::Arc<dyn RoundObserver>>,
+) -> EngineResult<IterationRunSummary> {
+    let dataset = sample_dataset();
+    let binned_matrix = sample_binned_matrix();
+    let params = TrainParams {
+        learning_rate: 0.1,
+        seed: 17,
+        deterministic: true,
+        min_data_in_leaf: 1,
+        lambda_l2: 0.0,
+        ..TrainParams::default()
+    };
+    let controls = IterationControls::new(4, 0.0, 1, 0.1, 1_000_000.0, 0.0, 0).expect("controls");
+    Trainer::new(params)
+        .expect("trainer")
+        .with_round_observer(observer)
+        .fit_iterations_with_validation_summary(
+            &dataset,
+            &binned_matrix,
+            ValidationDatasetRef {
+                dataset: &dataset,
+                binned_matrix: &binned_matrix,
+            },
+            &MockBackend,
+            &SquaredErrorObjective,
+            controls,
+        )
+}
+
+#[test]
+fn round_observer_that_continues_changes_nothing_and_sees_every_round() {
+    let baseline = fit_with_round_observer(None).expect("baseline fit");
+    assert!(baseline.rounds_completed >= 2, "fixture must train rounds");
+    let observer = std::sync::Arc::new(RecordingObserver::new(None, None));
+    let observed = fit_with_round_observer(Some(observer.clone())).expect("observed fit");
+
+    assert_eq!(observed.model, baseline.model);
+    assert_eq!(observed.stop_reason, baseline.stop_reason);
+    let events = observer.events();
+    assert_eq!(events.len(), baseline.loss_per_completed_round.len());
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(
+            event.training_loss,
+            baseline.loss_per_completed_round[index]
+        );
+        assert_eq!(
+            event.validation_loss,
+            Some(baseline.validation_loss_per_completed_round[index])
+        );
+        assert_eq!(event.custom_metric, None);
+    }
+    assert_eq!(
+        events.last().map(|event| event.round),
+        Some(baseline.rounds_completed)
+    );
+}
+
+#[test]
+fn round_observer_can_stop_training_after_a_round() {
+    let observer = std::sync::Arc::new(RecordingObserver::new(Some(1), None));
+    let summary = fit_with_round_observer(Some(observer.clone())).expect("observed fit");
+
+    assert_eq!(summary.stop_reason, IterationStopReason::CallbackRequested);
+    assert_eq!(summary.rounds_completed, 1);
+    assert_eq!(observer.events().len(), 1);
+}
+
+#[test]
+fn round_observer_error_aborts_the_fit_unchanged() {
+    let observer = std::sync::Arc::new(RecordingObserver::new(None, Some(1)));
+    let error = fit_with_round_observer(Some(observer)).expect_err("observer error propagates");
+    assert!(error.to_string().contains("observer failed"), "{error}");
+}
+
+#[test]
+fn round_observer_sees_and_stops_multiclass_rounds() {
+    let (training, training_binned, validation, validation_binned) =
+        multiclass_dart_aggregate_fixture();
+    let params = TrainParams {
+        seed: 29,
+        deterministic: true,
+        max_depth: 2,
+        min_data_in_leaf: 1,
+        lambda_l2: 0.0,
+        ..TrainParams::default()
+    };
+    let controls = IterationControls::new(6, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("controls");
+    let objective = MultiClassSoftmaxObjective::new(3).expect("objective");
+    let fit = |observer: Option<std::sync::Arc<dyn RoundObserver>>| {
+        Trainer::new(params.clone())
+            .expect("trainer")
+            .with_round_observer(observer)
+            .fit_multiclass_iterations_with_validation_summary(
+                &training,
+                &training_binned,
+                ValidationDatasetRef {
+                    dataset: &validation,
+                    binned_matrix: &validation_binned,
+                },
+                &MockBackend,
+                &objective,
+                controls,
+            )
+            .expect("multiclass fit")
+    };
+    let baseline = fit(None);
+    let watcher = std::sync::Arc::new(RecordingObserver::new(None, None));
+    let watched = fit(Some(watcher.clone()));
+    assert_eq!(watched.model, baseline.model);
+    assert_eq!(
+        watcher.events().len(),
+        baseline.loss_per_completed_round.len()
+    );
+    assert!(
+        watcher
+            .events()
+            .iter()
+            .all(|event| event.validation_loss.is_some())
+    );
+
+    let stopper = std::sync::Arc::new(RecordingObserver::new(Some(2), None));
+    let stopped = fit(Some(stopper.clone()));
+    assert_eq!(stopped.stop_reason, IterationStopReason::CallbackRequested);
+    assert_eq!(stopped.rounds_completed, 2);
+    assert_eq!(stopper.events().len(), 2);
+}

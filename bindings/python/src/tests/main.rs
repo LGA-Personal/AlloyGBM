@@ -70,6 +70,7 @@ fn train_regression_artifact_impl(
         None,  // init_continuous_feature_quantile_cuts
         None,  // no fit deadline
         None,  // eras
+        None,  // round_observer
     )
     .map(|result| result.artifact_bytes)
 }
@@ -783,6 +784,7 @@ fn train_bridge_pre_target_categorical_encoding_matches_engine_residualized_targ
         None,
         None, // no fit deadline
         None, // eras
+        None, // round_observer
     )
     .expect("bridge training succeeds")
     .artifact_bytes;

@@ -3,9 +3,12 @@
 // ---------------------------------------------------------------------------
 
 use alloygbm_core::GradientPair;
-use alloygbm_engine::{EngineError, ObjectiveOps, PerRoundMetricCallback};
+use alloygbm_engine::{
+    EngineError, ObjectiveOps, PerRoundMetricCallback, RoundControl, RoundEvent, RoundObserver,
+};
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
+use std::sync::{Arc, Mutex};
 
 /// Extract a `Vec<f32>` from a Python object that is expected to be a numpy
 /// array.  Tries the zero-overhead path first (`PyReadonlyArray1<f32>` →
@@ -353,5 +356,82 @@ impl PerRoundMetricCallback for CustomPythonMetricCallback {
 
     fn metric_name(&self) -> &str {
         &self.name
+    }
+}
+
+/// A per-round observer backed by a Python callable.
+///
+/// The callable is invoked as
+/// `callback(round, training_loss, validation_loss, custom_metric)` after every
+/// accepted round (the last two are `None` when absent). A truthy return value
+/// stops training. An exception aborts the fit; the original Python exception
+/// is kept so the caller re-raises it unchanged (e.g. `optuna.TrialPruned`).
+pub(crate) struct PythonRoundObserver {
+    callback: Py<PyAny>,
+    error: Mutex<Option<PyErr>>,
+}
+
+impl PythonRoundObserver {
+    pub(crate) fn new(callback: Py<PyAny>) -> Arc<Self> {
+        Arc::new(Self {
+            callback,
+            error: Mutex::new(None),
+        })
+    }
+
+    fn stash(&self, err: PyErr) {
+        if let Ok(mut slot) = self.error.lock()
+            && slot.is_none()
+        {
+            *slot = Some(err);
+        }
+    }
+
+    /// Turn a training error into a Python exception, preferring the
+    /// exception the callback itself raised.
+    pub(crate) fn resolve_error(observer: Option<&Arc<Self>>, err: EngineError) -> PyErr {
+        if let Some(observer) = observer
+            && let Ok(mut slot) = observer.error.lock()
+            && let Some(py_err) = slot.take()
+        {
+            return py_err;
+        }
+        crate::errors::engine_error_to_pyerr(err)
+    }
+
+    pub(crate) fn as_engine_observer(
+        observer: &Option<Arc<Self>>,
+    ) -> Option<Arc<dyn RoundObserver>> {
+        observer
+            .as_ref()
+            .map(|observer| Arc::clone(observer) as Arc<dyn RoundObserver>)
+    }
+}
+
+impl RoundObserver for PythonRoundObserver {
+    fn on_round(&self, event: &RoundEvent) -> alloygbm_engine::EngineResult<RoundControl> {
+        Python::attach(|py| {
+            let outcome = self
+                .callback
+                .call1(
+                    py,
+                    (
+                        event.round,
+                        f64::from(event.training_loss),
+                        event.validation_loss.map(f64::from),
+                        event.custom_metric.map(f64::from),
+                    ),
+                )
+                .and_then(|result| result.bind(py).is_truthy());
+            match outcome {
+                Ok(true) => Ok(RoundControl::Stop),
+                Ok(false) => Ok(RoundControl::Continue),
+                Err(err) => {
+                    let message = format!("round callback raised: {err}");
+                    self.stash(err);
+                    Err(EngineError::ContractViolation(message))
+                }
+            }
+        })
     }
 }
