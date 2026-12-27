@@ -26,8 +26,9 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
     (softmax cross-entropy). The number of classes is auto-detected from the
     training labels:
 
-    - **2 classes with labels {0, 1}**: binary cross-entropy (single tree per round)
-    - **K > 2 classes**: softmax / multinomial cross-entropy (K trees per round)
+    - **2 classes** (any labels): binary cross-entropy, one tree per round
+    - **K > 2 classes**: softmax cross-entropy, with K trees per round or one
+      vector-leaf tree per round (see ``multiclass_strategy``)
 
     Predictions are probabilities obtained by applying sigmoid (binary) or
     softmax (multi-class) transforms to the raw model outputs.

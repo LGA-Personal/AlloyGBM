@@ -5,15 +5,17 @@ estimator with one ``fit`` / ``predict`` interface that trains and scores
 across multiple ranking labels at once.  ``y`` is shaped ``(n_rows,
 n_labels)`` and ``predict`` returns scores with the same column layout.
 
-Internally v0.7.1 trains one independent `GBMRanker` per label.  This makes
-the implementation a thin wrapper that reuses every existing feature on
-`GBMRanker` (warm-start, factor neutralization, MorphBoost, PL leaves, DRO
-leaves, interaction constraints, custom eval metrics).  The labels share
-``group`` and ``factor_exposures`` so the per-label fits remain comparable.
+Two modes are available through ``multi_label_mode``:
 
-Numerically this is equivalent to training each label separately; joint
-shared-tree multi-label training is a remaining v0.7.x follow-up.
-Users get the ergonomic API today and a clean upgrade path tomorrow.
+* ``"independent"`` (default) trains one `GBMRanker` per label, sharing
+  ``group``, ``factor_exposures`` and keyword arguments, so every
+  `GBMRanker` feature is available.
+* ``"joint"`` grows one set of trees shared by all labels, with one leaf
+  value per label. It accepts an allow-list of parameters (see
+  ``_JOINT_SUPPORTED_KWARGS``) and no ``eval_set`` or callbacks.
+
+Neither mode uses automatic rounds: unless you pass a number for
+``n_estimators`` and ``learning_rate``, each label trains 100 rounds at 0.1.
 """
 
 from __future__ import annotations
@@ -332,8 +334,9 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
             from the array shape.  A 1-D ``y`` is rejected — use
             :class:`GBMRanker` for single-label ranking.
         group : array-like, optional
-            Group sizes shared across all labels (the per-label rankers all
-            see the same query-document grouping).
+            Query group of each row, as per-row group IDs or LightGBM-style
+            group sizes, shared across all labels. Required in independent
+            mode and for ranking objectives in joint mode.
         factor_exposures : array-like, optional
             Shared factor exposures forwarded to every per-label fit.
         **fit_kwargs
@@ -1305,10 +1308,10 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
     def save_model(self, path: str) -> None:
         """Serialise a multi-label ranker into a self-describing bundle.
 
-        Format v2 (v0.10.1+)::
+        Format v3 (versions 1 and 2 still load)::
 
             magic[4]      = b"MLRK"
-            version[u32]  = 2
+            version[u32]  = 3
             mode[u32]     = 0 (independent) | 1 (joint)
             n_labels[u32]
             n_labels × (name_len[u32], name[name_len bytes])
@@ -1320,6 +1323,11 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
                 n_baselines × baseline[f32]
                 artifact_len[u64]
                 artifact[artifact_len bytes]
+                metadata_len[u64]
+                metadata[metadata_len bytes]   (JSON: binning state,
+                                                kwargs, ranking_objective)
+
+        Independent-mode bundles contain pickles: only load files you trust.
         """
         if not self._is_fitted:
             raise RuntimeError("MultiLabelGBMRanker must be fit before save_model")

@@ -70,7 +70,7 @@ class GBMRanker(_GBMEstimatorCore):
           logistic loss on neighbouring documents of Logistic-noise-perturbed
           rankings, weighted by label gap and a 0.85 position decay
         * ``"rank:ndcg_smoothed"`` -- LambdaMART NDCG on uniform-noise-smoothed
-          scores; this was ``"yetirank"`` in v1.0.0 and earlier
+          scores; this was ``"yetirank"`` before 1.0
         * ``"poisson"`` -- Poisson deviance (count regression)
         * ``"gamma"`` -- Gamma deviance (strictly positive regression)
         * ``"tweedie"`` -- Tweedie deviance (compound Poisson-Gamma regression)
@@ -353,8 +353,10 @@ class GBMRanker(_GBMEstimatorCore):
     def predict(self, X: object) -> np.ndarray:
         """Predict relevance scores for samples in X.
 
-        Returns raw model scores (higher = more relevant). No post-transform
-        is applied for ranking objectives.
+        Returns raw model scores (higher = more relevant); only their order
+        within a query matters. For the ``"poisson"``, ``"gamma"`` and
+        ``"tweedie"`` objectives the scores are ``exp(raw)``, the expected
+        value.
         """
         return np.asarray(super().predict(X), dtype=np.float32).reshape(-1)
 
