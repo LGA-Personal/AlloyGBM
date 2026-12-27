@@ -191,6 +191,8 @@ Run the full verification suite from a clean tree. Do not skip any of these.
 .venv/bin/python -c "import alloygbm; print(alloygbm.__version__)"
 # v1.0.0 defaults (n_estimators=100, dart_skip_drop=0.5, lambdarank_truncation_level=30)
 .venv/bin/python -c "from alloygbm import GBMRegressor, GBMRanker; assert GBMRegressor().n_estimators == 100; assert GBMRegressor().dart_skip_drop == 0.5; assert GBMRanker().lambdarank_truncation_level == 30; print('defaults ok')"
+# v1.1.0 predict_from_artifact on raw values matches predict
+.venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,4)); y=X[:,0]; m=GBMRegressor(n_estimators=10).fit(X,y); assert np.allclose(GBMRegressor.predict_from_artifact(m.artifact_bytes, X[:20]), m.predict(X[:20])); print('predict_from_artifact ok')"
 # v1.0.0 thread control and per-node colsample
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,6)).astype(np.float32); y=X[:,0].astype(np.float32); a=GBMRegressor(n_estimators=10, seed=1, n_jobs=1).fit(X,y).artifact_bytes; b=GBMRegressor(n_estimators=10, seed=1, n_jobs=4).fit(X,y).artifact_bytes; assert a == b, 'n_jobs must not change results'; print('determinism across n_jobs ok')"
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,8)).astype(np.float32); y=X[:,0].astype(np.float32); m=GBMRegressor(n_estimators=10, colsample_bynode=0.5).fit(X,y); print('colsample_bynode:', m.predict(X[:2]))"
