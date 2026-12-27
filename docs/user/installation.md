@@ -17,7 +17,8 @@ pip install alloygbm
 The latest release on PyPI is **0.12.10**. It predates most of what this
 documentation describes (automatic rounds and depth, the current auto policy,
 quantile binning by default, callbacks, conformal intervals and more). To use
-the current `main` branch, install from source.
+the current `main` branch (version 1.1.0, not yet published), install from
+source.
 
 Published wheels cover Linux x86_64 (manylinux2014) and macOS arm64. Other
 platforms build from the source distribution, which needs a Rust toolchain.

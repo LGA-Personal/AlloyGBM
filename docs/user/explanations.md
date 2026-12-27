@@ -62,9 +62,6 @@ fit on a DataFrame, and are `f0`, `f1`, ... otherwise. `"shap"` is the only
 method; there is no split-count or gain importance. Multiclass models fold
 per-class categorical encoding columns back into their original feature.
 
-`MultiLabelGBMRanker` in independent mode does not support
-`feature_importances` yet (it raises); compute it from `shap_values`.
-
 ## Linear leaves
 
 With `leaf_model="linear"`, each leaf's constant part is attributed by TreeSHAP

@@ -106,20 +106,20 @@ setting. Setting both raises.
 
 For target-encoded columns:
 
-- DataFrame columns of category dtype are looked up by label.
+- Labels (DataFrame columns of category, object or string dtype, and strings
+  in lists) are looked up by label, so `"7e46"` matches the category `"7e46"`.
+  A label that is not found but reads as a number is then looked up by value.
 - Numeric values are looked up by value when the training categories were
-  numbers, so `2.0` matches the category `"2"`. Labels that only look numeric,
-  such as `"7e46"`, are matched as labels.
+  numbers, so `2.0` matches the category `"2"`.
 - When the training categories are not numbers, a numeric value `k` means the
   `k`-th training category in sorted label order.
 - Unseen categories get the global target mean. NaN gets the missing-category
   value if training saw missing values, and the global mean otherwise.
 
-For native splits, numeric input is always read as the category's position in
-sorted label order, even when the labels themselves are numbers (with labels
-`1`, `2`, `10`, the value `1` means `"10"`, the second label in string order).
-Pass a DataFrame with category dtype to avoid this. Unseen categories follow
-the missing-value direction.
+Native splits use the same lookup rules: labels by label, numeric values by
+value when the training categories were numbers, and otherwise a numeric value
+`k` means the `k`-th category in sorted label order. Unseen categories and NaN
+follow the split's missing-value direction.
 
 ### Limits
 

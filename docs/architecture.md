@@ -76,12 +76,14 @@ sections. Each section has a numeric kind:
 | 13 | Multi-output leaf values |
 | 14 | Neutralization metadata |
 | 15 | Exposure-penalty metadata |
+| 16 | Feature binning (added by `artifact_bytes` / `save_artifact` from 1.1.0) |
 
 Only the trees and predictor layout are required. Readers skip unknown kinds,
 the metadata JSON is decoded by key and ignores unknown fields, and the loader
 caps section counts, payload sizes and per-tree node counts before
-allocating. Split thresholds are stored as bin indices; binning borders and
-category mappings are kept by the Python model (see
-[Saving models](user/persistence.md)).
+allocating. Split thresholds are stored as bin indices. The feature binning
+section (exported artifacts only) records the binning borders so that
+`predict_from_artifact` can convert raw values; category mappings are kept by
+the Python model (see [Saving models](user/persistence.md)).
 
 ![Tree node structure](_static/tree_node_structure.png)

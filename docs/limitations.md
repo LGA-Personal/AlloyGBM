@@ -1,13 +1,13 @@
 # Current limitations
 
 What AlloyGBM does not do yet, or does with caveats, as of the `main` branch
-(package version 1.0.0, unreleased). Fixed limitations are recorded in the
+(package version 1.1.0, unreleased). Fixed limitations are recorded in the
 [changelog](changelog.md), not here.
 
 ## Release and platforms
 
-- Version 1.0.0 is not published; PyPI has 0.12.10, which lacks most of the
-  current features and defaults.
+- Version 1.1.0 is not published (nor was the planned 1.0.0); PyPI has
+  0.12.10, which lacks most of the current features and defaults.
 - Wheels are built for Linux x86_64 and macOS arm64 only. Windows and other
   platforms need a source build with Rust.
 - CPU only. The engine has a backend abstraction, but no GPU backend exists.
@@ -28,13 +28,10 @@ What AlloyGBM does not do yet, or does with caveats, as of the `main` branch
 
 ## Correctness caveats
 
-- `predict_from_artifact` gives wrong results on ordinary feature values: it
-  passes features to the predictor without binning them. Use
-  `save_model` / `load_model` or pickle to serve models.
-- `MultiLabelGBMRanker.feature_importances` raises in independent mode.
-- For native categorical splits, numeric input is read as the category's
-  position in sorted label order, even when the labels are numbers. Use pandas
-  `category` columns.
+- `predict_from_artifact` does not handle models with categorical features,
+  multiclass classifiers, or `continuous_binning_strategy="rank"` (it raises),
+  and reads artifacts exported before 1.1.0 as bin indices. Use
+  `save_model` / `load_model` or pickle for those.
 - `load_model` does not restore `rounds_completed_`, `stop_reason_`,
   `max_depth_`, `fit_timing_`, `diagnostics_per_round_` or
   `factor_exposure_diagnostics_`.

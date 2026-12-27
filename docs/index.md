@@ -16,9 +16,10 @@ predictions = model.predict(X_test)
 
 :::{note}
 **Release status.** These pages describe the `main` branch, whose package
-version is `1.0.0`. Version 1.0.0 has **not been published yet**: the latest
-release on PyPI is **0.12.10** (July 2026), and many features and defaults
-described here are newer than that release. Install from source to get them
+version is `1.1.0`. Version 1.1.0 has **not been published yet** (a 1.0.0
+release was prepared but never published): the latest release on PyPI is
+**0.12.10** (July 2026), and many features and defaults described here are
+newer than that release. Install from source to get them
 (see [Installation](user/installation.md)), and see the
 [changelog](changelog.md) for what changed since 0.12.10.
 :::

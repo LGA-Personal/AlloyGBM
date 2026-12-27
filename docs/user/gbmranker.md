@@ -117,8 +117,8 @@ integers it trains 100 rounds at learning rate 0.1 per label. It has no
 
 One `GBMRanker` per label, each receiving the same keyword arguments, `group`
 and fit arguments; `eval_set` labels are split per column and callbacks run
-once per label. Anything `GBMRanker` supports works here. `feature_importances`
-currently raises in this mode; use `shap_values`.
+once per label. Anything `GBMRanker` supports works here.
+`feature_importances` averages each label's importances.
 
 ### Joint mode
 

@@ -41,20 +41,36 @@ versioned sections (trees, predictor layout, and optional sections for
 categorical splits, linear-leaf coefficients, DART weights, multi-output
 leaves, MorphBoost, DRO, neutralization and exposure-penalty metadata, node
 statistics and feature baselines). Readers skip section kinds they do not
-recognize, so newer optional sections do not break older readers. The planned
-1.0 compatibility promise is that a 1.x artifact stays readable by every later
-1.x release.
+recognize, so newer optional sections do not break older readers. From 1.1.0,
+the first stable release, a 1.x artifact stays readable by every later 1.x
+release.
 
-The artifact stores split thresholds as **bin indices**. The binning borders
-and category mappings live in the Python model, not in the artifact.
+The trees store split thresholds as **bin indices**. From 1.1.0,
+`artifact_bytes` and `save_artifact` add a *feature binning* section that
+records how raw values map to those bins (the quantile cuts, the linear
+bounds, or that features were already integer bins). Category mappings still
+live only in the Python model.
 
-:::{warning}
-`GBMRegressor.predict_from_artifact(artifact_bytes, X)` passes `X` to the
-native predictor without binning it, so it only gives correct results when `X`
-already holds bin indices. With ordinary feature values its output is wrong,
-whatever the binning strategy. It also does not support multiclass artifacts.
-Use `save_model` / `load_model` or pickle to serve models until this is fixed.
-:::
+### Predicting from an artifact
+
+`predict_from_artifact` serves a model from its bytes alone, without the
+estimator or pickle:
+
+```python
+payload = model.artifact_bytes          # or read a file from save_artifact
+predictions = GBMRegressor.predict_from_artifact(payload, X_new)
+```
+
+`X_new` holds the same raw feature values you would pass to `predict`, and the
+result (a list) matches `predict`. Classifiers return the positive-class
+probability. It raises a `ValueError` for models it cannot reproduce from the
+bytes: models with categorical features (their category mappings are in the
+estimator), multiclass classifiers, and `continuous_binning_strategy="rank"`.
+Use `save_model` / `load_model` or pickle for those.
+
+Bytes exported before 1.1.0 have no feature binning section. For those,
+`predict_from_artifact` reads `X` as bin indices, as older versions did, and
+warns; re-export the bytes from the fitted model to predict on raw values.
 
 ## Continuing training
 

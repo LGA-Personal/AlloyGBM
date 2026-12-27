@@ -1,13 +1,45 @@
 # Changelog
 
-## Unreleased (planned 1.0.0)
+## 1.1.0 (unreleased)
 
 Nothing below has been tagged or published yet. The latest release on PyPI is
-**0.12.10** (2026-07-02); the package version on `main` already reads
-`1.0.0`. This section covers everything merged to `main` since 0.12.10: an
-upgrade summary, July 2026 changes that were missing from earlier notes, the
-changes made after the 1.0.0 readiness review, and the readiness review itself
-(originally dated 2026-09-05 but never released).
+**0.12.10** (2026-07-02). A 1.0.0 release was prepared but never published,
+so 1.1.0 is planned as the first release after 0.12.10 and the first stable
+one. This section covers everything merged to `main` since 0.12.10: the
+1.1.0 bug fixes, an upgrade summary, July 2026 changes that were missing from
+earlier notes, the changes made after the 1.0.0 readiness review, and the
+readiness review itself (originally dated 2026-09-05).
+
+### Fixed in 1.1.0
+
+- **`predict_from_artifact` gave wrong predictions on ordinary input.** The
+  artifact stored trees with bin-index thresholds but no record of the
+  binning, so raw feature values were read as bin indices (results were often
+  a single constant). `artifact_bytes` and `save_artifact` now include an
+  optional `FeatureBinning` section (artifact section kind 16) with the
+  quantile cuts, linear bounds or pre-binned flag, and `predict_from_artifact`
+  uses it to match `predict` on raw values. Models whose encodings live only
+  in the estimator (categorical features, multiclass classifiers, the
+  `"rank"` binning strategy) now raise a `ValueError` that points to
+  `load_model` or pickle. Artifacts exported before 1.1.0 keep the old
+  behaviour (input read as bin indices) with a `UserWarning`. `save_model`
+  and pickle are unchanged.
+- **`MultiLabelGBMRanker.feature_importances` raised in independent mode**
+  (the default). It now averages each label's importances by feature, as the
+  joint mode already did.
+- **Native categorical splits misread numeric labels.** With
+  `max_cat_threshold > 0`, a numeric value at prediction time was taken as
+  the category's position in sorted label order even when the labels were
+  numbers, so numpy input `7.0` meant "the 7th label" and DataFrame float
+  columns and float list values never matched the label `"7"`. Numeric values
+  are now looked up by value when the training labels are numbers, the rule
+  target encoding already used. Non-numeric labels keep the positional
+  convention.
+- Text columns with the pandas 3 default `str` dtype were cast to float when
+  looking up categories at prediction time; they are now matched by label. A
+  category label that is not found but reads as a number (a float-valued
+  category column holding `3.0` against the training label `"3"`) is then
+  looked up by value.
 
 ### Upgrading from 0.12.10
 
@@ -37,6 +69,10 @@ unless noted.
   Multiclass fits encode one column per class.
 - **`GBMRegressor.predict` and `GBMRanker.predict` return a 1-D
   `numpy.ndarray`** (were lists). `predict_from_artifact` still returns a list.
+- **`predict_from_artifact` takes raw feature values** for artifacts exported
+  by 1.1.0 (see *Fixed in 1.1.0*). Bytes exported by earlier versions are
+  still read as bin indices, with a warning; re-export them from the fitted
+  model to predict on raw values.
 - **`GBMClassifier.predict_proba` is no longer rounded** to seven decimals.
 - **MorphBoost `info_score_weight` defaults to `0.1`** (was `0.3`), and the
   blend is recalibrated (normalized gain inputs, horizon-scaled ramp).
@@ -516,7 +552,7 @@ These were merged after 0.12.10 and before the readiness review.
   the separate release-notes page, and CI builds the site with warnings as
   errors. New pages: automatic defaults, a complete parameter reference, data
   handling, saving models, specialized training modes, and the experimental
-  refit stage. Corrected claims include: 1.0.0 is not yet on PyPI;
+  refit stage. Corrected claims include: 1.0.0 was never published to PyPI;
   `lambdarank_normalize` defaults to `True`; the two categorical index
   parameters are mutually exclusive; `tree_growth="leaf"` requires
   `max_leaves`; `training_mode="auto"` and `"manual"` both use the standard
@@ -524,8 +560,8 @@ These were merged after 0.12.10 and before the readiness review.
   test block; early stopping monitors the objective's own loss;
   `warm_start` adds `n_estimators` rounds; `feature_bundling="exact"` works
   with the default quantile binning; SHAP interactions are supported for
-  every model type; and `predict_from_artifact` only handles pre-binned
-  input.
+  every model type. Pages that described the three bugs fixed in 1.1.0
+  were updated when those fixes landed.
 
 ### 1.0.0 readiness review (July to September 2026, never released)
 
