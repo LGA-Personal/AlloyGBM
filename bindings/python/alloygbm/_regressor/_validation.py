@@ -579,7 +579,7 @@ class _ValidationMixin:
             for category, bin_ in info["bins"].items():
                 try:
                     value = float(category)
-                except ValueError:
+                except (ValueError, OverflowError):
                     return None
                 if math.isfinite(value):
                     keyed[value] = bin_
@@ -615,7 +615,7 @@ class _ValidationMixin:
                     # A float-valued category column ("2.0") against labels "2".
                     try:
                         return keyed.get(float(label), unknown)
-                    except ValueError:
+                    except (ValueError, OverflowError):
                         return unknown
                 return unknown
 
@@ -641,7 +641,8 @@ class _ValidationMixin:
                         GBMRegressor._extract_column_values(X, X.columns[feature], feature), info
                     )
                 else:
-                    mapped = map_numeric(np.asarray(col, dtype=np.float64), info)
+                    # to_numpy turns pandas nullable NA into NaN.
+                    mapped = map_numeric(col.to_numpy(dtype=np.float64, na_value=np.nan), info)
                 X[X.columns[feature]] = mapped
             return X
         if hasattr(X, "dtype") and hasattr(X, "shape"):
@@ -692,18 +693,30 @@ class _ValidationMixin:
             for category, category_id in cat_map.items():
                 try:
                     value = float(category)
-                except ValueError:
+                except (ValueError, OverflowError):
                     return None
                 if math.isfinite(value):
                     keyed[value] = int(category_id)
             return keyed or None
 
+        def missing_id(cat_map: dict[str, int], value: object = None) -> float:
+            # Fit reads categories through str(), so a missing value seen in
+            # training is the category "nan" (or "None" for an object None).
+            if value is None and "None" in cat_map:
+                return float(cat_map["None"])
+            if "nan" in cat_map:
+                return float(cat_map["nan"])
+            return float("nan")
+
         def map_numeric(values: np.ndarray, cat_map: dict[str, int]) -> np.ndarray:
             keyed = numeric_keys(cat_map)
             if keyed is None:
                 # Non-numeric labels: numeric input is already the category ID.
-                return np.asarray(values, dtype=np.float64)
+                out = np.array(values, dtype=np.float64, copy=True)
+                out[np.isnan(out)] = missing_id(cat_map, float("nan"))
+                return out
             out = np.full(values.shape, np.nan, dtype=np.float64)
+            out[np.isnan(values)] = missing_id(cat_map, float("nan"))
             finite = np.isfinite(values)
             if finite.any():
                 uniques, inverse = np.unique(values[finite], return_inverse=True)
@@ -715,23 +728,27 @@ class _ValidationMixin:
 
         def map_value(value: object, cat_map: dict[str, int], keyed) -> float:
             if value is None:
-                return float("nan")
+                return missing_id(cat_map, None)
+            label = str(value)
+            if label in cat_map:
+                # Includes labels seen at fit, such as "nan" or "<NA>".
+                return float(cat_map[label])
             if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
                 value, bool
             ):
-                numeric = float(value)
-                if math.isnan(numeric):
+                try:
+                    numeric = float(value)
+                except OverflowError:
                     return float("nan")
+                if math.isnan(numeric):
+                    return missing_id(cat_map, numeric)
                 if keyed is None:
                     return numeric
                 return float(keyed.get(numeric, float("nan")))
-            label = str(value)
-            if label in cat_map:
-                return float(cat_map[label])
             if keyed is not None:
                 try:
                     numeric = float(label)
-                except ValueError:
+                except (ValueError, OverflowError):
                     return float("nan")
                 return float(keyed.get(numeric, float("nan")))
             return float("nan")
@@ -756,9 +773,9 @@ class _ValidationMixin:
                         dtype=np.float32,
                     )
                 else:
-                    mapped = map_numeric(np.asarray(col, dtype=np.float64), cat_map).astype(
-                        np.float32
-                    )
+                    mapped = map_numeric(
+                        col.to_numpy(dtype=np.float64, na_value=np.nan), cat_map
+                    ).astype(np.float32)
                 X[X.columns[feat_idx]] = mapped
             return X
         # numpy array path

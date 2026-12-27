@@ -146,3 +146,48 @@ def test_float_valued_category_column_matches_integer_labels(max_cat_threshold):
     )
     int_categories = pd.DataFrame({"c": pd.Categorical([3, 7, 11]), "x": np.zeros(3)})
     np.testing.assert_allclose(model.predict(float_categories), model.predict(int_categories))
+
+
+@pytest.mark.parametrize("max_cat_threshold", [0, 8])
+def test_missing_category_seen_in_training_keeps_its_value(max_cat_threshold):
+    """Fit reads categories through str(), so missing values train as "nan"."""
+    rng = np.random.default_rng(5)
+    n = 1500
+    cat = rng.choice(["a", "b", None], size=n)
+    effects = {"a": 0.0, "b": 5.0, None: -5.0}
+    y = np.array([effects[c] for c in cat]) + rng.normal(scale=0.1, size=n)
+    frame = pd.DataFrame({"x": rng.normal(size=n), "c": pd.Categorical(cat)})
+    model = GBMRegressor(n_estimators=40, max_cat_threshold=max_cat_threshold).fit(
+        frame, y
+    )
+    rows = pd.DataFrame(
+        {"x": np.zeros(3), "c": pd.Categorical(["a", "b", None], categories=["a", "b"])}
+    )
+    np.testing.assert_allclose(model.predict(rows), [0.0, 5.0, -5.0], atol=0.6)
+
+
+def test_object_none_category_with_list_rows():
+    rng = np.random.default_rng(6)
+    n = 1500
+    cat = rng.choice(["a", "b", None], size=n)
+    effects = {"a": 0.0, "b": 5.0, None: -5.0}
+    y = np.array([effects[c] for c in cat]) + rng.normal(scale=0.1, size=n)
+    X = np.c_[rng.normal(size=n), np.zeros(n)]
+    model = GBMRegressor(
+        n_estimators=40, max_cat_threshold=8, categorical_feature_indices=[1]
+    ).fit(X, y, categorical_feature_values_list=[[str(c) for c in cat]])
+    predictions = model.predict([[0.0, "a"], [0.0, "b"], [0.0, None]])
+    np.testing.assert_allclose(predictions, [0.0, 5.0, -5.0], atol=0.6)
+
+
+def test_nullable_integer_column_and_oversized_ints(numeric_label_model):
+    frame = pd.DataFrame(
+        {"x": [0.0, 0.0], "c": pd.array([7, pd.NA], dtype="Int64")}
+    )
+    predictions = numeric_label_model.predict(frame)
+    assert predictions[0] == pytest.approx(EFFECTS[7], abs=0.5)
+    missing = numeric_label_model.predict(np.array([[0.0, np.nan]]))
+    assert predictions[1] == pytest.approx(missing[0])
+    # A value too large for a float is an unseen category, not an error.
+    oversized = numeric_label_model.predict([[0.0, 10**400]])
+    np.testing.assert_allclose(oversized, missing)

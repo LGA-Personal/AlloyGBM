@@ -22,7 +22,8 @@ readiness review itself (originally dated 2026-09-05).
   in the estimator (categorical features, multiclass classifiers, the
   `"rank"` binning strategy) now raise a `ValueError` that points to
   `load_model` or pickle. Artifacts exported before 1.1.0 keep the old
-  behaviour (input read as bin indices) with a `UserWarning`. `save_model`
+  behaviour (input read as bin indices) with a `UserWarning`; a feature
+  binning section that is present but can't be read raises instead. `save_model`
   and pickle are unchanged.
 - **`MultiLabelGBMRanker.feature_importances` raised in independent mode**
   (the default). It now averages each label's importances by feature, as the
@@ -35,6 +36,14 @@ readiness review itself (originally dated 2026-09-05).
   are now looked up by value when the training labels are numbers, the rule
   target encoding already used. Non-numeric labels keep the positional
   convention.
+- Native categorical lookup at prediction now keeps a missing value that was
+  seen in training as its own category (training reads categories through
+  `str()`, so it is the category `"nan"` or `"None"`), handles pandas nullable
+  integer columns with `pd.NA`, and treats integers too large for a float as
+  unseen categories instead of raising.
+- Multiclass one-vs-rest target encoding gets the same label lookup fixes:
+  pandas 3 `str` columns are matched by label, and a float-valued category
+  column matches integer training labels.
 - **Dependency security update:** `serde_json` is raised to 1.0.157 (minimum
   version in `alloygbm-core`) for RUSTSEC-2026-0649, -0650 and -0659. -0650
   (stack overflow on deeply nested JSON) matters here because the artifact's
