@@ -20,8 +20,8 @@ Estimators
    :members: fit, predict
 
 .. autoclass:: alloygbm.MultiLabelGBMRanker
-   :members: fit, predict, shap_values, shap_interaction_values, save_model,
-             load_model
+   :members: fit, predict, shap_values, shap_interaction_values,
+             feature_importances, save_model, load_model
 
 Validation splits
 -----------------

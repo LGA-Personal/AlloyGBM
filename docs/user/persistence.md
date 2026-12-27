@@ -6,10 +6,11 @@
 | --- | --- | --- | --- |
 | Model file | `model.save_model(path)` | `GBMRegressor.load_model(path)` (also `GBMClassifier`, `GBMRanker`) | Parameters, binning borders, category mappings, training history and the native artifact |
 | Pickle | `pickle.dump(model, f)` | `pickle.load(f)` | Everything, including all fitted attributes |
-| Raw artifact | `model.artifact_bytes`, `model.save_artifact(path)` | see [Raw artifacts](#raw-artifacts) | Trees only |
+| Raw artifact | `model.artifact_bytes`, `model.save_artifact(path)` | `GBMRegressor.predict_from_artifact(payload, X)` | Trees and the feature binning; no category mappings or training history |
 
 Use `save_model` / `load_model` or pickle to serve a model. Both predict exactly
-like the original.
+like the original. A raw artifact also predicts like the original, except for
+the model types listed under [Predicting from an artifact](#predicting-from-an-artifact).
 
 ### Model file
 

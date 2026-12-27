@@ -190,8 +190,8 @@ Run the full verification suite from a clean tree. Do not skip any of these.
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(11); X=rng.normal(size=(40,3)).astype(np.float32); y=(X[:,0]+0.5*X[:,1]).astype(np.float32); m=GBMRegressor(n_estimators=5, leaf_model='linear', deterministic=True, seed=11); m.fit(X,y); print(np.asarray(m.shap_interaction_values(X[:3])).shape)"
 # v1.0.0 version surface
 .venv/bin/python -c "import alloygbm; print(alloygbm.__version__)"
-# v1.0.0 defaults (n_estimators=100, dart_skip_drop=0.5, lambdarank_truncation_level=30)
-.venv/bin/python -c "from alloygbm import GBMRegressor, GBMRanker; assert GBMRegressor().n_estimators == 100; assert GBMRegressor().dart_skip_drop == 0.5; assert GBMRanker().lambdarank_truncation_level == 30; print('defaults ok')"
+# Current defaults (n_estimators="auto", dart_skip_drop=0.5, lambdarank_truncation_level=30)
+.venv/bin/python -c "from alloygbm import GBMRegressor, GBMRanker; assert GBMRegressor().n_estimators == 'auto'; assert GBMRegressor().dart_skip_drop == 0.5; assert GBMRanker().lambdarank_truncation_level == 30; print('defaults ok')"
 # v1.1.0 predict_from_artifact on raw values matches predict
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,4)); y=X[:,0]; m=GBMRegressor(n_estimators=10).fit(X,y); assert np.allclose(GBMRegressor.predict_from_artifact(m.artifact_bytes, X[:20]), m.predict(X[:20])); print('predict_from_artifact ok')"
 # v1.0.0 thread control and per-node colsample
