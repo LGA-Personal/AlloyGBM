@@ -13,8 +13,10 @@ mod threading;
 mod train;
 use crate::joint::{JointPredictorHandle, train_joint_multi_label_ranker};
 use crate::predict::{
-    NativePredictorHandle, predictor_predict_batch, predictor_predict_batch_canonical,
+    NativePredictorHandle, artifact_feature_binning_strategy, artifact_with_feature_binning,
+    predictor_predict_batch, predictor_predict_batch_canonical,
     predictor_predict_batch_canonical_dense, predictor_predict_batch_dense,
+    predictor_predict_raw_dense,
 };
 use crate::pyclasses::{
     NativeContinuousBinningMetadata, NativeFeatureBundlingDiagnostics, NativeIterationDiagnostics,
@@ -89,6 +91,9 @@ fn _alloygbm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(native_runtime_info, m)?)?;
     m.add_function(wrap_pyfunction!(predictor_predict_batch, m)?)?;
     m.add_function(wrap_pyfunction!(predictor_predict_batch_dense, m)?)?;
+    m.add_function(wrap_pyfunction!(predictor_predict_raw_dense, m)?)?;
+    m.add_function(wrap_pyfunction!(artifact_feature_binning_strategy, m)?)?;
+    m.add_function(wrap_pyfunction!(artifact_with_feature_binning, m)?)?;
     m.add_function(wrap_pyfunction!(predictor_predict_batch_canonical, m)?)?;
     m.add_function(wrap_pyfunction!(
         predictor_predict_batch_canonical_dense,

@@ -398,12 +398,13 @@ class _PersistenceMixin:
     def save_artifact(self, path: str) -> None:
         """Save only the raw model artifact bytes to a file.
 
-        The resulting file can be loaded with :meth:`predict_from_artifact` for
-        lightweight deployment scenarios where retraining is not needed.
+        The file holds the same bytes as :attr:`artifact_bytes`, so it can be
+        read back and passed to :meth:`predict_from_artifact` for lightweight
+        serving where retraining is not needed.
         """
-        self._require_fitted()
+        payload = self.artifact_bytes
         with open(path, "wb") as f:
-            f.write(self._artifact_bytes)
+            f.write(payload)
 
     @property
     def artifact_bytes(self) -> bytes:
@@ -411,9 +412,76 @@ class _PersistenceMixin:
 
         Can be stored externally (database, object store) and used with
         :meth:`predict_from_artifact` for serving without the full model.
+        From 1.1.0 the bytes include a ``FeatureBinning`` section recording
+        how raw feature values map to the trees' bins, so
+        :meth:`predict_from_artifact` gives the same predictions as
+        :meth:`predict` on raw input.
         """
         self._require_fitted()
-        return self._artifact_bytes
+        try:
+            attach = _base._load_native_artifact_with_feature_binning()
+        except RuntimeError:
+            return self._artifact_bytes
+        strategy, kwargs = self._feature_binning_export_spec()
+        return bytes(attach(bytes(self._artifact_bytes), strategy, **kwargs))
+
+    def _categorical_feature_columns(self) -> list[int]:
+        """Columns whose encoding lives in Python estimator state."""
+        columns: set[int] = set()
+        for mapping in (
+            getattr(self, "_target_encoding_bins_", None),
+            getattr(self, "_native_cat_mappings_", None),
+        ):
+            if mapping:
+                columns.update(int(index) for index in mapping)
+        indices = getattr(self, "categorical_feature_indices", None)
+        if indices:
+            columns.update(int(index) for index in indices)
+        index = getattr(self, "categorical_feature_index", None)
+        if index is not None:
+            columns.add(int(index))
+        return sorted(columns)
+
+    def _feature_binning_export_spec(self) -> tuple[str, dict]:
+        """Describe how raw feature values map to bins, for the artifact."""
+        categorical = self._categorical_feature_columns()
+        kwargs: dict = {"categorical_features": categorical}
+        if getattr(self, "_ovr_target_encoding_", None):
+            kwargs["unsupported_reason"] = (
+                "multiclass one-vs-rest target encoding adds columns at prediction time"
+            )
+            return "unsupported", kwargs
+        if getattr(self, "_is_multiclass", False):
+            kwargs["unsupported_reason"] = "multiclass models predict one score per class"
+            return "unsupported", kwargs
+        if not self._uses_continuous_binning:
+            return "prebinned", kwargs
+        strategy = self.continuous_binning_strategy
+        if strategy == "quantile":
+            cuts = self._continuous_feature_quantile_cuts
+            if cuts is None:
+                kwargs["unsupported_reason"] = "quantile cuts are missing"
+                return "unsupported", kwargs
+            kwargs["cuts"] = [[float(v) for v in feature_cuts] for feature_cuts in cuts]
+            return "quantile", kwargs
+        if strategy == "linear":
+            rank_flags = self._continuous_feature_linear_rank_flags
+            if rank_flags is not None and any(rank_flags):
+                kwargs["unsupported_reason"] = (
+                    "linear binning with rank-binned features needs the training values"
+                )
+                return "unsupported", kwargs
+            mins, maxs = self._require_continuous_feature_bounds()
+            kwargs["mins"] = [float(v) for v in mins]
+            kwargs["maxs"] = [float(v) for v in maxs]
+            kwargs["max_data_bin"] = int(
+                _max_data_bin_for_max_bins(self.continuous_binning_max_bins)
+            )
+            return "linear", kwargs
+        kwargs["unsupported_reason"] = (
+            f"continuous_binning_strategy={strategy!r} needs the training values"
+        )
+        return "unsupported", kwargs
 
     @staticmethod
     def _build_native_predictor_handle(

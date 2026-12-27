@@ -148,6 +148,12 @@ pub enum ModelSectionKind {
     /// (kind 14) so 1.x readers that predate it skip it as an unknown section
     /// instead of rejecting an unknown kind-14 payload.
     ExposurePenaltyMetadata,
+    /// v1.1.0+: Optional section recording how raw feature values map to the
+    /// bin indices stored in the trees (quantile cuts, linear bounds, or
+    /// pre-binned integers). Lets artifact-only prediction bin raw inputs.
+    /// Written when the artifact is exported from Python; training and the
+    /// in-process predictor never read it. Older readers skip it.
+    FeatureBinning,
     Unknown(u32),
 }
 
@@ -169,6 +175,7 @@ impl ModelSectionKind {
             Self::MultiOutputLeafValues => 13,
             Self::NeutralizationMetadata => 14,
             Self::ExposurePenaltyMetadata => 15,
+            Self::FeatureBinning => 16,
             Self::Unknown(value) => value,
         }
     }
@@ -190,6 +197,7 @@ impl ModelSectionKind {
             13 => Self::MultiOutputLeafValues,
             14 => Self::NeutralizationMetadata,
             15 => Self::ExposurePenaltyMetadata,
+            16 => Self::FeatureBinning,
             other => Self::Unknown(other),
         }
     }
@@ -1998,4 +2006,91 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> CoreResult<u32> {
         bytes[offset + 2],
         bytes[offset + 3],
     ]))
+}
+
+// ── Feature binning section (v1.1.0+) ────────────────────────────────────────
+
+/// Format version of the `FeatureBinning` section payload.
+pub const FEATURE_BINNING_FORMAT_V1: u32 = 1;
+
+/// How raw feature values map to the bin indices stored in the trees.
+///
+/// Recorded in the optional `FeatureBinning` artifact section so that a raw
+/// artifact can predict from raw feature values on its own. `strategy` is one
+/// of:
+///
+/// * `"quantile"`: `cuts[f]` are feature `f`'s ascending borders
+///   (`bin = number of cuts <= value`);
+/// * `"linear"`: equal-width bins between `mins[f]` and `maxs[f]` over
+///   `max_data_bin` bins;
+/// * `"prebinned"`: inputs are already integer bin indices;
+/// * `"unsupported"`: the model's binning can't be reproduced from the
+///   artifact (see `unsupported_reason`).
+///
+/// `categorical_features` lists columns whose values are category codes that
+/// the Python estimator maps before prediction; raw-artifact prediction can't
+/// map them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FeatureBinningPayload {
+    pub format_version: u32,
+    pub strategy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_data_bin: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuts: Option<Vec<Vec<f32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mins: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maxs: Option<Vec<f32>>,
+    #[serde(default)]
+    pub categorical_features: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+}
+
+pub fn encode_feature_binning_payload(payload: &FeatureBinningPayload) -> Vec<u8> {
+    serde_json::to_vec(payload).expect("serializing feature binning payload should not fail")
+}
+
+pub fn decode_feature_binning_payload(bytes: &[u8]) -> CoreResult<FeatureBinningPayload> {
+    let payload: FeatureBinningPayload = serde_json::from_slice(bytes).map_err(|err| {
+        CoreError::Serialization(format!("invalid feature binning payload: {err}"))
+    })?;
+    if payload.format_version != FEATURE_BINNING_FORMAT_V1 {
+        return Err(CoreError::Serialization(format!(
+            "unsupported feature binning payload version {}",
+            payload.format_version
+        )));
+    }
+    Ok(payload)
+}
+
+pub fn decode_optional_feature_binning_section(
+    sections: &[ModelArtifactSection],
+) -> CoreResult<Option<FeatureBinningPayload>> {
+    match optional_single_section(sections, ModelSectionKind::FeatureBinning)? {
+        Some(section) => Ok(Some(decode_feature_binning_payload(&section.payload)?)),
+        None => Ok(None),
+    }
+}
+
+/// Return `artifact_bytes` with its `FeatureBinning` section replaced by
+/// `payload` (added when absent). Every other section is kept unchanged.
+pub fn artifact_with_feature_binning_section(
+    artifact_bytes: &[u8],
+    payload: &FeatureBinningPayload,
+) -> CoreResult<Vec<u8>> {
+    let parsed = deserialize_model_artifact_v1(artifact_bytes)?;
+    let metadata = deserialize_metadata_json(&parsed.metadata_json)?;
+    let mut sections: Vec<(ModelSectionKind, Vec<u8>)> = parsed
+        .sections
+        .into_iter()
+        .filter(|section| section.descriptor.kind != ModelSectionKind::FeatureBinning)
+        .map(|section| (section.descriptor.kind, section.payload))
+        .collect();
+    sections.push((
+        ModelSectionKind::FeatureBinning,
+        encode_feature_binning_payload(payload),
+    ));
+    serialize_model_artifact_v1(&metadata, &sections)
 }
