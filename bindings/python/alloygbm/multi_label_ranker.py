@@ -336,7 +336,9 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         factor_exposures : array-like, optional
             Shared factor exposures forwarded to every per-label fit.
         **fit_kwargs
-            Forwarded as-is to every per-label ``GBMRanker.fit`` call.
+            Forwarded as-is to every per-label ``GBMRanker.fit`` call
+            (``callbacks`` included: each label's fit reports its own rounds,
+            with ``env.model`` set to that label's ranker).
         """
         y_arr = np.asarray(y)
         if y_arr.ndim != 2:
@@ -699,6 +701,13 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
             raise NotImplementedError(
                 "multi_label_mode='joint' does not support eval_set / "
                 "early_stopping_rounds in v0.10.1"
+            )
+        if fit_kwargs.pop("callbacks", None) is not None:
+            raise NotImplementedError(
+                "multi_label_mode='joint' does not support per-round callbacks yet "
+                "(the joint trainer has no round hook); use "
+                "multi_label_mode='independent', which passes them to each "
+                "per-label GBMRanker fit."
             )
         if fit_kwargs:
             raise NotImplementedError(

@@ -118,6 +118,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
         time_limit: float | None = None,
+        callbacks: object | None = None,
     ) -> "GBMClassifier":
         """Fit the classifier.
 
@@ -129,6 +130,10 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         ----------
         eval_metric : callable or None, optional
             Custom evaluation metric. See :meth:`GBMRegressor.fit` for details.
+        callbacks : callable, list of callables or None, optional
+            Per-round callbacks. See :meth:`GBMRegressor.fit` and
+            :mod:`alloygbm.callbacks`. Multiclass fits report no
+            ``custom_metric``.
 
         Returns
         -------
@@ -232,6 +237,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             eval_metric=eval_metric,
             factor_exposures=factor_exposures,
             time_limit=remaining,
+            callbacks=callbacks,
         )
         self.classes_ = np.asarray(sorted_classes)
         self.n_classes_ = n_classes
