@@ -605,7 +605,21 @@ class _ValidationMixin:
 
         def map_strings(values: Sequence[object], info: dict) -> np.ndarray:
             bins, unknown = info["bins"], info["unknown"]
-            return np.asarray([bins.get(str(v), unknown) for v in values], dtype=np.float32)
+            keyed = numeric_keys(info)
+
+            def lookup(value: object) -> int:
+                label = str(value)
+                if label in bins:
+                    return bins[label]
+                if keyed is not None:
+                    # A float-valued category column ("2.0") against labels "2".
+                    try:
+                        return keyed.get(float(label), unknown)
+                    except ValueError:
+                        return unknown
+                return unknown
+
+            return np.asarray([lookup(v) for v in values], dtype=np.float32)
 
         if hasattr(X, "columns") and hasattr(X, "iloc"):
             X = X.copy()

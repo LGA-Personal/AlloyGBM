@@ -130,3 +130,19 @@ def test_dataframe_default_string_dtype_is_looked_up_by_label(max_cat_threshold)
     positional = model.predict(np.c_[[0.0, 1.0, 2.0, 3.0], np.zeros(4)])
     np.testing.assert_allclose(by_label, positional)
     assert by_label[0] > by_label[1] + 1.0
+
+
+@pytest.mark.parametrize("max_cat_threshold", [0, 8])
+def test_float_valued_category_column_matches_integer_labels(max_cat_threshold):
+    """A category column holding 3.0 must find the training label "3"."""
+    rng = np.random.default_rng(4)
+    n = 1000
+    cat = rng.choice([3, 7, 11], size=n)
+    y = (cat == 7) * 3.0 + rng.normal(scale=0.1, size=n)
+    frame = pd.DataFrame({"c": pd.Categorical(cat), "x": rng.normal(size=n)})
+    model = GBMRegressor(n_estimators=20, max_cat_threshold=max_cat_threshold).fit(frame, y)
+    float_categories = pd.DataFrame(
+        {"c": pd.Categorical([3.0, 7.0, 11.0]), "x": np.zeros(3)}
+    )
+    int_categories = pd.DataFrame({"c": pd.Categorical([3, 7, 11]), "x": np.zeros(3)})
+    np.testing.assert_allclose(model.predict(float_categories), model.predict(int_categories))
