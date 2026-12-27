@@ -21,6 +21,24 @@ from ._base import (
 _F32_MAX = 3.4028234663852886e38
 
 
+def _categorical_placeholder(value: object) -> float:
+    """Numeric stand-in for a categorical cell in the row matrix.
+
+    The bridge rebins categorical columns from their string values, so this
+    number is never used for splitting. It still crosses into Rust as f32, so
+    a label that parses as a finite Python float but overflows f32 (``"7e46"``,
+    ``"3E44"``) must map to 0.0 like NaN and ``"inf"`` labels do; otherwise the
+    native side rejects the row as infinite.
+    """
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(numeric) or abs(numeric) > _F32_MAX:
+        return 0.0
+    return numeric
+
+
 class _QuantizationMixin:
     """Mixin carrying quantization/binning methods for GBMRegressor.
 
@@ -88,11 +106,7 @@ class _QuantizationMixin:
                     # Placeholder only: the bridge rebins categorical columns
                     # from their string values, so a NaN or "inf" category
                     # must not fail validation or disable pre-binned input.
-                    try:
-                        numeric = float(value)
-                    except (TypeError, ValueError):
-                        numeric = 0.0
-                    row_values.append(numeric if math.isfinite(numeric) else 0.0)
+                    row_values.append(_categorical_placeholder(value))
                 else:
                     row_values.append(float(value))
             if expected_width is None:
