@@ -1276,6 +1276,41 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         else:
             return [np.array(res, dtype=np.float64) for res in results]
 
+    def feature_importances(
+        self, X: object, *, method: str = "shap"
+    ) -> list[tuple[str, float]]:
+        """Global feature importance: mean absolute SHAP value per feature.
+
+        Averaged over the labels, so the scale matches a single-label model.
+        Returns ``(feature_name, importance)`` pairs sorted from most to least
+        important.
+        """
+        if method != "shap":
+            raise ValueError("unsupported feature importance method; expected 'shap'")
+        if not self._is_fitted:
+            raise RuntimeError(
+                "MultiLabelGBMRanker must be fit before computing feature importances"
+            )
+        if self.multi_label_mode == "joint":
+            if self._joint_artifact_bytes is None:
+                raise RuntimeError("Joint model is fit but artifact bytes are missing.")
+            return _ShapMixin.feature_importances(self, X, method=method)
+
+        # Independent mode: one GBMRanker per label. Average each feature's
+        # importance over the labels, as the joint path does natively.
+        totals: dict[str, float] = {}
+        order: list[str] = []
+        for ranker in self._sub_rankers:
+            for name, value in ranker.feature_importances(X, method=method):
+                if name not in totals:
+                    totals[name] = 0.0
+                    order.append(name)
+                totals[name] += float(value)
+        n_labels = max(len(self._sub_rankers), 1)
+        averaged = [(name, totals[name] / n_labels) for name in order]
+        averaged.sort(key=lambda item: (-item[1], item[0]))
+        return averaged
+
     # ── Pickle ─────────────────────────────────────────────────────────
 
     def __getstate__(self) -> dict:
