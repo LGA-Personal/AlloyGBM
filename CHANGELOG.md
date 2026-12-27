@@ -9,6 +9,22 @@
 
 ### Added
 
+- **Per-round `fit(callbacks=...)` and Optuna pruning.** `GBMRegressor`,
+  `GBMClassifier`, `GBMRanker` and independent-mode `MultiLabelGBMRanker`
+  accept `callbacks`, called after every boosting round with an
+  `alloygbm.callbacks.CallbackEnv` (round, training/validation loss,
+  `eval_metric` value, automatic-rounds phase). A truthy return stops training
+  (stop reason `CallbackRequested`; the best validation round is kept when
+  `early_stopping_rounds` is set); an exception aborts `fit` and propagates
+  unchanged. `alloygbm.integration.optuna.AlloyPruningCallback` reports each
+  round to an Optuna trial and raises `optuna.TrialPruned` (Optuna stays an
+  optional dependency). Adds `alloygbm.callbacks.record_evaluation`, the
+  engine `RoundObserver` trait (`Trainer::with_round_observer`), and a
+  tuning guide (`docs/user/tuning.md`) covering scikit-learn search tools,
+  Optuna, Ray Tune, FLAML and Hyperopt. Fits without callbacks, or whose
+  callbacks never stop, are byte-identical to before. Joint-mode
+  `MultiLabelGBMRanker` rejects `callbacks`.
+
 - **Tail-aware 8-bit quantile binning (`tail_bin_fraction`, default `0.0`).**
   Reserves up to `tail_bin_fraction` (in `[0.0, 0.5]`) of the data-bin budget
   for the extreme lower and upper 2% tails (fixed 2% tail mass per side) under

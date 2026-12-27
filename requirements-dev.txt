@@ -30,6 +30,7 @@ coverage>=7.14.1
 # Optional-but-tested integration paths
 scikit-learn>=1.8.0,<1.10
 pandas>=2.0
+optuna>=4.0
 
 # Benchmarks (cross-library comparison)
 lightgbm>=4.0

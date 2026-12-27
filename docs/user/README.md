@@ -11,8 +11,9 @@ Recommended order:
 5. [GBMRanker](gbmranker.md)
 6. [MorphBoost (Adaptive Split Criterion)](morphboost.md)
 7. [Time-Aware Validation](validation.md)
-8. [Feature Importances And SHAP](explanations.md)
-9. [Benchmarks](benchmarks.md)
+8. [Hyperparameter Tuning](tuning.md)
+9. [Feature Importances And SHAP](explanations.md)
+10. [Benchmarks](benchmarks.md)
 
 This section is intentionally user-facing. For project planning, research notes,
 and historical material, go back to [docs/README.md](../README.md).
