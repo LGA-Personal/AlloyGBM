@@ -52,7 +52,7 @@ benchmarks/data/
 benchmarks/results/numerai/
 benchmarks/results/*.log
 benchmarks/results/*.json
-docs/site/build/
+docs/_build/
 docs/plans/
 docs/superpowers/
 
