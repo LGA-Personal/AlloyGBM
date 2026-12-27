@@ -22,7 +22,8 @@ adjust the public API in a backward-compatible way.
 Major releases (`1.0 → 2.0`) are reserved for compatibility breaks: any change
 to the public Python API, the artifact format's readability guarantee, or the
 determinism contract described under "Stability guarantees" below. `1.0.0`
-itself was the first, and carried four deliberate default changes.
+was prepared as the first (with four deliberate default changes) but never
+published, so `1.1.0` is the first stable release.
 
 For a major release, additionally:
 
@@ -50,26 +51,29 @@ it as the repo grows.
 
 - [ ] `Cargo.toml` — workspace `version = "X.Y.Z"`
 - [ ] `pyproject.toml` — `version = "X.Y.Z"`
-- [ ] `docs/site/source/conf.py` — both `release` and `version` (Sphinx footer)
 - [ ] `bindings/python/alloygbm/__init__.py` — `__version__ = "X.Y.Z"`
 - [ ] `bindings/python/tests/test_module_identity.py` — the `__version__`
       assertion (it pins the value above, so it fails the suite if missed)
+
+The Sphinx site (`docs/conf.py`) reads its version from `pyproject.toml`, so
+it needs no bump.
 
 These must all match exactly. If they drift, the publish workflow may upload
 a wheel whose internal metadata claims the wrong version.
 
 ### Required content updates (release-blocking)
 
-- [ ] `CHANGELOG.md` — prepend a new `## X.Y.Z` section above the previous
-      release. Keep the previous release's section intact.
-- [ ] `docs/site/source/release.rst` — prepend a new `What's new in X.Y.Z`
-      section above the previous release. Keep the previous section intact.
+- [ ] `CHANGELOG.md` — turn the `## Unreleased` section into `## X.Y.Z (date)`
+      and start a new empty `## Unreleased` above it. The site renders the
+      changelog directly, so there is no separate release-notes page.
+- [ ] Release-status notes — `README.md`, `docs/index.md`,
+      `docs/user/installation.md` and `docs/limitations.md` say which version
+      is on PyPI and that `main` is unreleased. Update them once the release
+      is published.
 - [ ] `docs/roadmap/current.md` — prepend a new `## What Shipped In X.Y.Z`
       section and update the top-of-file release-direction paragraph.
-- [ ] `docs/limitations.md` — update "Last updated for vX.Y.Z" line; move any
-      newly-resolved limitations from "Remaining Limitations" to "Resolved
-      (Previously Limitations)"; add any new known limitations (the ones
-      queued for the next release) under "Remaining Limitations".
+- [ ] `docs/limitations.md` — remove limitations the release fixes (the
+      changelog records them) and add new known ones.
 
 ### Version-conditional updates (only if the restriction still applies)
 
@@ -93,8 +97,7 @@ Common places these references live:
 - Python error messages in `bindings/python/alloygbm/regressor.py`,
   `classifier.py`, `ranker.py`, `multi_label_ranker.py`
 - `docs/user/*.md` parameter docs and limitation notes
-- `docs/site/source/*.rst` (mirrors of `docs/user/*.md`)
-- README "Current Limitations" section
+- `docs/limitations.md`
 - Wheel target list in `README.md` and `docs/user/installation.md`
 
 ### Documentation updates (release-blocking when shipped features change)
@@ -103,28 +106,23 @@ When a release ships net-new user-facing surface (new estimator, new
 parameter, new behavior), every one of these has to be updated in lockstep.
 Skipping any one of them is what made v0.7.1 docs drift.
 
-- [ ] `README.md`
-  - "When To Use AlloyGBM" bullet list (add new capability if it widens fit)
-  - Quick Examples section (add a snippet for any new top-level API)
-  - "Feature Summary" → Estimators / Training Features / Inference and
-    Explanations / Validation Helpers / Metrics
-  - "Current Limitations" (add new, remove resolved)
-- [ ] `docs/user/quickstart.md` — add a section for any new top-level API
-- [ ] `docs/user/gbmregressor.md` — parameters table, post-fit attributes,
-      compatibility tables, limitations subsections
-- [ ] `docs/user/gbmclassifier.md` — inherited-parameters list, post-fit attrs
-- [ ] `docs/user/gbmranker.md` — inherited-parameters list, "Current Scope",
-      cross-references to multi-output ranker if applicable
-- [ ] `docs/user/explanations.md` — SHAP / feature importance compatibility
-- [ ] `docs/user/morphboost.md` — when MorphBoost composability changes
-- [ ] `docs/user/validation.md` — when validation helpers change
-- [ ] `docs/user/benchmarks.md` — when benchmark arms or stories change
-- [ ] `docs/site/source/index.rst` — the top-of-page release note paragraph
-- [ ] `docs/site/source/estimator.rst` — parallel to `gbmregressor.md`
-- [ ] `docs/site/source/classifier.rst` — parallel to `gbmclassifier.md`
-- [ ] `docs/site/source/ranker.rst` — parallel to `gbmranker.md`
-- [ ] `docs/site/source/quickstart.rst` — parallel to `quickstart.md`
-- [ ] `docs/site/source/explanations.rst` — parallel to `explanations.md`
+- [ ] `README.md` — only the highlights list and the release-status note;
+      details belong in the user guide.
+- [ ] `docs/user/parameters.md` — every new or changed constructor parameter
+      (default, allowed values, one-line meaning).
+- [ ] The topic page for the feature: `defaults.md` (anything automatic),
+      `data.md` (inputs, binning, categoricals), `special-modes.md` (training
+      modes), `persistence.md`, `explanations.md`, `validation.md`,
+      `tuning.md`, `morphboost.md`, or the estimator pages
+      (`gbmregressor.md`, `gbmclassifier.md`, `gbmranker.md`). Keep one page
+      per topic and link to it instead of repeating it.
+- [ ] `docs/user/quickstart.md` — only for a new top-level workflow; keep
+      every example runnable.
+- [ ] `docs/user/benchmarks.md` — when benchmark arms or results change; date
+      the results.
+- [ ] `docs/api.rst` — when a public class, function or module is added.
+- [ ] Build the site with warnings as errors:
+      `sphinx-build -W -b html docs docs/_build/html`.
 - [ ] `benchmarks/README.md` — default model arm list, scenario table
 
 ### Bookkeeping (release-blocking)
@@ -154,11 +152,11 @@ git grep -nE \
 # Old version references that should have been bumped or removed.
 git grep -nE 'v?1\.0\.0' \
   -- 'docs/**' README.md CLAUDE.md '*.toml' '*.py' '*.rs' \
-  | grep -v 'archive\|CHANGELOG\|release\.rst\|roadmap/current\.md\|docs/reviews/\|docs/benchmarks/'
+  | grep -v 'archive\|CHANGELOG\|roadmap/current\.md\|docs/reviews/\|docs/benchmarks/'
 ```
 
 Both queries should return zero non-historical hits. Historical hits in
-`CHANGELOG.md`, `docs/site/source/release.rst`, `docs/roadmap/current.md`,
+`CHANGELOG.md`, `docs/roadmap/current.md`,
 and anything under `docs/archive/`, `docs/reviews/`, or `docs/benchmarks/` are
 expected — those are intentionally preserved release history and point-in-time
 evidence reports.
@@ -192,8 +190,10 @@ Run the full verification suite from a clean tree. Do not skip any of these.
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(11); X=rng.normal(size=(40,3)).astype(np.float32); y=(X[:,0]+0.5*X[:,1]).astype(np.float32); m=GBMRegressor(n_estimators=5, leaf_model='linear', deterministic=True, seed=11); m.fit(X,y); print(np.asarray(m.shap_interaction_values(X[:3])).shape)"
 # v1.0.0 version surface
 .venv/bin/python -c "import alloygbm; print(alloygbm.__version__)"
-# v1.0.0 defaults (n_estimators=100, dart_skip_drop=0.5, lambdarank_truncation_level=30)
-.venv/bin/python -c "from alloygbm import GBMRegressor, GBMRanker; assert GBMRegressor().n_estimators == 100; assert GBMRegressor().dart_skip_drop == 0.5; assert GBMRanker().lambdarank_truncation_level == 30; print('defaults ok')"
+# Current defaults (n_estimators="auto", dart_skip_drop=0.5, lambdarank_truncation_level=30)
+.venv/bin/python -c "from alloygbm import GBMRegressor, GBMRanker; assert GBMRegressor().n_estimators == 'auto'; assert GBMRegressor().dart_skip_drop == 0.5; assert GBMRanker().lambdarank_truncation_level == 30; print('defaults ok')"
+# v1.1.0 predict_from_artifact on raw values matches predict
+.venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,4)); y=X[:,0]; m=GBMRegressor(n_estimators=10).fit(X,y); assert np.allclose(GBMRegressor.predict_from_artifact(m.artifact_bytes, X[:20]), m.predict(X[:20])); print('predict_from_artifact ok')"
 # v1.0.0 thread control and per-node colsample
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,6)).astype(np.float32); y=X[:,0].astype(np.float32); a=GBMRegressor(n_estimators=10, seed=1, n_jobs=1).fit(X,y).artifact_bytes; b=GBMRegressor(n_estimators=10, seed=1, n_jobs=4).fit(X,y).artifact_bytes; assert a == b, 'n_jobs must not change results'; print('determinism across n_jobs ok')"
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,8)).astype(np.float32); y=X[:,0].astype(np.float32); m=GBMRegressor(n_estimators=10, colsample_bynode=0.5).fit(X,y); print('colsample_bynode:', m.predict(X[:2]))"

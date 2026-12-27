@@ -64,6 +64,36 @@ def _load_native_predictor_predict_batch_dense():
     return predictor_predict_batch_dense
 
 
+def _load_native_predictor_predict_raw_dense():
+    try:
+        from alloygbm._alloygbm import predictor_predict_raw_dense
+    except Exception as exc:  # pragma: no cover - exercised via contract tests.
+        raise RuntimeError(
+            "native raw-artifact predictor binding is unavailable; build/install the alloygbm extension module"
+        ) from exc
+    return predictor_predict_raw_dense
+
+
+def _load_native_artifact_feature_binning_strategy():
+    try:
+        from alloygbm._alloygbm import artifact_feature_binning_strategy
+    except Exception as exc:  # pragma: no cover - exercised via contract tests.
+        raise RuntimeError(
+            "native artifact inspection binding is unavailable; build/install the alloygbm extension module"
+        ) from exc
+    return artifact_feature_binning_strategy
+
+
+def _load_native_artifact_with_feature_binning():
+    try:
+        from alloygbm._alloygbm import artifact_with_feature_binning
+    except Exception as exc:  # pragma: no cover - exercised via contract tests.
+        raise RuntimeError(
+            "native artifact export binding is unavailable; build/install the alloygbm extension module"
+        ) from exc
+    return artifact_with_feature_binning
+
+
 def _load_native_predictor_predict_batch_canonical():
     try:
         from alloygbm._alloygbm import predictor_predict_batch_canonical

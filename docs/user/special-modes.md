@@ -1,0 +1,176 @@
+# Specialized training modes
+
+All of these are off by default. Each section says what the mode does, when it
+helps, and what it does not combine with. Parameter defaults and ranges are in
+the [Parameter reference](parameters.md).
+
+## Boosting modes
+
+`boosting_mode` chooses which rows each round trains on.
+
+- **`"standard"`** (default): every row, or a uniform sample of
+  `row_subsample` rows.
+- **`"goss"`** (Gradient-based One-Side Sampling, as in LightGBM): keep the
+  `goss_top_rate` share of rows with the largest gradients, sample
+  `goss_other_rate` of the rest, and up-weight the sampled small-gradient rows
+  so gradient sums stay unbiased. `row_subsample` is ignored. For multiclass,
+  rows are scored by the sum of absolute class gradients.
+- **`"dart"`** (Dropouts meet Multiple Additive Regression Trees): each round
+  drops a random subset of earlier trees, fits the new tree against the
+  remaining ensemble, and rescales the dropped trees and the new tree.
+  `dart_skip_drop` (default 0.5, as in LightGBM) is the chance that a round
+  drops nothing, which is both faster and usually more accurate than always
+  dropping; `dart_max_drop` (default 5) caps the trees dropped per round. For
+  multiclass, the cap counts individual class trees. DART uses the fixed 100
+  rounds when `n_estimators="auto"`, and per-tree weights are saved with the
+  model.
+- **`"mvs"`** (Minimal Variance Sampling, as in CatBoost): each row's
+  importance is `sqrt(sum of squared gradients + mvs_reg * hessian^2)`; rows
+  are kept with probability proportional to importance (capped at 1) so that
+  about `row_subsample` of them are kept, and kept rows are reweighted by the
+  inverse probability. `mvs_reg=None` sets the Hessian weight each round from
+  the data. MVS needs an effective `row_subsample` below 1: under
+  `training_policy="manual"` (or in joint `MultiLabelGBMRanker`) with
+  `row_subsample=1.0` it does nothing and warns. In cross-dataset tests it was
+  slightly worse than uniform sampling at 0.8 and about even at 0.5 or below.
+
+All four work for regression, binary and multiclass classification, ranking
+and joint `MultiLabelGBMRanker`.
+
+## Monotone constraints
+
+`monotone_constraints` forces predictions to be non-decreasing (`+1`) or
+non-increasing (`-1`) in a feature when only that feature changes between
+finite values. Missing values follow their learned branch and are not part of
+the ordering. For binary classification the positive-class probability has the
+same order.
+
+Trees propagate lower and upper bounds from the root; split scoring uses the
+unconstrained gain, and accepted child values are clipped into the inherited
+bounds. Constraints work with standard and GOSS boosting and both growth
+strategies. They raise with DART, linear leaves, multiclass, and native
+categorical splits on the constrained feature.
+
+## Linear leaves
+
+`leaf_model="linear"` replaces each constant leaf with a small ridge regression
+on numeric features used by splits on the path to that leaf: an intercept plus
+at most 7 slopes, fitted jointly. Features are standardized internally, and a
+slope prior proportional to the leaf's Hessian sum pulls slopes in small leaves
+toward a constant leaf. `lambda_l2` adds further ridge regularization.
+
+- Helps when the target varies smoothly within regions (trends, prices); costs
+  several times the fit time per round.
+- A missing regressor value contributes its training mean. Below a native
+  categorical split the categorical feature is not used as a regressor.
+- `max_depth="auto"` is 6 with linear leaves.
+- `pl_split_candidates` (experimental, default 0) rescores the top features'
+  thresholds with the linear-leaf criterion; slower, and quality varies by
+  dataset.
+- Not available with DRO leaves, `neutralization="split_penalty"`, quantized
+  gradients, vector-leaf multiclass, monotone constraints or joint
+  `MultiLabelGBMRanker`. Works with MorphBoost and the quantile objective, and
+  SHAP values stay exactly additive.
+
+## DRO leaves
+
+`leaf_solver="dro"` shrinks leaves whose gradients are noisy. For a leaf with
+`n` rows and within-leaf gradient standard deviation `sigma`, the gradient sum
+is soft-thresholded by `lambda_l1 + dro_radius * sqrt(n) * sigma` before the
+Newton step, and split gains use the same robust value. Prediction cost is
+unchanged.
+
+- It is a robust leaf update inspired by Wasserstein distributionally robust
+  optimization, not a guarantee over the raw data distribution.
+- `dro_radius` (default 0.05) is relative to gradient noise but its effect
+  still depends on the objective and target scale; tune it on validation data.
+  `0.0` gives standard leaves.
+- Requires `leaf_model="constant"`. Works with MorphBoost and all estimators.
+  In joint `MultiLabelGBMRanker` only the leaf values use it, unless
+  `dro_robust_split=True` (experimental).
+
+## Factor neutralization
+
+Neutralization keeps the model from spending its capacity on known nuisance
+factors (market, sector, style exposures). Pass the exposures at fit time:
+
+```python
+model = GBMRegressor(neutralization="per_round_gradient")
+model.fit(X, y, factor_exposures=F)     # F: (n_rows, n_factors), finite
+```
+
+Exposures are fit data, not parameters, and are not saved with the model. It
+is a training-time regularizer: predictions are not guaranteed to have zero
+exposure to the factors at prediction time.
+
+Modes, with `P(v) = v - F (FᵀWF + λI)⁻¹ FᵀW v` the weighted projection away
+from the factors and `λ = factor_neutralization_lambda`:
+
+- **`"pre_target"`**: train on `P(y)` instead of `y`. `GBMRegressor` with
+  squared error only, and no `eval_set`.
+- **`"per_round_gradient"`**: replace each round's gradients `g` by `P(g)`;
+  Hessians are unchanged. Works for every estimator; multiclass projects each
+  class's gradients.
+- **`"split_penalty"`**: per-round projection plus a penalty on each candidate
+  split, `factor_penalty * ||F_Lᵀ u_L + F_Rᵀ u_R||² / n`, where `u` are the
+  candidate leaf values. The slowest mode. Exposures are standardized unless you
+  set `factor_exposure_transform`. Requires constant leaves.
+- **`"exposure_penalty"`**: penalizes the correlation of the running
+  predictions with the factors, scaled by `factor_penalty` and normalized by
+  the factors' largest singular value. Without `factor_exposures` it uses the
+  model's own numeric input features (categorical columns excluded).
+  `neutralization_per_era=True` computes it per period of `time_index`, for
+  factors whose loadings change over time. With fixed global exposures,
+  `per_round_gradient` usually neutralizes more strongly. The settings are
+  saved in the model. It turns off quantile leaf refinement and the binary
+  auto policy's extra Newton steps.
+
+`factor_exposure_transform` (`"none"`, `"center"`, `"standardize"`) is applied
+to the exposure columns first. `factor_exposure_diagnostics_` records the
+transform, the column means and standard deviations, and the fitted
+predictions' exposure (`prediction_exposure_dot`, `_abs`, `_l2`).
+
+Neutralized fits use the fixed 100 rounds when `n_estimators="auto"` and no
+`eval_set` is given. `"pre_target"` is rejected by classifiers and rankers.
+
+## Era splitting
+
+Era splitting scores candidate splits across eras (time periods or regimes)
+and prefers splits whose effect holds across eras over ones driven by a single
+era. Pass `fit(..., eras=labels)`, or `time_index`, which is used when `eras`
+is omitted.
+
+Each era's gain is normalized by that era's Hessian total. `era_split_mode`:
+
+- `"directional"`: score splits by the share of eras in which the split moves
+  the left and right leaf values in the same direction as the pooled split,
+  with the mean per-era gain breaking ties. Splits whose pooled direction
+  disagrees with most eras are dropped. Recommended for panels with regime
+  shifts; in tests it lowered unseen-era RMSE by roughly 7 to 9% while staying
+  neutral on panels without shifts.
+- `"directional_gain"`: mean per-era gain times agreement raised to
+  `era_split_directional_power`.
+- `"mean"`: mean per-era gain. It hurt unseen-era RMSE in the same tests;
+  prefer the directional modes.
+- `"boltzmann"`: per-era gains averaged with weights
+  `exp(era_split_beta * gain / mean gain)`. At the default
+  `era_split_beta=0.0` it equals `"mean"`; negative values favour the eras
+  where the split gains least.
+
+`era_split_buckets` (default 64) groups consecutive eras into buckets when
+there are more eras than buckets, and `era_split_min_eras` (default 2) is the
+minimum number of eras with rows on both sides of a split. Agreement is
+computed over those active eras only, so deep nodes that span few eras reach
+full agreement more easily.
+
+Era splitting rebuilds per-era histograms at every node, so fits are typically
+3 to 9 times slower. The saved model format is unchanged.
+
+## Quantized gradients
+
+`quantized_grad=True` builds split histograms from gradients stochastically
+rounded to `quantized_grad_bits`-bit integers (LightGBM's
+`use_quantized_grad`); leaf values still use full-precision gradients. It
+reduces histogram work and is off by default. Not available with DRO leaves,
+linear leaves, MorphBoost, `neutralization="split_penalty"` or joint
+`MultiLabelGBMRanker`.

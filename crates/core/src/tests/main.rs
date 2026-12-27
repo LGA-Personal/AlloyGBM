@@ -2392,3 +2392,105 @@ fn exposure_penalty_metadata_rejects_malformed_payloads() {
     assert!(decode_exposure_penalty_metadata_payload(&trailing).is_err());
     assert!(decode_exposure_penalty_metadata_payload(&good[..10]).is_err());
 }
+
+#[test]
+fn feature_binning_section_attaches_replaces_and_decodes() {
+    let metadata = sample_metadata();
+    let sections = vec![
+        (ModelSectionKind::Trees, vec![1_u8, 2, 3, 4]),
+        (ModelSectionKind::PredictorLayout, vec![9_u8, 8, 7]),
+    ];
+    let bytes = serialize_model_artifact_v1(&metadata, &sections).expect("artifact encodes");
+    let parsed = deserialize_model_artifact_v1(&bytes).expect("artifact decodes");
+    assert_eq!(
+        decode_optional_feature_binning_section(&parsed.sections).expect("decodes"),
+        None
+    );
+
+    let quantile = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1,
+        strategy: "quantile".to_string(),
+        max_data_bin: None,
+        cuts: Some(vec![vec![0.5, 1.5], vec![]]),
+        mins: None,
+        maxs: None,
+        categorical_features: Vec::new(),
+        unsupported_reason: None,
+    };
+    let with_binning =
+        artifact_with_feature_binning_section(&bytes, &quantile).expect("section attaches");
+    let parsed = deserialize_model_artifact_v1(&with_binning).expect("artifact decodes");
+    assert_eq!(parsed.contract.metadata, metadata);
+    assert_eq!(parsed.sections.len(), 3);
+    assert_eq!(parsed.sections[0].payload, vec![1_u8, 2, 3, 4]);
+    assert_eq!(
+        decode_optional_feature_binning_section(&parsed.sections).expect("decodes"),
+        Some(quantile)
+    );
+
+    // Attaching again replaces the section instead of adding a second one.
+    let linear = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1,
+        strategy: "linear".to_string(),
+        max_data_bin: Some(254),
+        cuts: None,
+        mins: Some(vec![0.0, -1.0]),
+        maxs: Some(vec![1.0, 1.0]),
+        categorical_features: vec![1],
+        unsupported_reason: None,
+    };
+    let replaced =
+        artifact_with_feature_binning_section(&with_binning, &linear).expect("section replaces");
+    let parsed = deserialize_model_artifact_v1(&replaced).expect("artifact decodes");
+    assert_eq!(parsed.sections.len(), 3);
+    assert_eq!(
+        decode_optional_feature_binning_section(&parsed.sections).expect("decodes"),
+        Some(linear)
+    );
+    assert_eq!(
+        ModelSectionKind::from_u32(16),
+        ModelSectionKind::FeatureBinning
+    );
+    assert_eq!(ModelSectionKind::FeatureBinning.to_u32(), 16);
+}
+
+#[test]
+fn feature_binning_payload_rejects_unknown_format_version() {
+    let payload = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1 + 1,
+        strategy: "prebinned".to_string(),
+        max_data_bin: None,
+        cuts: None,
+        mins: None,
+        maxs: None,
+        categorical_features: Vec::new(),
+        unsupported_reason: None,
+    };
+    let encoded = encode_feature_binning_payload(&payload);
+    assert!(decode_feature_binning_payload(&encoded).is_err());
+}
+
+#[test]
+fn feature_binning_section_rejects_non_finite_values() {
+    let metadata = sample_metadata();
+    let bytes = serialize_model_artifact_v1(
+        &metadata,
+        &[
+            (ModelSectionKind::Trees, vec![1_u8, 2, 3, 4]),
+            (ModelSectionKind::PredictorLayout, vec![9_u8, 8, 7]),
+        ],
+    )
+    .expect("artifact encodes");
+    let payload = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1,
+        strategy: "linear".to_string(),
+        max_data_bin: Some(254),
+        cuts: None,
+        mins: Some(vec![0.0, f32::INFINITY]),
+        maxs: Some(vec![1.0, f32::NEG_INFINITY]),
+        categorical_features: Vec::new(),
+        unsupported_reason: None,
+    };
+    assert!(validate_feature_binning_payload(&payload).is_err());
+    assert!(artifact_with_feature_binning_section(&bytes, &payload).is_err());
+}

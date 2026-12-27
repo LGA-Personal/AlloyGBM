@@ -141,7 +141,7 @@ def _numeric_lookup(categories: dict) -> dict[float, str] | None:
     for category in categories:
         try:
             value = float(category)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
         if math.isfinite(value):
             keyed[value] = category
@@ -166,12 +166,26 @@ def _encode_column(column: object, feature: dict, is_string: bool) -> np.ndarray
     index_of = {name: i for i, name in enumerate(names)}
 
     if is_string:
-        rows = np.asarray(
-            [index_of.get(str(v), unknown_row) for v in column], dtype=np.int64
-        )
+        keyed = _numeric_lookup(categories)
+
+        def row_for(value: object) -> int:
+            label = str(value)
+            if label in index_of:
+                return index_of[label]
+            if keyed is not None:
+                # A float-valued category column ("3.0") against labels "3".
+                try:
+                    number = float(label)
+                except (ValueError, OverflowError):
+                    return unknown_row
+                if number in keyed:
+                    return index_of[keyed[number]]
+            return unknown_row
+
+        rows = np.asarray([row_for(v) for v in column], dtype=np.int64)
         return table[rows]
 
-    values = np.asarray(column, dtype=np.float64)
+    values = _float_values(column)
     rows = np.full(values.shape, unknown_row, dtype=np.int64)
     if "nan" in index_of:
         rows[np.isnan(values)] = index_of["nan"]
@@ -201,11 +215,27 @@ def encode_values(values: Sequence[object], feature: dict) -> np.ndarray:
     return _encode_column(list(values), feature, is_string=True)
 
 
+def _float_values(column: object) -> np.ndarray:
+    """Column as float64, with pandas nullable NA as NaN."""
+    to_numpy = getattr(column, "to_numpy", None)
+    if callable(to_numpy):
+        try:
+            return np.asarray(to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64)
+        except TypeError:
+            pass
+    return np.asarray(column, dtype=np.float64)
+
+
 def _is_string_column(column: object) -> bool:
     dtype = getattr(column, "dtype", None)
     if dtype is not None:
-        name = str(dtype)
-        return name == "category" or dtype == object or name.startswith("string")
+        # Anything but a plain numeric column is looked up by label: category,
+        # object, and pandas string dtypes such as pandas 3's default "str".
+        return str(dtype) == "category" or getattr(dtype, "kind", None) not in (
+            "i",
+            "u",
+            "f",
+        )
     return any(isinstance(v, str) for v in column)
 
 

@@ -1,13 +1,161 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 (unreleased)
 
-### Performance
+Nothing below has been tagged or published yet. The latest release on PyPI is
+**0.12.10** (2026-07-02). A 1.0.0 release was prepared but never published,
+so 1.1.0 is planned as the first release after 0.12.10 and the first stable
+one. This section covers everything merged to `main` since 0.12.10: the
+1.1.0 bug fixes, an upgrade summary, July 2026 changes that were missing from
+earlier notes, the changes made after the 1.0.0 readiness review, and the
+readiness review itself (originally dated 2026-09-05).
 
-- **Gauss-Legendre Quadrature TreeSHAP** (`crates/shap`): replaces polynomial-expansion `unwind`/`extend` recursion with exact Gauss-Legendre quadrature for trees with unique feature depth `<= 64` (falling back automatically to the existing exact polynomial path for deeper paths). Delivers ~4.6x faster `shap_values` and ~61–64x faster `shap_interaction_values` with exact numerical parity (`max_abs_diff = 0.0`).
-- **Safe-Rust QuickScorer CPU evaluator** (`crates/predictor`): accelerates batch `predict` / `predict_proba` (including multiclass dense paths) on eligible scalar ensembles with a feature-outer L1-tiled bitmask scan (`unsafe_code = "forbid"`, zero new dependencies). Caches are built lazily via `OnceLock` on the first batch of at least 32 rows to avoid load-time overhead for single-row, SHAP, or leaf-index callers. Delivers ~1.6–1.7x end-to-end batch speedups with bit-exact parity (`max_abs_diff = 0.0`).
+### Fixed in 1.1.0
 
-### Added
+- **`predict_from_artifact` gave wrong predictions on ordinary input.** The
+  artifact stored trees with bin-index thresholds but no record of the
+  binning, so raw feature values were read as bin indices (results were often
+  a single constant). `artifact_bytes` and `save_artifact` now include an
+  optional `FeatureBinning` section (artifact section kind 16) with the
+  quantile cuts, linear bounds or pre-binned flag, and `predict_from_artifact`
+  uses it to match `predict` on raw values. Models whose encodings live only
+  in the estimator (categorical features, multiclass classifiers, the
+  `"rank"` binning strategy) now raise a `ValueError` that points to
+  `load_model` or pickle. Artifacts exported before 1.1.0 keep the old
+  behaviour (input read as bin indices) with a `UserWarning`; a feature
+  binning section that is present but can't be read raises instead. `save_model`
+  and pickle are unchanged.
+- **`MultiLabelGBMRanker.feature_importances` raised in independent mode**
+  (the default). It now averages each label's importances by feature, as the
+  joint mode already did.
+- **Native categorical splits misread numeric labels.** With
+  `max_cat_threshold > 0`, a numeric value at prediction time was taken as
+  the category's position in sorted label order even when the labels were
+  numbers, so numpy input `7.0` meant "the 7th label" and DataFrame float
+  columns and float list values never matched the label `"7"`. Numeric values
+  are now looked up by value when the training labels are numbers, the rule
+  target encoding already used. Non-numeric labels keep the positional
+  convention.
+- Native categorical lookup at prediction now keeps a missing value that was
+  seen in training as its own category (training reads categories through
+  `str()`, so it is the category `"nan"` or `"None"`), handles pandas nullable
+  integer columns with `pd.NA`, and treats integers too large for a float as
+  unseen categories instead of raising.
+- Multiclass one-vs-rest target encoding gets the same label lookup fixes:
+  pandas 3 `str` columns are matched by label, and a float-valued category
+  column matches integer training labels.
+- **Dependency security update:** `serde_json` is raised to 1.0.157 (minimum
+  version in `alloygbm-core`) for RUSTSEC-2026-0649, -0650 and -0659. -0650
+  (stack overflow on deeply nested JSON) matters here because the artifact's
+  metadata header is JSON and artifacts can come from untrusted sources.
+- Text columns with the pandas 3 default `str` dtype were cast to float when
+  looking up categories at prediction time; they are now matched by label. A
+  category label that is not found but reads as a number (a float-valued
+  category column holding `3.0` against the training label `"3"`) is then
+  looked up by value.
+
+### Upgrading from 0.12.10
+
+Defaults and return types that changed. Each can be restored explicitly
+unless noted.
+
+- **Rounds and learning rate are chosen automatically.** `n_estimators` and
+  `learning_rate` default to `"auto"` (were `6` and `0.1`): the round count is
+  picked by early stopping on `eval_set`, or on a seeded 10% holdout followed
+  by a refit (see the user guide's *Automatic defaults* page). Pass
+  integers to fix them.
+- **`max_depth` defaults to `"auto"`** (was `6`): depth 4 for regression-family
+  objectives under the auto policy, 6 otherwise. `get_params()["max_depth"]`
+  now returns the string `"auto"`.
+- **The auto training policy depends on the objective.** Binary
+  classification: leaf `lambda_l2=3`, `min_child_hessian=0.1`,
+  `row_subsample=0.8`, two extra Newton steps per leaf. Multiclass: leaf
+  `lambda_l2=3`, `row_subsample=0.8`, split-score noise `1.0`. Regression:
+  at least `min(20, rows/20)` rows per leaf, `row_subsample=0.8`. The
+  implicit `min_split_gain` floor is gone. `training_policy="manual"` turns
+  all of this off.
+- **`continuous_binning_strategy` defaults to `"quantile"`** (was
+  `"linear"`), with LightGBM-style greedy borders. Saved models keep their
+  stored cuts.
+- **Categorical target encoding is out-of-fold by default**
+  (`categorical_encoding_folds=5`; `0` restores in-sample encoding).
+  Multiclass fits encode one column per class.
+- **`GBMRegressor.predict` and `GBMRanker.predict` return a 1-D
+  `numpy.ndarray`** (were lists). `predict_from_artifact` still returns a list.
+- **`predict_from_artifact` takes raw feature values** for artifacts exported
+  by 1.1.0 (see *Fixed in 1.1.0*). Bytes exported by earlier versions are
+  still read as bin indices, with a warning; re-export them from the fitted
+  model to predict on raw values.
+- **`GBMClassifier.predict_proba` is no longer rounded** to seven decimals.
+- **MorphBoost `info_score_weight` defaults to `0.1`** (was `0.3`), and the
+  blend is recalibrated (normalized gain inputs, horizon-scaled ramp).
+- **DART:** `dart_max_drop` defaults to `5` (was `50`); new `dart_skip_drop`
+  defaults to `0.5` (use `0.0` for the old always-drop behaviour).
+- **Ranking:** `yetirank` is now the published CatBoost YetiRank; the old
+  objective is `rank:ndcg_smoothed`. New `ranking_sigma` (default `1.0`),
+  `lambdarank_truncation_level` (default `30`) and `lambdarank_normalize`
+  (default `True`); pass `lambdarank_truncation_level=None` and
+  `lambdarank_normalize=False` for untruncated, unnormalized LambdaMART.
+- **Factor neutralization:** active `neutralization="split_penalty"` now
+  standardizes exposures unless you set `factor_exposure_transform`.
+- **The engine's training-loss acceptance gate is off** by default (it could
+  stop fits after a few rounds); validation early stopping is unaffected.
+- **`GBMClassifier` rejects string `objective=` values** with a message
+  pointing to `GBMRegressor` or `GBMRanker`; a callable custom objective still
+  works.
+
+### July 2026 changes missing from earlier notes
+
+These were merged after 0.12.10 and before the readiness review.
+
+#### Added
+
+- `poisson_max_delta_step` (default `0.7`) scales the Poisson Hessian by
+  `exp(value)` to stabilize early log-link steps.
+- `ranking_sigma`, `lambdarank_truncation_level` and `lambdarank_normalize`
+  on `GBMRanker` and joint `MultiLabelGBMRanker`.
+- `quantile_sketch_max_rows` (default `None`, exact) derives quantile cuts
+  from a deterministic row sample on large data; `feature_quantile_cut_methods_`
+  reports `"exact"` or `"sketch"` per feature.
+- `factor_exposure_diagnostics_` reports post-fit prediction exposure
+  (`prediction_exposure_dot`, `_abs`, `_l2`).
+
+#### Fixed
+
+- `row_subsample < 1` and `boosting_mode="goss"` updated the committed
+  predictions only for the sampled rows, which badly underfit; DART fits
+  could stop after a few rounds.
+- GLM baselines and losses accumulate in f64.
+- Linear leaves: conditioning of the leaf solve and the choice of path
+  regressors (#95, #106). Later, #156 solved the intercept jointly with the
+  slopes and added a slope prior (1.0 x the leaf Hessian sum), so a leaf now
+  holds an intercept plus at most 7 slopes; on the 67-task dev suite, linear
+  leaves went from a 1.137 loss ratio against constant leaves to 0.999.
+- With `leaf_model="linear"` and a categorical feature, the validation curve
+  used binned values, so early stopping and automatic rounds stopped after a
+  handful of trees (#153).
+- `min_data_in_leaf` is enforced inside split scans, not only after a split is
+  chosen.
+- Joint native categorical columns must be dense integer IDs with at most 64
+  categories.
+- Model metadata JSON is decoded by key with `serde_json`; unknown fields are
+  skipped.
+- Artifact loading rejects oversized section tables, payload lengths and
+  per-tree node counts before allocating.
+
+#### Performance
+
+- Native training, prediction, SHAP and callback training release the Python
+  GIL.
+- Faster quantile cut derivation, ranking gradients, joint gradients, factor
+  projection and split-penalty scans, predictor traversal, weighted quantile
+  leaf refinement and Python metrics; level-wise node training runs in
+  parallel; scalar histograms use struct-of-arrays storage; the binned matrix
+  is no longer stored twice.
+
+### Changes since the 1.0.0 readiness review (September to December 2026)
+
+#### Added
 
 - **Per-round `fit(callbacks=...)` and Optuna pruning.** `GBMRegressor`,
   `GBMClassifier`, `GBMRanker` and independent-mode `MultiLabelGBMRanker`
@@ -34,7 +182,7 @@
   reducing bulk resolution when signal lives in the middle of the distribution
   (see `docs/benchmarks/tail_bin_fraction_v1.md`). Default `0.0` is
   byte-identical to before.
-- **Minimal Variance Sampling (`boosting_mode="mvs"`, `mvs_reg`).** Adds CatBoost-style gradient importance sampling across single-output, multiclass, ranking, and joint multi-label trainers using log-space bisection to match expected sample size `row_subsample * n`. Emits a `UserWarning` when `boosting_mode="mvs"` is a no-op (`row_subsample=1.0` under `training_policy="manual"` or the joint trainer). Zero artifact format changes.
+- **Minimal Variance Sampling (`boosting_mode="mvs"`, `mvs_reg`).** Adds CatBoost-style importance sampling across single-output, multiclass, ranking, and joint multi-label trainers. Each row's weight is `sqrt(sum_k g_k^2 + lambda * h^2)` (gradients summed over outputs, `h` the Hessian); `mvs_reg=None` sets `lambda = sum(g^2) / sum(h^2)` (floored at 1e-6) each round. Rows are kept with probability `min(1, weight / threshold)`, the threshold solved so the expected sample size is `row_subsample * n`, and kept rows are reweighted by the inverse probability. Emits a `UserWarning` when `boosting_mode="mvs"` is a no-op (`row_subsample=1.0` under `training_policy="manual"` or the joint trainer). Zero artifact format changes.
 - **Era Splitting & Directional Era Splitting (`era_split_mode`, `era_split_buckets`, `era_split_min_eras`, `era_split_beta`, `era_split_directional_power`, and `fit(..., eras=...)`).** Evaluates split quality across era buckets (`"none"`, `"mean"`, `"boltzmann"`, `"directional"`, `"directional_gain"`) to favor features whose signal persists across time/regimes. `"directional"` is recommended for regime-shift panels; `"mean"` typically underperforms `"none"` on shifted panels. Opt-in only (3–9× slower fit because per-era histograms are rebuilt without subtraction); default `era_split_mode="none"` is byte-identical to prior releases. Zero artifact format changes.
 - **Spectral exposure-penalty neutralization (`neutralization="exposure_penalty"`, `neutralization_per_era`).** Adds a spectral-normalized, LR-damped linear exposure penalty using `factor_penalty` as λ, supporting both explicit `factor_exposures` and feature-only mode (skipping native and target-encoded categoricals) plus per-era neutralization via `time_index`. For fixed global exposures, `per_round_gradient` remains stronger; `exposure_penalty` is intended for per-era rotating factors or neutralizing against model features. Note: quantile leaf refinement is currently skipped when `exposure_penalty` is active (can affect quantile calibration). Saved models record the `exposure_penalty` settings (λ, per-era, feature-only) in a new optional `ExposurePenaltyMetadata` artifact section (kind 15) that earlier 1.x readers skip.
 
@@ -78,42 +226,83 @@
   module, and `Predictor::tree_arrays()` exports the fitted trees as flat
   arrays.
 
-### Performance
+- **`quantized_grad` / `quantized_grad_bits` (opt-in).** Quantized-gradient
+  histograms, the equivalent of LightGBM's `use_quantized_grad`: each tree's
+  gradients and Hessians are stochastically rounded to 2-8 bits and histograms
+  are built by integer accumulation, while leaves are still fitted from the
+  float gradients. On the 68-task dev suite (4 bits, equal rounds) loss ties on
+  binary and multiclass and is 1% lower on regression, with fits 1.06x slower;
+  on wide five-level data (Numerai-like, 200k x 300) fits take 0.92x the time.
+  Off by default and byte-identical when off.
+- **SketchBoost split scoring for vector leaves: `multiclass_sketch` and
+  `multiclass_sketch_dim` on `GBMClassifier`.** Vector-leaf trees can score
+  their splits on a few columns derived from the K class gradients
+  (`"random_projection"`, `"random_sampling"` or `"top_outputs"`, Iosipoi &
+  Vakhrushev 2022) instead of all K, while leaves still solve on every class.
+  Off by default; setting it selects vector leaves. On 8 many-class datasets
+  (10 to 100 classes, defaults regime, 5-fold) a one-column random projection
+  lowered log loss 5.8% against the current default (shifted geometric mean),
+  with the largest gains on small many-class data (movement_libras −21%,
+  soybean −16%, micro-mass −11%, each also ahead of plain vector leaves) and
+  helena (100 classes) −0.8% at 31% less fit time; mnist fit 50% faster at
+  equal loss. It lost on krkopt (+4.7%) and volkert (+0.9%).
+- **`multiclass_strategy` (`"auto"`, `"per_class_trees"`, `"vector_leaves"`)
+  and `multiclass_hessian` on `GBMClassifier`.** Vector leaves grow one tree
+  per round for multiclass softmax, scoring splits on the sum of per-class
+  Newton gains and storing one Newton step per class in each leaf; the tree is
+  saved as K per-class trees with one shared structure, so prediction, SHAP
+  and saved models are unchanged. `multiclass_hessian="full"` solves vector
+  leaves with the full softmax Hessian (at most 16 classes);
+  `"abs_residual"` uses `|p - y|` as the Hessian. On the 38 PMLB multiclass
+  datasets (matched regime, 5-fold × 2) vector leaves are 2.1% behind
+  per-class trees on log loss (4 wins, 12 losses; full Hessian 1.8%, 6/10)
+  at about twice the fit time, winning on the wider, many-class sets
+  (movement_libras −9%, mnist −14%, krkopt −2%). The default, `"auto"`,
+  picks vector leaves under `training_policy="auto"` with at least 10 classes
+  and 1,000 training rows, and per-class trees otherwise (the previous
+  behaviour); the choice is in `multiclass_strategy_`. In a learning-curve
+  sweep at default settings (14 datasets, 500 to 20k rows) the rule switched
+  18 cells, lowering log loss 3.6% on average (15 wins: mnist −13 to −17%,
+  helena −2 to −4%, volkert −1 to −3%, krkopt −1 to −3%) at about twice the
+  fit time; the cells it leaves alone would have lost 1.7% with vector
+  leaves. `n_estimators="auto"` doubles its round cap (to 4,000) for vector
+  leaves, which need about twice the rounds.
+- **Opt-in bounded log-link Hessians: `glm_hessian="bounded"`.** Poisson,
+  Gamma and Tweedie use XGBoost's bounded-step pseudo-Hessians
+  (dmlc/xgboost#12538), which cap each Newton leaf step and replace
+  `poisson_max_delta_step` (ignored in this mode). On the dev suite's
+  non-negative regression tasks it lowers test RMSE 3.4% (Poisson) and 3.5%
+  (Gamma) and ties on Tweedie, and it makes `learning_rate=0.3` safe: with exact
+  Hessians that rate costs 15% on Gamma and 26% on Tweedie, with bounded ones
+  it fits in 0.37–0.48× the time at roughly baseline loss. Default stays
+  `"exact"` until the held-out run. See `docs/benchmarks/leaf_math_v1.md`.
+- **Opt-in gradient-regularized Newton: `grn_strength` and `grn_form`.** Each
+  round adds `grn_strength · sqrt(rms(g))` to the leaf solve (Mishchenko
+  2023), either to the L2 term (`"per_leaf"`) or to every row's Hessian
+  (`"per_row"`), so the damping fades as the fit converges. It is meant for
+  custom losses whose Hessian can vanish: a Charbonnier objective at learning
+  rate 1.0 diverges with plain Newton and converges with `"per_row"`. On the
+  built-in log-link objectives it ties at the default learning rate. Single-
+  output estimators and multiclass `GBMClassifier`; not
+  `MultiLabelGBMRanker(multi_label_mode="joint")`. `diagnostics_per_round_`
+  reports each round's `grn_lambda`.
+- **`random_strength` on every single-output estimator and multiclass
+  `GBMClassifier`.** It sets the split-score noise strength (CatBoost's
+  `random_strength`) under either training policy: `None` (default) keeps the
+  policy's choice (1.0 for auto multiclass, otherwise off), `0.0` turns it off,
+  and a positive value turns it on for any objective. Not supported by
+  `MultiLabelGBMRanker(multi_label_mode="joint")`. `resolved_training_policy_`
+  now also reports `split_noise_strength`. Saved wrapper metadata from before
+  this change still loads, with `split_noise_strength=None`.
+- `benchmarks/default_quality.py`: every library at its own defaults, multi-seed,
+  normalized loss, and a paired gate (`compare --gate`) for default changes.
+  It also has an `alloy-fixed` arm (the old 100 rounds at 0.1), a
+  `--max-depth` option that caps every library's depth for depth sweeps, and a
+  total fit-seconds row.
+- `benchmarks/auto_rounds_variants.py`: the design sweep behind
+  `n_estimators="auto"`.
 
-- **Wide data with mostly-constant columns fits about twice as fast.** When
-  one bin holds at least 80% of a feature's rows, histograms skip it and fill
-  it as the node total minus the other bins, and large nodes walk only that
-  feature's other rows. On the 14 sparsest dev-suite tasks default fits take
-  0.70× the time (fabert 0.43×, QSAR 0.49–0.54×) with loss unchanged within
-  noise (geomean ratio 1.0005). Models differ from before only in float
-  rounding. See `docs/benchmarks/fit_speed_v4.md`.
-- **Dense and multiclass fits take 0.72–0.84× the time, with bit-identical
-  models.** The multiclass softmax normalizer is computed once per row
-  instead of once per class (helena, 100 classes: 108 s to 15.6 s for 100
-  rounds); rows are partitioned through a per-split direction table without
-  a per-row branch; the out-of-bag replay walks an index tree instead of a
-  hash map; the split scan skips threshold chunks that cannot win; the
-  row-sample pivot is found by bucketing; and row-wise gradients and binary
-  log loss run in parallel with serial-order sums. See
-  `docs/benchmarks/fit_speed_v3.md`.
-- **Wide, low-cardinality data fits about twice as fast, with bit-identical
-  models.** Each feature's histogram is now sized to the bins it actually
-  uses instead of the full `max_bin` width, so a 0/1 column no longer pays
-  for 255 empty slots at every node. A 3,000 × 1,000 mostly-binary matrix
-  fits in 0.46× the time (1 thread); dense continuous data is unchanged. See
-  `docs/benchmarks/fit_speed_v2.md`.
-- **Faster fits with bit-identical models.** The split search skips
-  thresholds whose left statistics did not change (empty bins) and the
-  second missing-value pass when a node has no missing rows; the histogram
-  kernel dispatches on bin width once per column; and the auto-rounds
-  holdout now stops in the engine under its own 0.1% relative rule instead
-  of training out the flat tail (new
-  `TrainParams::early_stopping_relative_tolerance`, default off). On the
-  default-quality suite total fit time falls 29% with auto rounds and 36% at
-  100 fixed rounds (depth 6; 19%–43% across depths 4 to 8), with every test
-  loss identical to the previous build. See `docs/benchmarks/fit_speed_v1.md`.
-
-### Changed
+#### Changed
 
 - **Better regression defaults under the auto policy.** Regression leaves
   now need `min(20, rows / 20)` rows (was 1 below 1,024 rows, then 4-16),
@@ -211,8 +400,9 @@
   integer `n_estimators` trains exactly as before (learning rate 0.1 unless
   set); manual policy, continued training, DART, MorphBoost, learning-rate
   schedules, custom objectives and some no-`eval_set` cases (neutralization,
-  `time_index`, under 50 rows) keep the old 100 rounds at 0.1, as does
-  `MultiLabelGBMRanker`. `early_stopping_rounds` no longer requires
+  time-aware categorical encoding, under 50 rows) keep the old 100 rounds at
+  0.1, as does `MultiLabelGBMRanker`. (A later change replaced the original
+  `time_index` fallback with a latest-periods holdout; see above.) `early_stopping_rounds` no longer requires
   `eval_set` when `n_estimators="auto"`; it sets the holdout's patience. On
   the default-quality suite AlloyGBM's test loss improves 8% at default depth
   (paired Wilcoxon p < 1e-4, 17 of 19 datasets better, no significant
@@ -222,9 +412,11 @@
   restores the old behaviour. See `docs/benchmarks/auto_rounds_v1.md`.
 
 - **The auto training policy is objective-aware and no longer depends on the
-  target's units.** Under `training_policy="auto"`, binary classifiers get
-  `min_child_hessian = 1.0` (tapered below 64 rows), multiclass classifiers get
-  leaf `lambda_l2 = 1.0`, and the implicit absolute `min_split_gain` floor is
+  target's units.** Under `training_policy="auto"`, binary classifiers got
+  `min_child_hessian = 1.0` (tapered below 64 rows) and multiclass classifiers
+  leaf `lambda_l2 = 1.0`; later entries above replaced these with binary
+  `lambda_l2 = 3.0` plus `min_child_hessian = 0.1`, and multiclass
+  `lambda_l2 = 3.0`. The implicit absolute `min_split_gain` floor is
   gone for every objective. The small-wide regression L2 rule now looks at the
   data's shape only. A nonzero `lambda_l1`, `lambda_l2` or
   `min_child_hessian` disables the auto values; `training_policy="manual"` is
@@ -248,7 +440,7 @@
   as before; `ALLOYGBM_EXPERIMENT_EQUAL_FREQUENCY_BINS=1` restores the old cuts
   for new fits. See `docs/benchmarks/greedy_borders_v1.md`.
 
-### Fixed
+#### Fixed
 
 - **Category labels that look like huge numbers no longer crash `fit`.** A
   label such as `"7e46"` or `"3E44"` parses as a finite Python float, so its
@@ -326,87 +518,72 @@
   positively weighted feature had positive gain. It is now never a split
   candidate.
 
-### Added
+#### Performance
 
-- **`quantized_grad` / `quantized_grad_bits` (opt-in).** Quantized-gradient
-  histograms, the equivalent of LightGBM's `use_quantized_grad`: each tree's
-  gradients and Hessians are stochastically rounded to 2-8 bits and histograms
-  are built by integer accumulation, while leaves are still fitted from the
-  float gradients. On the 68-task dev suite (4 bits, equal rounds) loss ties on
-  binary and multiclass and is 1% lower on regression, with fits 1.06x slower;
-  on wide five-level data (Numerai-like, 200k x 300) fits take 0.92x the time.
-  Off by default and byte-identical when off.
-- **SketchBoost split scoring for vector leaves: `multiclass_sketch` and
-  `multiclass_sketch_dim` on `GBMClassifier`.** Vector-leaf trees can score
-  their splits on a few columns derived from the K class gradients
-  (`"random_projection"`, `"random_sampling"` or `"top_outputs"`, Iosipoi &
-  Vakhrushev 2022) instead of all K, while leaves still solve on every class.
-  Off by default; setting it selects vector leaves. On 8 many-class datasets
-  (10 to 100 classes, defaults regime, 5-fold) a one-column random projection
-  lowered log loss 5.8% against the current default (shifted geometric mean),
-  with the largest gains on small many-class data (movement_libras −21%,
-  soybean −16%, micro-mass −11%, each also ahead of plain vector leaves) and
-  helena (100 classes) −0.8% at 31% less fit time; mnist fit 50% faster at
-  equal loss. It lost on krkopt (+4.7%) and volkert (+0.9%).
-- **`multiclass_strategy` (`"auto"`, `"per_class_trees"`, `"vector_leaves"`)
-  and `multiclass_hessian` on `GBMClassifier`.** Vector leaves grow one tree
-  per round for multiclass softmax, scoring splits on the sum of per-class
-  Newton gains and storing one Newton step per class in each leaf; the tree is
-  saved as K per-class trees with one shared structure, so prediction, SHAP
-  and saved models are unchanged. `multiclass_hessian="full"` solves vector
-  leaves with the full softmax Hessian (at most 16 classes);
-  `"abs_residual"` uses `|p - y|` as the Hessian. On the 38 PMLB multiclass
-  datasets (matched regime, 5-fold × 2) vector leaves are 2.1% behind
-  per-class trees on log loss (4 wins, 12 losses; full Hessian 1.8%, 6/10)
-  at about twice the fit time, winning on the wider, many-class sets
-  (movement_libras −9%, mnist −14%, krkopt −2%). The default, `"auto"`,
-  picks vector leaves under `training_policy="auto"` with at least 10 classes
-  and 1,000 training rows, and per-class trees otherwise (the previous
-  behaviour); the choice is in `multiclass_strategy_`. In a learning-curve
-  sweep at default settings (14 datasets, 500 to 20k rows) the rule switched
-  18 cells, lowering log loss 3.6% on average (15 wins: mnist −13 to −17%,
-  helena −2 to −4%, volkert −1 to −3%, krkopt −1 to −3%) at about twice the
-  fit time; the cells it leaves alone would have lost 1.7% with vector
-  leaves. `n_estimators="auto"` doubles its round cap (to 4,000) for vector
-  leaves, which need about twice the rounds.
-- **Opt-in bounded log-link Hessians: `glm_hessian="bounded"`.** Poisson,
-  Gamma and Tweedie use XGBoost's bounded-step pseudo-Hessians
-  (dmlc/xgboost#12538), which cap each Newton leaf step and replace
-  `poisson_max_delta_step` (ignored in this mode). On the dev suite's
-  non-negative regression tasks it lowers test RMSE 3.4% (Poisson) and 3.5%
-  (Gamma) and ties on Tweedie, and it makes `learning_rate=0.3` safe: with exact
-  Hessians that rate costs 15% on Gamma and 26% on Tweedie, with bounded ones
-  it fits in 0.37–0.48× the time at roughly baseline loss. Default stays
-  `"exact"` until the held-out run. See `docs/benchmarks/leaf_math_v1.md`.
-- **Opt-in gradient-regularized Newton: `grn_strength` and `grn_form`.** Each
-  round adds `grn_strength · sqrt(rms(g))` to the leaf solve (Mishchenko
-  2023), either to the L2 term (`"per_leaf"`) or to every row's Hessian
-  (`"per_row"`), so the damping fades as the fit converges. It is meant for
-  custom losses whose Hessian can vanish: a Charbonnier objective at learning
-  rate 1.0 diverges with plain Newton and converges with `"per_row"`. On the
-  built-in log-link objectives it ties at the default learning rate. Single-
-  output estimators and multiclass `GBMClassifier`; not
-  `MultiLabelGBMRanker(multi_label_mode="joint")`. `diagnostics_per_round_`
-  reports each round's `grn_lambda`.
-- **`random_strength` on every single-output estimator and multiclass
-  `GBMClassifier`.** It sets the split-score noise strength (CatBoost's
-  `random_strength`) under either training policy: `None` (default) keeps the
-  policy's choice (1.0 for auto multiclass, otherwise off), `0.0` turns it off,
-  and a positive value turns it on for any objective. Not supported by
-  `MultiLabelGBMRanker(multi_label_mode="joint")`. `resolved_training_policy_`
-  now also reports `split_noise_strength`. Saved wrapper metadata from before
-  this change still loads, with `split_noise_strength=None`.
-- `benchmarks/default_quality.py`: every library at its own defaults, multi-seed,
-  normalized loss, and a paired gate (`compare --gate`) for default changes.
-  It also has an `alloy-fixed` arm (the old 100 rounds at 0.1), a
-  `--max-depth` option that caps every library's depth for depth sweeps, and a
-  total fit-seconds row.
-- `benchmarks/auto_rounds_variants.py`: the design sweep behind
-  `n_estimators="auto"`.
+- **Gauss-Legendre Quadrature TreeSHAP** (`crates/shap`): replaces polynomial-expansion `unwind`/`extend` recursion with exact Gauss-Legendre quadrature for trees with unique feature depth `<= 64` (falling back automatically to the existing exact polynomial path for deeper paths). Delivers ~4.6x faster `shap_values` and ~61–64x faster `shap_interaction_values` with exact numerical parity (`max_abs_diff = 0.0`).
+- **Safe-Rust QuickScorer CPU evaluator** (`crates/predictor`): accelerates batch `predict` / `predict_proba` (including multiclass dense paths) on eligible scalar ensembles with a feature-outer L1-tiled bitmask scan (`unsafe_code = "forbid"`, zero new dependencies). It applies to ensembles of at least 16 trees whose trees each have at most 64 leaves, with no categorical bitset splits and no linear leaves. Caches are built lazily via `OnceLock` on the first batch of at least 8 rows, so single-row, SHAP and leaf-index callers pay no load-time cost. Delivers ~1.6–1.7x end-to-end batch speedups with bit-exact parity (`max_abs_diff = 0.0`).
 
-## v1.0.0 (2026-09-05)
+- **Wide data with mostly-constant columns fits about twice as fast.** When
+  one bin holds at least 80% of a feature's rows, histograms skip it and fill
+  it as the node total minus the other bins, and large nodes walk only that
+  feature's other rows. On the 14 sparsest dev-suite tasks default fits take
+  0.70× the time (fabert 0.43×, QSAR 0.49–0.54×) with loss unchanged within
+  noise (geomean ratio 1.0005). Models differ from before only in float
+  rounding. See `docs/benchmarks/fit_speed_v4.md`.
+- **Dense and multiclass fits take 0.72–0.84× the time, with bit-identical
+  models.** The multiclass softmax normalizer is computed once per row
+  instead of once per class (helena, 100 classes: 108 s to 15.6 s for 100
+  rounds); rows are partitioned through a per-split direction table without
+  a per-row branch; the out-of-bag replay walks an index tree instead of a
+  hash map; the split scan skips threshold chunks that cannot win; the
+  row-sample pivot is found by bucketing; and row-wise gradients and binary
+  log loss run in parallel with serial-order sums. See
+  `docs/benchmarks/fit_speed_v3.md`.
+- **Wide, low-cardinality data fits about twice as fast, with bit-identical
+  models.** Each feature's histogram is now sized to the bins it actually
+  uses instead of the full `max_bin` width, so a 0/1 column no longer pays
+  for 255 empty slots at every node. A 3,000 × 1,000 mostly-binary matrix
+  fits in 0.46× the time (1 thread); dense continuous data is unchanged. See
+  `docs/benchmarks/fit_speed_v2.md`.
+- **Faster fits with bit-identical models.** The split search skips
+  thresholds whose left statistics did not change (empty bins) and the
+  second missing-value pass when a node has no missing rows; the histogram
+  kernel dispatches on bin width once per column; and the auto-rounds
+  holdout now stops in the engine under its own 0.1% relative rule instead
+  of training out the flat tail (new
+  `TrainParams::early_stopping_relative_tolerance`, default off). On the
+  default-quality suite total fit time falls 29% with auto rounds and 36% at
+  100 fixed rounds (depth 6; 19%–43% across depths 4 to 8), with every test
+  loss identical to the previous build. See `docs/benchmarks/fit_speed_v1.md`.
 
-**First stable release.** AlloyGBM's public API, artifact format, and
+#### Documentation
+
+- **Documentation rewritten against the current code.** The Read the Docs
+  site now renders the Markdown user guide in `docs/user/` directly (MyST),
+  replacing the hand-maintained reStructuredText copies that had drifted from
+  it; the site configuration moved to `docs/conf.py`, the changelog replaces
+  the separate release-notes page, and CI builds the site with warnings as
+  errors. New pages: automatic defaults, a complete parameter reference, data
+  handling, saving models, specialized training modes, and the experimental
+  refit stage. Corrected claims include: 1.0.0 was never published to PyPI;
+  `lambdarank_normalize` defaults to `True`; the two categorical index
+  parameters are mutually exclusive; `tree_growth="leaf"` requires
+  `max_leaves`; `training_mode="auto"` and `"manual"` both use the standard
+  split criterion; purged splits train on periods both before and after the
+  test block; early stopping monitors the objective's own loss;
+  `warm_start` adds `n_estimators` rounds; `feature_bundling="exact"` works
+  with the default quantile binning; SHAP interactions are supported for
+  every model type. Pages that described the three bugs fixed in 1.1.0
+  were updated when those fixes landed.
+
+### 1.0.0 readiness review (July to September 2026, never released)
+
+These notes were written for a 1.0.0 release planned for 2026-09-05; that
+release was not tagged or published, and some of the defaults below were
+changed again afterwards (see *Upgrading from 0.12.10* above). "Was" values
+refer to the state of `main` at the time, not necessarily to 0.12.10.
+
+**Planned as the first stable release.** AlloyGBM's public API, artifact format, and
 determinism guarantees are now covered by semantic versioning: breaking changes
 require a major version. See "Stability guarantees" below for exactly what is
 and is not covered.
@@ -417,7 +594,7 @@ readiness. It carries four deliberate breaking changes to defaults — each one
 because the old default was measurably the wrong choice — and fixes three
 defects that could silently degrade model quality.
 
-### Stability guarantees
+#### Stability guarantees
 
 Covered by semantic versioning from this release onward:
 
@@ -440,11 +617,12 @@ Explicitly *not* covered:
 - Parameters documented as experimental (currently `dro_robust_split`).
 
 
-### Changed (breaking, v1.0 readiness review)
+#### Changed (breaking, v1.0 readiness review)
 
 - **`n_estimators` now defaults to `100`** (was `6`) on `GBMRegressor`,
   `GBMClassifier`, `GBMRanker`, and the `MultiLabelGBMRanker` joint bridge.
-  A default construction previously trained a nearly-untrained model.
+  A default construction previously trained a nearly-untrained model. (Since
+  replaced by `n_estimators="auto"`.)
 - **`lambdarank_truncation_level` now defaults to `30`** (was `None`) for
   `rank:ndcg`, matching LightGBM. All-pairs LambdaMART is `O(n^2)` per query
   group. On 50 groups of 2,000 documents: 3.65s/NDCG 0.9901 all-pairs vs
@@ -467,7 +645,7 @@ Explicitly *not* covered:
   `predict_log_proba` is now exactly `log(predict_proba)`, including `-inf`
   on a true zero, per the sklearn contract.
 
-### Fixed (v1.0 readiness review)
+#### Fixed (v1.0 readiness review)
 
 - **Quantile binning merged the two highest quantiles.** Cut selection received
   the full `max_bins` budget, so the default 256 produced 255 cuts addressing
@@ -507,7 +685,7 @@ Explicitly *not* covered:
   It now emits a `UserWarning` naming the cause, and the docs state both the
   bin-0 requirement and the fact that bundling is not currently a speed knob.
 
-### Performance (v1.0 readiness review)
+#### Performance (v1.0 readiness review)
 
 - **SHAP is dramatically faster on typical models.** Any model splitting on
   ≤ 25 distinct features was routed to the legacy brute-force `O(2^N)`
@@ -516,7 +694,7 @@ Explicitly *not* covered:
   Rows are also explained in parallel. Measured on a 50-tree depth-6
   12-feature model over 200 rows: 18.2s -> 0.015s (91 ms/row -> 0.07 ms/row).
 
-### Benchmarks
+#### Benchmarks
 
 - **Comparative benchmark harness fairness fixes.** The harness pinned
   LightGBM, XGBoost, and CatBoost to a single thread while leaving AlloyGBM
@@ -544,7 +722,7 @@ Explicitly *not* covered:
   LightGBM's bagging disabled and its capacity halved, and has been corrected
   rather than dropped.
 
-### Testing (v1.0 readiness review)
+#### Testing (v1.0 readiness review)
 
 - **New per-mode quality gate** (`benchmarks/mode_quality_gate.py`, wired
   into CI) trains 21 mode configurations on fixed seeds and asserts each
@@ -556,7 +734,7 @@ Explicitly *not* covered:
   its scaling check exercises the regime where histogram construction
   dominates.
 
-### Added (pre-1.0 development series)
+#### Added (pre-1.0 development series)
 
 - **Experimental opt-in joint-DRO robust split selection.**
   `MultiLabelGBMRanker(multi_label_mode="joint", leaf_solver="dro", dro_radius>0,
@@ -567,7 +745,7 @@ Explicitly *not* covered:
   **Off by default and byte-identical when off.** It is explicitly
   experimental: the committed evidence benchmark
   (`benchmarks/joint_dro_robust_split_benchmark.py`,
-  [report](docs/benchmarks/joint_dro_robust_split_evidence.md)) found **no
+  [report](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/joint_dro_robust_split_evidence.md)) found **no
   reliable quality benefit** on synthetic homoscedastic/heteroscedastic
   fixtures and a ~1.1–1.3x fit-time cost when enabled; it is retained for
   evaluation on real heteroscedastic workloads. Native-categorical and
@@ -593,7 +771,7 @@ Explicitly *not* covered:
   `min(dart_max_drop, max(1, dart_drop_rate * existing_tree_count))` per
   round; `dart_max_drop=50` explicitly restores the previous default. The
   artifact format, dropout behavior, and predictor are unchanged. See the
-  [PR #137 calibration report](docs/benchmarks/dart_policy_calibration_pr137.md).
+  [PR #137 calibration report](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/dart_policy_calibration_pr137.md).
   The strict comparator uses five 200/300-round stress fixtures (25 records
   per cap); warm-start and `n_jobs` remain separate regression sentinels.
 
@@ -606,7 +784,7 @@ Explicitly *not* covered:
   median cost versus `0`, although `k=8` used only 13.96–20.66% of exhaustive
   rescoring time on wide fixtures. Prediction and artifact formats are unchanged.
 
-### Fixed (from the pre-1.0 development series)
+#### Fixed (from the pre-1.0 development series)
 
 - **Vectorized exhaustive MorphBoost numeric split scanning.** Ordinary
   post-warmup numeric Morph scans now evaluate all thresholds and both missing
@@ -669,7 +847,7 @@ Explicitly *not* covered:
   the replayed prior ensemble rather than baseline-only scores, and replay
   shares predictor-equivalent missing-value and native-categorical routing.
 
-### Features
+#### Features
 
 - **Added explicit fit-time thread control.** `GBMRegressor`,
   `GBMClassifier`, `GBMRanker`, and both `MultiLabelGBMRanker` modes now
@@ -695,7 +873,7 @@ Explicitly *not* covered:
   conflicts fall back to the original matrix, fitted diagnostics report
   activation and effective feature counts, and `"off"` remains the default.
 
-### Performance (from the pre-1.0 development series)
+#### Performance (from the pre-1.0 development series)
 
 - **Vectorized active numeric DRO split scanning.** Scalar-model numeric DRO now
   evaluates every valid threshold and both missing directions with an exhaustive

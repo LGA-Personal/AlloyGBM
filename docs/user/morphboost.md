@@ -2,9 +2,8 @@
 
 MorphBoost is an opt-in training mode in AlloyGBM that augments the standard
 gradient-gain split criterion with a normalized information-theoretic term,
-plus several round-aware leaf adjustments. It is implemented in pure Rust
-inside the existing engine; enabling it does not change the artifact format
-in a backward-incompatible way.
+plus several round-aware leaf adjustments. Enabling it adds an optional
+section to the saved model; the format stays compatible.
 
 The implementation follows the formulation in
 [Kriuk (2025), *MorphBoost*](https://arxiv.org/pdf/2511.13234), with a few
@@ -24,15 +23,10 @@ MorphBoost tends to help most on:
   to hyperparameter choice — MorphBoost's defaults are reasonable across
   a wide range of `n_estimators` and `max_depth`
 
-Empirically, AlloyGBM's MorphBoost mode delivers higher MMC (Meta-Model
-Contribution) on Numerai validation than the auto mode and the peer
-libraries (LightGBM, XGBoost, CatBoost) — see
-[benchmarks.md](benchmarks.md).
-
-It is not necessarily faster or more accurate on every dataset; on very
-clean tabular data the standard mode can match it. Treat MorphBoost as a
-configuration to A/B against `training_mode="auto"` rather than a strict
-upgrade.
+It is not necessarily faster or more accurate on every dataset; on clean
+tabular data the standard mode usually matches or beats it. Treat MorphBoost
+as a configuration to compare against the default on your own validation
+data rather than a strict upgrade.
 
 ## How It Works (At A Glance)
 
@@ -69,18 +63,16 @@ standard scanner. MorphBoost combined with DRO leaves or factor split
 penalties remains on the scalar scanner, as do native categorical splits.
 These fallbacks change performance, not the gain contract.
 
-See the [PR #132 benchmark report](../benchmarks/morphboost_pr132.md) for
-scanner and end-to-end measurements. Results are workload-dependent; the
-report does not imply that MorphBoost is always faster or more accurate than
-auto mode.
+See the [PR #132 benchmark report](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/morphboost_pr132.md)
+for scanner and end-to-end measurements.
 
 A learning-rate schedule can also be activated independently of MorphBoost
 (see `lr_schedule` below).
 
 ## Enabling It
 
-Pass `training_mode="morph"` to any AlloyGBM estimator. The same parameter
-exists on `GBMRegressor`, `GBMClassifier`, and `GBMRanker`.
+Pass `training_mode="morph"` to `GBMRegressor`, `GBMClassifier`,
+`GBMRanker` or `MultiLabelGBMRanker` (both modes).
 
 ```python
 from alloygbm import GBMRegressor
@@ -95,7 +87,15 @@ model = GBMRegressor(
 model.fit(X_train, y_train)
 ```
 
-`training_mode` accepts `"auto"` (default), `"manual"`, or `"morph"`.
+`training_mode` accepts `"auto"` (default), `"manual"`, or `"morph"`. The
+first two both use the standard split criterion.
+
+Two defaults change under MorphBoost: `n_estimators="auto"` falls back to a
+fixed 100 rounds at learning rate 0.1 (the leaf shrinkage schedule depends on
+the round count, so it cannot be chosen by a holdout), and `max_depth="auto"`
+is 6. Pass an explicit `n_estimators`, and an `eval_set` with
+`early_stopping_rounds` if you want early stopping. Vector-leaf multiclass and
+quantized gradients are not available with MorphBoost.
 
 ## Parameters
 
@@ -112,8 +112,6 @@ on the estimator; the table below notes any mode-specific behavior.
 | `balance_penalty` | `True` | Whether to apply a small penalty to highly imbalanced splits. |
 | `lr_schedule` | `"constant"` | Per-iteration LR schedule. One of `"constant"` or `"warmup_cosine"`. Independent of MorphBoost — usable on its own. |
 | `lr_warmup_frac` | `0.1` | Fraction of `n_estimators` to spend in the linear-warmup phase when `lr_schedule="warmup_cosine"`. Range `[0.0, 1.0]`. Must be left at the default `0.1` when `lr_schedule="constant"`; non-default values with a constant schedule raise `ValueError`. |
-
-The defaults match the values recommended by the MorphBoost paper.
 
 ## Learning-Rate Schedules
 
@@ -155,9 +153,10 @@ training won't terminate after a handful of warmup rounds.
 ## Tuning Notes
 
 - Start from the defaults. They are not aggressive.
-- If you suspect the info term is dominating, reduce `info_score_weight` to
-  `0.1` or `0.2`; its influence is comparable across node sizes and target
-  scales, so the same setting transfers more predictably between runs.
+- If you suspect the info term is dominating, lower `info_score_weight`
+  below its default of `0.1`, or set it to `0.0` to keep only the gradient
+  gain. Its influence is comparable across node sizes and target scales, so a
+  setting transfers between runs.
 - If your trees are growing too aggressively at depth, lower
   `depth_penalty_base` from `0.9` to `0.85`.
 - The blend is horizon-scaled: it reaches its main transition around one third
@@ -173,7 +172,7 @@ training won't terminate after a handful of warmup rounds.
 gain criterion is used for split selection, and each resulting leaf still
 fits a closed-form linear model via the ridge solve. Pair with
 `lambda_l2 >= 0.01` for weight stability. See
-[GBMRegressor — Piecewise-Linear Leaves](gbmregressor.md#piecewise-linear-leaves).
+[Specialized training modes](special-modes.md#linear-leaves).
 
 ## Combining With DRO Leaves
 
@@ -184,8 +183,8 @@ information score and applies the usual depth/iteration leaf scaling.
 
 ## Persistence
 
-Models trained with `training_mode="morph"` save and load identically to
-auto-mode models — pickle, `save_model` / `load_model`, and raw artifact
-export all work without any extra steps. The morph configuration is
-embedded as an optional artifact section so loaded models predict
-consistently.
+Models trained with `training_mode="morph"` save and load like any other
+model. The MorphBoost configuration and gradient statistics are stored in an
+optional artifact section, so continued training (`warm_start` or
+`init_model`) resumes the statistics. A continued fit is not identical to one
+longer fit, because the leaf shrinkage depends on each fit's round count.

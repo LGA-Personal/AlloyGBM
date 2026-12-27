@@ -30,9 +30,9 @@ The repo is:
 - **Python bindings** (`bindings/python/`) — PyO3 bridge plus
   sklearn-compatible estimators (`GBMRegressor`, `GBMClassifier`,
   `GBMRanker`, `MultiLabelGBMRanker`).
-- **Docs** (`docs/`) — user-facing Markdown under `docs/user/` (mirrored
-  by the Sphinx site under `docs/site/source/`), release history in
-  `CHANGELOG.md` and `docs/site/source/release.rst`, current roadmap in
+- **Docs** (`docs/`) — the user guide in Markdown under `docs/user/`, which
+  the Sphinx site (`docs/conf.py`, published on Read the Docs) renders
+  directly; release history in `CHANGELOG.md`; current roadmap in
   `docs/roadmap/`.
 - **Benchmarks** (`benchmarks/`) — cross-library comparison harness.
 
@@ -137,12 +137,21 @@ has the authoritative list of files to touch.
 
 The minimum:
 
-- The relevant `docs/user/*.md` page (e.g. `gbmregressor.md` for
-  regressor params).
-- Its Sphinx mirror under `docs/site/source/*.rst`.
-- `README.md` if the change widens the project's "Feature Summary" or
-  resolves a "Current Limitations" item.
+- `docs/user/parameters.md` for a new or changed constructor parameter, and
+  the topic page that explains the feature (for example `defaults.md`,
+  `data.md` or `special-modes.md`). There is one page per topic; link to it
+  rather than repeating the explanation elsewhere.
+- `docs/limitations.md` if the change adds or removes a limitation.
+- `README.md` only if the change alters the project's highlights.
 - `CHANGELOG.md` under the next-release section.
+
+Build the site locally before opening the PR; CI runs the same command and
+treats warnings as errors:
+
+```bash
+pip install -r docs/requirements.txt
+sphinx-build -W -b html docs docs/_build/html
+```
 
 ## CI and merge gates
 

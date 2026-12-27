@@ -726,3 +726,152 @@ pub(crate) fn predictor_predict_batch_canonical_dense(
     })
     .map_err(predictor_error_to_pyerr)
 }
+
+// ── Raw-artifact prediction (v1.1.0+) ───────────────────────────────────────
+
+/// Bin-to-float threshold conversion recorded in an artifact's optional
+/// `FeatureBinning` section. Returns `Ok(false)` when the artifact has no such
+/// section (artifacts exported before 1.1.0), in which case inputs are taken
+/// to be bin indices, as before.
+fn apply_artifact_feature_binning(
+    predictor: &mut Predictor,
+    artifact_bytes: &[u8],
+) -> Result<bool, PredictorError> {
+    let parsed = alloygbm_core::deserialize_model_artifact_v1(artifact_bytes)
+        .map_err(PredictorError::Core)?;
+    let Some(binning) = alloygbm_core::decode_optional_feature_binning_section(&parsed.sections)
+        .map_err(PredictorError::Core)?
+    else {
+        return Ok(false);
+    };
+    if !binning.categorical_features.is_empty() {
+        return Err(PredictorError::InvalidInput(format!(
+            "this model has categorical features {:?}, whose category mappings are kept by the \
+             Python estimator and not in the artifact; predict with the estimator (load_model or \
+             pickle) instead of predict_from_artifact",
+            binning.categorical_features
+        )));
+    }
+    match binning.strategy.as_str() {
+        "quantile" => {
+            let cuts = binning.cuts.as_deref().ok_or_else(|| {
+                PredictorError::InvalidInput("quantile feature binning is missing its cuts".into())
+            })?;
+            predictor.convert_bin_thresholds_to_float_quantile(cuts)?;
+        }
+        "linear" => {
+            let (Some(mins), Some(maxs), Some(max_data_bin)) = (
+                binning.mins.as_deref(),
+                binning.maxs.as_deref(),
+                binning.max_data_bin,
+            ) else {
+                return Err(PredictorError::InvalidInput(
+                    "linear feature binning is missing its bounds".into(),
+                ));
+            };
+            let max_data_bin = u16::try_from(max_data_bin).map_err(|_| {
+                PredictorError::InvalidInput(format!(
+                    "linear feature binning max_data_bin {max_data_bin} exceeds u16"
+                ))
+            })?;
+            predictor.convert_bin_thresholds_to_float(mins, maxs, max_data_bin)?;
+        }
+        "prebinned" => predictor.convert_bin_thresholds_to_float_prebinned()?,
+        "unsupported" => {
+            return Err(PredictorError::InvalidInput(format!(
+                "this model's feature binning can't be reproduced from the artifact ({}); predict \
+                 with the estimator (load_model or pickle) instead of predict_from_artifact",
+                binning
+                    .unsupported_reason
+                    .as_deref()
+                    .unwrap_or("unsupported binning")
+            )));
+        }
+        other => {
+            return Err(PredictorError::InvalidInput(format!(
+                "unknown feature binning strategy {other:?}"
+            )));
+        }
+    }
+    Ok(true)
+}
+
+fn predictor_predict_raw_dense_impl(
+    artifact_bytes: &[u8],
+    row_count: usize,
+    feature_count: usize,
+    values: &[f32],
+) -> Result<Vec<f32>, PredictorError> {
+    let mut predictor = load_predictor_from_artifact_impl(artifact_bytes, false)?;
+    apply_artifact_feature_binning(&mut predictor, artifact_bytes)?;
+    if row_count == 0 && values.is_empty() {
+        // Lets callers check an artifact's binning before converting input.
+        return Ok(Vec::new());
+    }
+    predictor.predict_batch_dense(values, row_count, feature_count)
+}
+
+/// Predict from a raw artifact on raw (unbinned) feature values, using the
+/// artifact's `FeatureBinning` section to place raw values in bins.
+#[pyfunction]
+pub(crate) fn predictor_predict_raw_dense(
+    py: Python<'_>,
+    artifact_bytes: &[u8],
+    values: Vec<f32>,
+    row_count: usize,
+    feature_count: usize,
+) -> PyResult<Vec<f32>> {
+    py.detach(|| {
+        predictor_predict_raw_dense_impl(artifact_bytes, row_count, feature_count, &values)
+    })
+    .map_err(predictor_error_to_pyerr)
+}
+
+/// The artifact's recorded binning strategy, or `None` when it has no
+/// `FeatureBinning` section. Unreadable artifact bytes raise `RuntimeError`;
+/// a `FeatureBinning` section that is present but can't be decoded raises
+/// `ValueError`, so callers never mistake it for an older artifact.
+#[pyfunction]
+pub(crate) fn artifact_feature_binning_strategy(artifact_bytes: &[u8]) -> PyResult<Option<String>> {
+    let parsed = alloygbm_core::deserialize_model_artifact_v1(artifact_bytes)
+        .map_err(|error| predictor_error_to_pyerr(PredictorError::Core(error)))?;
+    let binning = alloygbm_core::decode_optional_feature_binning_section(&parsed.sections)
+        .map_err(|error| {
+            predictor_error_to_pyerr(PredictorError::InvalidInput(format!(
+                "the artifact's feature binning section can't be read ({error}); re-export \
+                 the artifact from the fitted model with this version of AlloyGBM"
+            )))
+        })?;
+    Ok(binning.map(|payload| payload.strategy))
+}
+
+/// Return `artifact_bytes` with a `FeatureBinning` section describing how raw
+/// feature values map to the trees' bin indices.
+#[pyfunction]
+#[pyo3(signature = (artifact_bytes, strategy, *, max_data_bin=None, cuts=None, mins=None, maxs=None, categorical_features=Vec::new(), unsupported_reason=None))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn artifact_with_feature_binning<'py>(
+    py: Python<'py>,
+    artifact_bytes: &[u8],
+    strategy: String,
+    max_data_bin: Option<u32>,
+    cuts: Option<Vec<Vec<f32>>>,
+    mins: Option<Vec<f32>>,
+    maxs: Option<Vec<f32>>,
+    categorical_features: Vec<u32>,
+    unsupported_reason: Option<String>,
+) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    let payload = alloygbm_core::FeatureBinningPayload {
+        format_version: alloygbm_core::FEATURE_BINNING_FORMAT_V1,
+        strategy,
+        max_data_bin,
+        cuts,
+        mins,
+        maxs,
+        categorical_features,
+        unsupported_reason,
+    };
+    let bytes = alloygbm_core::artifact_with_feature_binning_section(artifact_bytes, &payload)
+        .map_err(|error| predictor_error_to_pyerr(PredictorError::Core(error)))?;
+    Ok(pyo3::types::PyBytes::new(py, &bytes))
+}

@@ -4597,7 +4597,21 @@ class _GBMEstimatorCore(
 
 
 class GBMRegressor(_RegressorMixin, _GBMEstimatorCore):
-    """Gradient Boosted Decision Tree regressor with sklearn-compatible API."""
+    """Gradient Boosted Decision Tree regressor with sklearn-compatible API.
+
+    All constructor parameters are keyword-only and validated when ``fit``
+    starts. The defaults choose the round count by early stopping
+    (``n_estimators="auto"``), the depth (``max_depth="auto"``: 4 for
+    regression-family objectives under the auto policy, otherwise 6) and leaf
+    and sampling regularization from the data (``training_policy="auto"``).
+
+    Objectives: ``"squared_error"`` (default), ``"poisson"``, ``"gamma"``,
+    ``"tweedie"``, ``"quantile"`` or a callable
+    ``objective(y_true, y_pred) -> (gradient, hessian)``.
+
+    See the user guide's *Parameter reference* for every parameter and
+    *Automatic defaults* for what the ``"auto"`` settings do.
+    """
 
 
 # Inject GBMRegressor into _validation's namespace so its static-method bodies

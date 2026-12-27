@@ -579,7 +579,7 @@ class _ValidationMixin:
             for category, bin_ in info["bins"].items():
                 try:
                     value = float(category)
-                except ValueError:
+                except (ValueError, OverflowError):
                     return None
                 if math.isfinite(value):
                     keyed[value] = bin_
@@ -605,7 +605,21 @@ class _ValidationMixin:
 
         def map_strings(values: Sequence[object], info: dict) -> np.ndarray:
             bins, unknown = info["bins"], info["unknown"]
-            return np.asarray([bins.get(str(v), unknown) for v in values], dtype=np.float32)
+            keyed = numeric_keys(info)
+
+            def lookup(value: object) -> int:
+                label = str(value)
+                if label in bins:
+                    return bins[label]
+                if keyed is not None:
+                    # A float-valued category column ("2.0") against labels "2".
+                    try:
+                        return keyed.get(float(label), unknown)
+                    except (ValueError, OverflowError):
+                        return unknown
+                return unknown
+
+            return np.asarray([lookup(v) for v in values], dtype=np.float32)
 
         if hasattr(X, "columns") and hasattr(X, "iloc"):
             X = X.copy()
@@ -614,13 +628,21 @@ class _ValidationMixin:
                     continue
                 col = X.iloc[:, feature]
                 dtype = getattr(col, "dtype", None)
-                if str(dtype) == "category" or dtype == object or str(dtype).startswith("string"):
+                # Anything but a plain numeric column is looked up by label
+                # (category, object, and pandas string dtypes such as "str").
+                is_numeric = str(dtype) != "category" and getattr(dtype, "kind", None) in (
+                    "i",
+                    "u",
+                    "f",
+                )
+                if not is_numeric:
                     # The extraction fit used, so the string forms match.
                     mapped = map_strings(
                         GBMRegressor._extract_column_values(X, X.columns[feature], feature), info
                     )
                 else:
-                    mapped = map_numeric(np.asarray(col, dtype=np.float64), info)
+                    # to_numpy turns pandas nullable NA into NaN.
+                    mapped = map_numeric(col.to_numpy(dtype=np.float64, na_value=np.nan), info)
                 X[X.columns[feature]] = mapped
             return X
         if hasattr(X, "dtype") and hasattr(X, "shape"):
@@ -649,42 +671,134 @@ class _ValidationMixin:
     def _apply_native_cat_mappings_for_predict(self, X: object) -> object:
         """Replace native-categorical columns with integer IDs for prediction.
 
-        If the model has native categorical mappings (from native categorical
-        splits), this converts the categorical column values in X to the
-        corresponding integer IDs. For DataFrame inputs, string columns are
-        looked up in the mapping. Unknown categories become NaN (will follow
-        the default_left direction in the tree).
+        Category labels are looked up in the mapping saved at fit time.
+        String-like values (DataFrame category, object or string columns, and
+        strings in lists) are matched by their string form. Numeric values are
+        matched by value when the training categories are numbers, so ``7.0``
+        finds the category ``"7"``; otherwise a numeric value ``k`` is taken
+        as the category ID itself, the positional convention. Unknown
+        categories and NaN become NaN, which follows the split's default
+        direction.
         """
         X = self._apply_target_encoding_bins_for_predict(X)
         mappings = getattr(self, "_native_cat_mappings_", None)
         if not mappings:
             return X
-        # DataFrame path: replace string columns with float IDs
+        import math
+
+        import numpy as np
+
+        def numeric_keys(cat_map: dict[str, int]) -> dict[float, int] | None:
+            keyed: dict[float, int] = {}
+            for category, category_id in cat_map.items():
+                try:
+                    value = float(category)
+                except (ValueError, OverflowError):
+                    return None
+                if math.isfinite(value):
+                    keyed[value] = int(category_id)
+            return keyed or None
+
+        def missing_id(cat_map: dict[str, int], value: object = None) -> float:
+            # Fit reads categories through str(), so a missing value seen in
+            # training is the category "nan" (or "None" for an object None).
+            if value is None and "None" in cat_map:
+                return float(cat_map["None"])
+            if "nan" in cat_map:
+                return float(cat_map["nan"])
+            return float("nan")
+
+        def map_numeric(values: np.ndarray, cat_map: dict[str, int]) -> np.ndarray:
+            keyed = numeric_keys(cat_map)
+            if keyed is None:
+                # Non-numeric labels: numeric input is already the category ID.
+                out = np.array(values, dtype=np.float64, copy=True)
+                out[np.isnan(out)] = missing_id(cat_map, float("nan"))
+                return out
+            out = np.full(values.shape, np.nan, dtype=np.float64)
+            out[np.isnan(values)] = missing_id(cat_map, float("nan"))
+            finite = np.isfinite(values)
+            if finite.any():
+                uniques, inverse = np.unique(values[finite], return_inverse=True)
+                table = np.asarray(
+                    [keyed.get(float(v), np.nan) for v in uniques], dtype=np.float64
+                )
+                out[finite] = table[inverse]
+            return out
+
+        def map_value(value: object, cat_map: dict[str, int], keyed) -> float:
+            if value is None:
+                return missing_id(cat_map, None)
+            label = str(value)
+            if label in cat_map:
+                # Includes labels seen at fit, such as "nan" or "<NA>".
+                return float(cat_map[label])
+            if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+                value, bool
+            ):
+                try:
+                    numeric = float(value)
+                except OverflowError:
+                    return float("nan")
+                if math.isnan(numeric):
+                    return missing_id(cat_map, numeric)
+                if keyed is None:
+                    return numeric
+                return float(keyed.get(numeric, float("nan")))
+            if keyed is not None:
+                try:
+                    numeric = float(label)
+                except (ValueError, OverflowError):
+                    return float("nan")
+                return float(keyed.get(numeric, float("nan")))
+            return float("nan")
+
+        # DataFrame path
         if hasattr(X, "columns") and hasattr(X, "iloc"):
-            import numpy as np
             X = X.copy()
             for feat_idx, cat_map in mappings.items():
-                if feat_idx < len(X.columns):
-                    col = X.iloc[:, feat_idx]
-                    # Build a string-keyed float-valued dict for vectorized .map()
-                    float_map = {str(k): np.float32(v) for k, v in cat_map.items()}
-                    mapped = col.astype(str).map(float_map).astype(np.float32)
-                    X[X.columns[feat_idx]] = mapped
+                if feat_idx >= len(X.columns):
+                    continue
+                col = X.iloc[:, feat_idx]
+                dtype = getattr(col, "dtype", None)
+                is_numeric = str(dtype) != "category" and getattr(dtype, "kind", None) in (
+                    "i",
+                    "u",
+                    "f",
+                )
+                if not is_numeric:
+                    keyed = numeric_keys(cat_map)
+                    mapped = np.asarray(
+                        [map_value(v, cat_map, keyed) for v in col.tolist()],
+                        dtype=np.float32,
+                    )
+                else:
+                    mapped = map_numeric(
+                        col.to_numpy(dtype=np.float64, na_value=np.nan), cat_map
+                    ).astype(np.float32)
+                X[X.columns[feat_idx]] = mapped
             return X
-        # numpy array path: values are already float, return as-is
+        # numpy array path
         if hasattr(X, "dtype") and hasattr(X, "shape"):
-            return X
-        # List-of-lists path: convert string values to float IDs
+            arr = np.array(X, dtype=np.float64, copy=True)
+            if arr.ndim == 2:
+                for feat_idx, cat_map in mappings.items():
+                    if feat_idx < arr.shape[1]:
+                        arr[:, feat_idx] = map_numeric(arr[:, feat_idx], cat_map)
+            return arr
+        # List-of-lists path
         if isinstance(X, (list, tuple)) and len(X) > 0:
             first = X[0]
             if isinstance(first, (list, tuple)):
+                keyed_maps = {idx: numeric_keys(cat_map) for idx, cat_map in mappings.items()}
                 result = []
                 for row in X:
                     new_row = list(row)
                     for feat_idx, cat_map in mappings.items():
                         if feat_idx < len(new_row):
-                            val = str(new_row[feat_idx])
-                            new_row[feat_idx] = float(cat_map[val]) if val in cat_map else float("nan")
+                            new_row[feat_idx] = map_value(
+                                new_row[feat_idx], cat_map, keyed_maps[feat_idx]
+                            )
                     result.append(new_row)
                 return result
         return X

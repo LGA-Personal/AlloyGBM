@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import heapq
 import math
+import warnings
 import struct
 from collections.abc import Sequence
 
@@ -60,16 +61,79 @@ class _QuantizationMixin:
     def predict_from_artifact(
         artifact_bytes: bytes | bytearray | memoryview, X: object
     ) -> list[float]:
-        """Run predictor-backed inference from serialized model artifact bytes."""
+        """Predict from serialized artifact bytes, without the estimator.
+
+        ``artifact_bytes`` should come from :attr:`artifact_bytes` or
+        :meth:`save_artifact`. Since 1.1.0 those bytes record how raw feature
+        values map to the trees' bins, so ``X`` holds the same raw feature
+        values you would pass to :meth:`predict`, and the result matches
+        :meth:`predict` for single-output models. Classifiers return the
+        positive-class probability.
+
+        Models whose encodings live only in the estimator raise
+        ``ValueError``: categorical features, multiclass classifiers, and the
+        ``"rank"`` binning strategy. Use :meth:`load_model` or pickle for them.
+
+        Artifacts exported before 1.1.0 carry no binning record. For those,
+        ``X`` is read as bin indices, as before, and a ``UserWarning`` is
+        issued.
+        """
         if not isinstance(artifact_bytes, (bytes, bytearray, memoryview)):
             raise TypeError("artifact_bytes must be bytes-like")
+        payload = bytes(artifact_bytes)
+        try:
+            binning_strategy = _base._load_native_artifact_feature_binning_strategy()
+            predict_raw_dense = _base._load_native_predictor_predict_raw_dense()
+        except RuntimeError:
+            binning_strategy = None
+            predict_raw_dense = None
+        strategy = None
+        readable = False
+        if binning_strategy is not None:
+            try:
+                strategy = binning_strategy(payload)
+                readable = True
+            except RuntimeError:
+                # Unreadable artifact bytes: the legacy path below reports
+                # the error. A present but unreadable feature binning section
+                # raises ValueError instead, which propagates, so it never
+                # falls back to reading raw values as bin indices.
+                strategy = None
+        if strategy is not None:
+            try:
+                dense_payload = GBMRegressor._native_matrix_flat_payload(X)
+                if dense_payload is None:
+                    rows = GBMRegressor._validate_rows(X)
+                    dense_payload = (
+                        [value for row in rows for value in row],
+                        len(rows),
+                        len(rows[0]),
+                    )
+            except (TypeError, ValueError):
+                # Non-numeric input usually means categorical columns. An
+                # empty call reports the artifact's own reason (for example
+                # "this model has categorical features") ahead of the
+                # conversion error.
+                predict_raw_dense(payload, [], 0, 0)
+                raise
+            flat_values, row_count, feature_count = dense_payload
+            return list(predict_raw_dense(payload, flat_values, row_count, feature_count))
+        if readable:
+            warnings.warn(
+                "these artifact bytes were exported before AlloyGBM 1.1.0 and don't "
+                "record the feature binning, so X is read as bin indices rather than "
+                "raw feature values. Re-export with model.artifact_bytes or "
+                "model.save_artifact() to predict on raw values.",
+                UserWarning,
+                stacklevel=2,
+            )
         dense_payload = GBMRegressor._native_matrix_flat_payload(X)
         if dense_payload is not None:
             flat_values, row_count, feature_count = dense_payload
             predictor_predict_batch_dense = _base._load_native_predictor_predict_batch_dense()
             return list(
                 predictor_predict_batch_dense(
-                    bytes(artifact_bytes),
+                    payload,
                     flat_values,
                     row_count=row_count,
                     feature_count=feature_count,
@@ -77,7 +141,7 @@ class _QuantizationMixin:
             )
         rows = GBMRegressor._validate_rows(X)
         predictor_predict_batch = _base._load_native_predictor_predict_batch()
-        return list(predictor_predict_batch(bytes(artifact_bytes), rows))
+        return list(predictor_predict_batch(payload, rows))
 
     @staticmethod
     def _validate_rows(

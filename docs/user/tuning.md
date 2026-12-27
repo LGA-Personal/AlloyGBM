@@ -125,6 +125,11 @@ tune.Tuner(
 ).fit()
 ```
 
+Ray Tune isn't installed in AlloyGBM's test environment, so this example is
+untested. Because callbacks run on the trainer's worker thread (see above), if
+`tune.report` cannot find its session there, record the curve with
+`alloygbm.callbacks.record_evaluation` and report after `fit` returns.
+
 ## Known gaps
 
 - `OptunaSearchCV(enable_pruning=True)` requires `partial_fit`, which AlloyGBM
