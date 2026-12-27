@@ -1096,3 +1096,12 @@ it stops with a usable model. A round or finalization can overrun the limit; thi
 is a cooperative budget, not a hard real-time deadline. If no round can complete,
 `fit` raises `TimeoutError`. When `eval_set` is supplied, automatic rounds use that
 validation set directly rather than creating another holdout.
+
+### Per-round callbacks
+
+`fit(X, y, callbacks=[...])` calls each callback after every boosting round with
+an `alloygbm.callbacks.CallbackEnv` (round, training and validation loss,
+`eval_metric` value, automatic-rounds phase). A truthy return stops training
+(`stop_reason_="CallbackRequested"`); an exception aborts `fit` and propagates
+unchanged. Callbacks never change what a round trains. See
+[Hyperparameter Tuning](tuning.md) for Optuna pruning and other tools.

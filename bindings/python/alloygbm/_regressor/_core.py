@@ -3,6 +3,15 @@
 from __future__ import annotations
 
 from .._fit_budget import fit_budget, native_budget_kwargs
+from ..callbacks import (
+    PHASE_AUTO_ROUNDS_HOLDOUT,
+    PHASE_AUTO_ROUNDS_REFIT,
+    callback_phase,
+    callback_raised,
+    fit_callbacks,
+    native_callback_kwargs,
+    validate_callbacks,
+)
 
 import contextlib
 import math
@@ -2023,6 +2032,7 @@ class _GBMEstimatorCore(
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
         time_limit: float | None = None,
+        callbacks: object | None = None,
     ) -> "GBMRegressor":
         """Fit with an optional positive wall-clock budget in seconds.
 
@@ -2030,8 +2040,16 @@ class _GBMEstimatorCore(
         input preparation and automatic-round phases, and is checked at native
         complete-round boundaries; an individual round can overrun it.
         ``eval_set`` is used directly for automatic rounds when supplied.
+
+        ``callbacks`` is a callable or list of callables called after every
+        boosting round with an :class:`alloygbm.callbacks.CallbackEnv`
+        (round, training/validation loss, custom metric, phase). A truthy
+        return value stops training; an exception aborts ``fit`` and
+        propagates unchanged (``optuna.TrialPruned`` included). Callbacks
+        never change what a round trains. See :mod:`alloygbm.callbacks`.
         """
-        with fit_budget(time_limit):
+        callbacks = validate_callbacks(callbacks)
+        with fit_budget(time_limit), fit_callbacks(self, callbacks):
             try:
                 return self._fit_with_auto_rounds(
                     X, y,
@@ -2051,6 +2069,12 @@ class _GBMEstimatorCore(
                 )
             except TimeoutError:
                 self._reset_fitted_state()
+                raise
+            except BaseException:
+                if callback_raised():
+                    # A callback aborted the fit (e.g. optuna.TrialPruned):
+                    # don't leave a half-trained model behind.
+                    self._reset_fitted_state()
                 raise
 
     def _fit_with_auto_rounds(
@@ -2547,7 +2571,9 @@ class _GBMEstimatorCore(
         # that the rule ignores anyway. The chosen round is unchanged.
         self._holdout_relative_tolerance = _auto_rounds.AUTO_RELATIVE_TOLERANCE
         try:
-            with self._round_overrides(self._auto_round_cap(), learning_rate, patience):
+            with self._round_overrides(
+                self._auto_round_cap(), learning_rate, patience
+            ), callback_phase(PHASE_AUTO_ROUNDS_HOLDOUT):
                 self._fit_once(take(X, train_idx), y_array[train_idx], **holdout_kwargs)
         finally:
             self._holdout_relative_tolerance = 0.0
@@ -2571,7 +2597,9 @@ class _GBMEstimatorCore(
 
         # The refit must start from scratch even under warm_start=True.
         self._reset_fitted_state()
-        with self._round_overrides(rounds, learning_rate, None):
+        with self._round_overrides(rounds, learning_rate, None), callback_phase(
+            PHASE_AUTO_ROUNDS_REFIT
+        ):
             self._fit_once(X, targets, **fit_kwargs)
         self.learning_rate_ = learning_rate
         self.auto_rounds_ = {
@@ -3238,6 +3266,7 @@ class _GBMEstimatorCore(
                     n_jobs=self.n_jobs,
                     **self._early_stopping_relative_kwargs(),
                 **native_budget_kwargs(),
+                **native_callback_kwargs(),
                     **self._split_noise_kwargs(),
                     **self._multiclass_strategy_kwargs(),
                     **self._leaf_math_kwargs(),
@@ -3252,8 +3281,12 @@ class _GBMEstimatorCore(
                     transformed_factor_exposures=transformed_factor_exposures,
                 )
             except (ImportError, AttributeError):
+                if callback_raised():
+                    raise  # a user callback's own exception, not a missing path
                 pass  # Fall through to list-based path
             except Exception:
+                if callback_raised():
+                    raise  # a user callback aborted the fit; don't retry it
                 pass  # Bytes path not available or failed; fall through
 
         # Compute dense_training_payload lazily if only bytes payload was prepared
@@ -3414,6 +3447,7 @@ class _GBMEstimatorCore(
                 n_jobs=self.n_jobs,
                 **self._early_stopping_relative_kwargs(),
                 **native_budget_kwargs(),
+                **native_callback_kwargs(),
                 **self._split_noise_kwargs(),
                 **self._multiclass_strategy_kwargs(),
                 **self._leaf_math_kwargs(),
@@ -3540,6 +3574,7 @@ class _GBMEstimatorCore(
                 n_jobs=self.n_jobs,
                 **self._early_stopping_relative_kwargs(),
                 **native_budget_kwargs(),
+                **native_callback_kwargs(),
                 **self._split_noise_kwargs(),
                 **self._multiclass_strategy_kwargs(),
                 **self._leaf_math_kwargs(),
@@ -3759,6 +3794,11 @@ class _GBMEstimatorCore(
         transformed_factor_exposures: object | None,
         init_continuous_feature_quantile_cuts: list[list[float]] | None = None,
     ) -> "GBMRegressor":
+        if native_callback_kwargs():
+            raise RuntimeError(
+                "callbacks require a native alloygbm build "
+                "with training summary support"
+            )
         if self.feature_bundling != "off":
             raise RuntimeError(
                 "feature_bundling='exact' requires a native alloygbm build "

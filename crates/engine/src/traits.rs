@@ -370,6 +370,17 @@ pub trait PerRoundMetricCallback {
     fn metric_name(&self) -> &str;
 }
 
+/// Observer invoked after every accepted boosting round.
+///
+/// It sees the round's training loss, validation loss and custom metric, and
+/// can stop training (`RoundControl::Stop`) or abort the fit by returning an
+/// error, which the trainer propagates unchanged. It never changes what a
+/// round computes, so a fit whose observer always continues is identical to a
+/// fit without one.
+pub trait RoundObserver: Send + Sync {
+    fn on_round(&self, event: &crate::RoundEvent) -> EngineResult<crate::RoundControl>;
+}
+
 pub trait ObjectiveOps {
     /// Canonical name for this objective (e.g. "squared_error", "binary_crossentropy").
     fn objective_name(&self) -> &str;

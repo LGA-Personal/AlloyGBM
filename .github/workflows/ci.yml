@@ -112,7 +112,7 @@ jobs:
             --runtime-workdir "$GITHUB_WORKSPACE"
 
       - name: Install test dependencies
-        run: python -m pip install pytest pytest-subtests numpy "scikit-learn>=1.9,<1.10" pandas
+        run: python -m pip install pytest pytest-subtests numpy "scikit-learn>=1.9,<1.10" pandas optuna
 
       - name: Install competitiveness dependencies
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'

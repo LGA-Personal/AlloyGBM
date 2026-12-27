@@ -1,4 +1,4 @@
-use crate::callbacks::{CustomPythonMetricCallback, CustomPythonObjective};
+use crate::callbacks::{CustomPythonMetricCallback, CustomPythonObjective, PythonRoundObserver};
 use crate::categorical_bridge::{
     TargetEncodedFeatureBins, apply_bridge_pre_target_neutralization,
     apply_categorical_encoding_to_training_matrices_multi,
@@ -225,6 +225,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     init_continuous_feature_quantile_cuts: Option<&[Vec<f32>]>,
     max_fit_seconds: Option<f64>,
     eras: Option<Vec<i64>>,
+    round_observer: Option<std::sync::Arc<dyn alloygbm_engine::RoundObserver>>,
 ) -> Result<NativeTrainingResult, EngineError> {
     if !matches!(feature_bundling, "off" | "exact") {
         return Err(EngineError::InvalidConfig(format!(
@@ -605,7 +606,8 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     let mut trainer = Trainer::new(params)?
         .with_categorical_features(native_cat_infos.clone())
         .with_neutralization_skip_cols(neutralization_skip_cols)
-        .with_fit_time_limit_seconds(remaining)?;
+        .with_fit_time_limit_seconds(remaining)?
+        .with_round_observer(round_observer);
     if let Some(era_values) = eras {
         trainer = trainer.with_era_ids(era_values);
     }
@@ -1248,6 +1250,7 @@ pub(crate) fn train_regression_artifact(
                 None, // init_continuous_feature_quantile_cuts
                 None, // max_fit_seconds
                 eras,
+                None, // round_observer
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -1514,6 +1517,7 @@ pub(crate) fn train_regression_artifact_dense(
                 None, // init_continuous_feature_quantile_cuts
                 None, // max_fit_seconds
                 eras,
+                None, // round_observer
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -1622,7 +1626,8 @@ pub(crate) fn train_regression_artifact_dense(
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
-    eras=None::<Vec<i64>>
+    eras=None::<Vec<i64>>,
+    round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_with_summary(
@@ -1728,8 +1733,11 @@ pub(crate) fn train_regression_artifact_with_summary(
     era_split_beta: f32,
     era_split_directional_power: f32,
     eras: Option<Vec<i64>>,
+    round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
+    let round_observer = round_callback.map(PythonRoundObserver::new);
+    let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
     if rounds == 0 {
         return Err(PyValueError::new_err("rounds must be greater than 0"));
@@ -1898,8 +1906,9 @@ pub(crate) fn train_regression_artifact_with_summary(
                 init_continuous_feature_quantile_cuts.as_deref(),
                 max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
                 eras,
+                engine_round_observer,
             )
-            .map_err(engine_error_to_pyerr)
+            .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
         })
     })
 }
@@ -2077,7 +2086,8 @@ mod tests {
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
-    eras=None::<Vec<i64>>
+    eras=None::<Vec<i64>>,
+    round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense_with_summary(
@@ -2186,8 +2196,11 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     era_split_beta: f32,
     era_split_directional_power: f32,
     eras: Option<Vec<i64>>,
+    round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
+    let round_observer = round_callback.map(PythonRoundObserver::new);
+    let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
     if rounds == 0 {
         return Err(PyValueError::new_err("rounds must be greater than 0"));
@@ -2337,8 +2350,9 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
                 init_continuous_feature_quantile_cuts.as_deref(),
                 max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
                 eras,
+                engine_round_observer,
             )
-            .map_err(engine_error_to_pyerr)
+            .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
         })
     })
 }
@@ -2476,7 +2490,8 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
-    eras=None::<Vec<i64>>
+    eras=None::<Vec<i64>>,
+    round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
@@ -2585,8 +2600,11 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     era_split_beta: f32,
     era_split_directional_power: f32,
     eras: Option<Vec<i64>>,
+    round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
+    let round_observer = round_callback.map(PythonRoundObserver::new);
+    let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
     let values = dense_input_to_f32_vec(values_bytes)?;
     let targets = bytes_to_f32_vec(targets_bytes)?;
@@ -2742,8 +2760,9 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
                 init_continuous_feature_quantile_cuts.as_deref(),
                 max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
                 eras,
+                engine_round_observer,
             )
-            .map_err(engine_error_to_pyerr)
+            .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
         })
     })
 }
