@@ -39,6 +39,16 @@ callback that raises aborts `fit` and the exception propagates unchanged.
 Callbacks only observe: a fit whose callbacks never stop it trains the same
 model, byte for byte, as a fit without them.
 
+With `n_estimators="auto"` and no `eval_set`, one `fit` runs a holdout pass
+and then a refit on every row. A stop during the holdout pass ends that pass
+only: the refit trains the round count picked from it, and callbacks are
+called again for the refit (check `env.phase`).
+
+Callbacks run on the native trainer's worker thread, not the thread that
+called `fit`, so the caller's thread-local state and `contextvars` aren't
+visible inside them, and thread-bound objects (such as a `sqlite3` connection
+with `check_same_thread=True`) can't be used from them.
+
 ```python
 from alloygbm import GBMRegressor
 from alloygbm.callbacks import record_evaluation

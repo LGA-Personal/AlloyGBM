@@ -19,6 +19,18 @@ propagates unchanged, which is how
 
 Callbacks only observe training: a fit whose callbacks never stop it trains
 exactly the same model as a fit without callbacks.
+
+With ``n_estimators="auto"`` and no ``eval_set``, one ``fit`` runs two
+training passes: a holdout pass that picks the round count, then a refit on
+every row (see :attr:`CallbackEnv.phase`). A stop during the holdout pass ends
+that pass only; the refit then trains the round count picked from it, and the
+callbacks are called again for the refit, with ``round`` restarting at 1.
+
+Callbacks run while the native trainer holds a worker thread, not on the
+thread that called ``fit``. Thread-local state and ``contextvars`` set by the
+caller are not visible inside a callback, and thread-bound objects (such as a
+``sqlite3`` connection opened with ``check_same_thread=True``) can't be used
+from one.
 """
 
 from __future__ import annotations
@@ -126,11 +138,13 @@ class _Dispatcher:
         stop = False
         for callback in self.callbacks:
             try:
-                result = callback(env)
+                # Truthiness is evaluated inside the guard too: a return value
+                # whose bool() raises (e.g. a NumPy array) is the callback's
+                # error, not a native-path failure to retry.
+                stop = bool(callback(env)) or stop
             except BaseException as exc:
                 self.raised = exc
                 raise
-            stop = stop or bool(result)
         return stop
 
 
@@ -180,12 +194,15 @@ def callback_raised() -> bool:
     return dispatcher is not None and dispatcher.raised is not None
 
 
-def record_evaluation(history: dict[str, list[float]]) -> Callback:
-    """Return a callback that appends each round's losses to ``history``.
+def record_evaluation(history: dict[str, list[Any]]) -> Callback:
+    """Return a callback that appends each round's values to ``history``.
 
-    ``history`` gets ``"training_loss"``, and ``"validation_loss"`` /
-    ``"custom_metric"`` when present. Entries from every training pass of the
-    fit are appended in order; use ``history["phase"]`` to tell them apart.
+    ``history`` gets ``"phase"``, ``"round"`` and ``"training_loss"`` for every
+    round, and ``"validation_loss"`` / ``"custom_metric"`` for rounds that have
+    them. Entries from every training pass of the fit are appended in order, so
+    in a two-pass automatic-rounds fit ``"validation_loss"`` is shorter than
+    ``"round"`` (the refit has no validation data); use ``history["phase"]``
+    to tell the passes apart.
     """
     if not isinstance(history, dict):
         raise TypeError("history must be a dict")

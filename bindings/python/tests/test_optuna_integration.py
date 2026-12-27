@@ -20,7 +20,7 @@ def _data(rows: int = 500) -> tuple[np.ndarray, np.ndarray]:
     return X, y
 
 
-def _objective(X, y, *, threshold_round: int | None = None):
+def _objective(X, y):
     def objective(trial):
         model = GBMRegressor(
             n_estimators=60,

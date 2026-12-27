@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from .callbacks import validate_callbacks
 from .ranker import (
     DEFAULT_LAMBDARANK_NORMALIZE,
     DEFAULT_LAMBDARANK_TRUNCATION_LEVEL,
@@ -363,6 +364,10 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
         # validation set are shape-preserving across labels so they pass
         # through unchanged.
         eval_set = fit_kwargs.pop("eval_set", None)
+        if "callbacks" in fit_kwargs:
+            # Normalize once: an iterator would otherwise be used up by the
+            # first label's fit and arrive empty for the others.
+            fit_kwargs["callbacks"] = validate_callbacks(fit_kwargs["callbacks"])
 
         if self.multi_label_mode == "joint":
             self._fit_joint(
@@ -702,7 +707,7 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
                 "multi_label_mode='joint' does not support eval_set / "
                 "early_stopping_rounds in v0.10.1"
             )
-        if fit_kwargs.pop("callbacks", None) is not None:
+        if validate_callbacks(fit_kwargs.pop("callbacks", None)) is not None:
             raise NotImplementedError(
                 "multi_label_mode='joint' does not support per-round callbacks yet "
                 "(the joint trainer has no round hook); use "

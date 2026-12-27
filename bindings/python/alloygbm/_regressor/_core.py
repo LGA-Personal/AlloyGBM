@@ -3794,6 +3794,11 @@ class _GBMEstimatorCore(
         transformed_factor_exposures: object | None,
         init_continuous_feature_quantile_cuts: list[list[float]] | None = None,
     ) -> "GBMRegressor":
+        if native_callback_kwargs():
+            raise RuntimeError(
+                "callbacks require a native alloygbm build "
+                "with training summary support"
+            )
         if self.feature_bundling != "off":
             raise RuntimeError(
                 "feature_bundling='exact' requires a native alloygbm build "

@@ -125,8 +125,10 @@ class AlloyPruningCallback:
                     "together with validation data."
                 )
             raise ValueError(
-                "AlloyPruningCallback needs validation data: pass eval_set to fit, or keep "
-                "n_estimators='auto' (its internal holdout provides a validation loss)."
+                "AlloyPruningCallback needs validation data: pass eval_set to fit. "
+                "n_estimators='auto' without eval_set only provides a holdout when the "
+                "data and settings support one (enough rows, no DART/MorphBoost/"
+                "neutralization, no warm start); this fit trained without one."
             )
         self._last_round = env.round
         self._trial.report(float(value), step=env.round)

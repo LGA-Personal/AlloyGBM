@@ -240,3 +240,56 @@ def test_multilabel_ranker_callbacks() -> None:
         MultiLabelGBMRanker(n_estimators=4, multi_label_mode="joint").fit(
             X, Y, group=group, callbacks=[recorder]
         )
+
+
+def test_return_value_whose_truthiness_raises_is_the_callbacks_error() -> None:
+    from sklearn.exceptions import NotFittedError
+
+    X, y = _regression_data()
+    calls: list[int] = []
+
+    def returns_array(env: CallbackEnv) -> np.ndarray:
+        calls.append(env.round)
+        return np.array([1.0, 2.0])
+
+    model = GBMRegressor(n_estimators=10)
+    with pytest.raises(ValueError, match="truth value"):
+        model.fit(X, y, callbacks=[returns_array])
+    # Reported once, not retried through a fallback path.
+    assert calls == [1]
+    with pytest.raises(NotFittedError):
+        model.predict(X)
+
+
+def test_stop_during_auto_rounds_holdout_ends_that_pass_then_refits() -> None:
+    X, y = _regression_data(600)
+    history: dict[str, list] = {}
+    recorder = record_evaluation(history)
+
+    def stop_holdout_early(env: CallbackEnv) -> bool:
+        recorder(env)
+        return env.phase == PHASE_AUTO_ROUNDS_HOLDOUT and env.round >= 5
+
+    model = GBMRegressor().fit(X, y, callbacks=[stop_holdout_early])
+    assert history["phase"].count(PHASE_AUTO_ROUNDS_HOLDOUT) == 5
+    assert history["phase"].count(PHASE_AUTO_ROUNDS_REFIT) == model.rounds_completed_
+    assert model.rounds_completed_ == model.auto_rounds_["refit_rounds"]
+
+
+def test_multilabel_ranker_iterator_callbacks_reach_every_label() -> None:
+    X, y, group = _ranking_data()
+    Y = np.column_stack([y, 3 - y])
+    recorder = _Recorder()
+    ranker = MultiLabelGBMRanker(n_estimators=4).fit(
+        X, Y, group=group, callbacks=iter([recorder])
+    )
+    assert len(recorder.envs) == sum(ranker.rounds_completed_)
+    assert len({id(env.model) for env in recorder.envs}) == 2
+
+
+def test_multilabel_joint_mode_accepts_empty_callbacks() -> None:
+    X, y, group = _ranking_data()
+    Y = np.column_stack([y, 3 - y])
+    MultiLabelGBMRanker(n_estimators=4, multi_label_mode="joint").fit(
+        X, Y, group=group, callbacks=[]
+    )

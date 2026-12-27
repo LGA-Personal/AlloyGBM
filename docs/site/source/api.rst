@@ -34,6 +34,16 @@ Estimators
    :undoc-members:
    :show-inheritance:
 
+Training callbacks
+------------------
+
+.. automodule:: alloygbm.callbacks
+   :members:
+   :undoc-members:
+
+.. automodule:: alloygbm.integration.optuna
+   :members:
+
 Validation utilities
 --------------------
 
