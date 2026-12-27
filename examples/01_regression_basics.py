@@ -40,7 +40,7 @@ def main() -> None:
 
     print(f"rounds trained:   {model.n_estimators_}")
     print(f"best iteration:   {model.best_iteration_}")
-    print(f"best validation:  {model.best_score_:.4f}")
+    print(f"best valid MSE:   {model.best_score_:.4f}")
     print(f"test RMSE:        {test_rmse:.4f}")
 
 

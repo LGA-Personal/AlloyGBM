@@ -1,14 +1,16 @@
 # Examples
 
-Runnable scripts demonstrating AlloyGBM's public API. Each example is
-self-contained, uses only standard scikit-learn datasets (no network
-access required), and ends with a clear printed summary so it doubles
-as an end-to-end smoke test.
+Runnable scripts demonstrating AlloyGBM's public API. Each example ends
+with a printed summary, so it doubles as an end-to-end smoke test. The
+examples need scikit-learn. `01`, `07` and `08` load the California
+Housing dataset, which scikit-learn downloads on first use (network
+access needed once); the others use bundled or synthetic data.
 
 ## Running
 
-After installing AlloyGBM (`pip install alloygbm` or `maturin develop
---release` from a clone):
+After installing AlloyGBM from a clone (`maturin develop --manifest-path
+bindings/python/Cargo.toml --release`; the PyPI release 0.12.10 predates
+some of the APIs used here):
 
 ```bash
 python examples/01_regression_basics.py
@@ -28,7 +30,7 @@ describing what it demonstrates, so they're greppable.
 
 | File | Demonstrates |
 |---|---|
-| `01_regression_basics.py` | `GBMRegressor`, train/eval split, RMSE, SHAP |
+| `01_regression_basics.py` | `GBMRegressor`, train/eval split, early stopping, RMSE |
 | `02_binary_classification.py` | `GBMClassifier`, `predict_proba`, accuracy, log-loss |
 | `03_ranking_with_groups.py` | `GBMRanker` with `rank:ndcg`, group IDs, NDCG@k |
 | `04_multi_label_ranking.py` | `MultiLabelGBMRanker`, per-label `ranking_objective` lists |
@@ -43,8 +45,8 @@ If you add a new example, add it to this table.
 
 Style guide:
 
-1. **Self-contained.** No external file dependencies. Use sklearn
-   datasets or generate synthetic data with a fixed seed.
+1. **Self-contained.** No external file dependencies. Prefer synthetic
+   data with a fixed seed or a dataset bundled with scikit-learn.
 2. **Print a summary.** End the script with one or two `print()` lines
    showing the key metric. Examples are smoke tests; if a feature
    regresses, the print output changes.
