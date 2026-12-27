@@ -250,6 +250,17 @@
 
 ### Fixed
 
+- **Category labels that look like huge numbers no longer crash `fit`.** A
+  label such as `"7e46"` or `"3E44"` parses as a finite Python float, so its
+  row-matrix placeholder passed the finite check but overflowed to infinity
+  when cast to f32, and the native side rejected the row ("must not be
+  infinite"). This hit `kdd_cup_09_appetency` on TabArena. Placeholders outside
+  the f32 range now map to `0.0`, like NaN and `"inf"` labels already did.
+  Categorical columns are rebinned from their string values, so the
+  placeholder never decides their splits. Placeholders that fit in f32 are
+  kept as before (the native side also scans them when it checks whether the
+  matrix is already pre-binned), so existing models and predictions are
+  byte-identical.
 - **`feature_importances()` paired names with the wrong scores.** The native
   importances come back sorted by score, but names were assigned by that
   sorted position, so a column could be reported with another column's
