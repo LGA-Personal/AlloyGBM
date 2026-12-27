@@ -22,7 +22,8 @@ adjust the public API in a backward-compatible way.
 Major releases (`1.0 → 2.0`) are reserved for compatibility breaks: any change
 to the public Python API, the artifact format's readability guarantee, or the
 determinism contract described under "Stability guarantees" below. `1.0.0`
-itself was the first, and carried four deliberate default changes.
+was prepared as the first (with four deliberate default changes) but never
+published, so `1.1.0` is the first stable release.
 
 For a major release, additionally:
 
