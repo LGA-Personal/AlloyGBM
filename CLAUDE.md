@@ -136,10 +136,10 @@ AlloyGBM/
       evaluation.py           # Metrics: rmse, mae, r2_score, accuracy, log_loss, ndcg, etc.
       validation.py           # Purged time-series and panel cross-validation splits
   docs/
-    limitations.md         # Current limitation analysis (last updated for v1.0.0; CPU-only runtime and parallel scaling are the open themes)
+    conf.py, index.md      # Sphinx site (Read the Docs); renders user/, api.rst, architecture.md, limitations.md, changelog.md
+    limitations.md         # Current limitations only (fixed ones live in CHANGELOG.md)
     roadmap/current.md     # Active roadmap and per-release history
-    user/                  # User-facing Markdown docs (mirrored by docs/site/source/*.rst)
-    site/                  # Sphinx site (Read the Docs)
+    user/                  # User guide in Markdown (single source; the site renders it directly)
   benchmarks/              # Cross-library comparison (regression, classification, ranking)
 ```
 
@@ -167,7 +167,7 @@ maturin develop --release      # Build and install Python extension
 - **`unsafe_code = "forbid"`** -- no unsafe Rust anywhere in the workspace
 - **Edition 2024** with Rust 1.92.0 minimum
 - **Newton-Raphson leaf values**: `leaf = -lr * grad_sum / (hess_sum + lambda + eps)` -- general-purpose for any objective
-- **Hand-rolled JSON serde** for `ModelMetadata` in `core/src/artifact_format.rs` (v0.12.1: moved from lib.rs) -- positional parser, very brittle. Adding fields requires careful ordering.
+- **`ModelMetadata` JSON** in `core/src/artifact_format.rs` is serde-based (`serde_json`): decoded by key, order-independent, unknown fields ignored. New fields need a `#[serde(default)]` so older artifacts still load.
 - **`BinnedMatrix`** uses adaptive `Vec<u8>` or `Vec<u16>` -- up to 65,535 bins, column-major duplicate for cache-friendly histograms
 - **Artifact format**: Binary with magic bytes `AGBM`, versioned sections (Trees, PredictorLayout, CategoricalState, NativeCategoricalSplits, LinearLeafCoefficients, FeatureBaseline, DartTreeWeights, MultiOutputLeafValues, MorphMetadata, DroMetadata, NeutralizationMetadata), serde-backed JSON metadata header. Includes objective type for post-transform dispatch. **Stable from v1.0.0**: a 1.x artifact stays readable by any later 1.x release.
 
