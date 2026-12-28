@@ -1,22 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use alloygbm_core::{
     CategoricalStatePayloadV1, DartTreeWeightsPayload, Device, DroMetadataPayload,
-    FeatureBaselinePayload, LeafValue, LinearLeafCoefficientsPayload, LinearLeafEntry,
+    FeatureBaselinePayload, LeafValue, LinearLeaf, LinearLeafCoefficientsPayload, LinearLeafEntry,
     MODEL_FORMAT_V1, ModelMetadata, ModelSectionKind, MorphMetadataPayload,
     NativeCategoricalSplitsPayload, NeutralizationMetadataPayload,
+    decode_optional_any_neutralization_metadata_artifact_section,
     decode_optional_categorical_state_section_v1, decode_optional_dart_tree_weights_section,
     decode_optional_dro_metadata_artifact_section, decode_optional_feature_baseline_section,
     decode_optional_linear_leaf_coefficients_section,
     decode_optional_morph_metadata_artifact_section,
-    decode_optional_native_categorical_splits_section,
-    decode_optional_neutralization_metadata_artifact_section, deserialize_model_artifact_v1,
-    encode_categorical_state_payload_v1, encode_dart_tree_weights_payload,
-    encode_dro_metadata_payload, encode_feature_baseline_payload,
+    decode_optional_native_categorical_splits_section, deserialize_model_artifact_v1,
+    encode_any_neutralization_metadata_section, encode_categorical_state_payload_v1,
+    encode_dart_tree_weights_payload, encode_dro_metadata_payload, encode_feature_baseline_payload,
     encode_linear_leaf_coefficients_payload, encode_morph_metadata_payload,
-    encode_native_categorical_splits_payload, encode_neutralization_metadata_payload,
-    format_required_section_auto_mode_error, format_required_section_mode_error,
-    serialize_model_artifact_v1, validate_categorical_state_payload_v1,
+    encode_native_categorical_splits_payload, format_required_section_auto_mode_error,
+    format_required_section_mode_error, serialize_model_artifact_v1,
+    validate_categorical_state_payload_v1,
 };
 
 use crate::artifact::{
@@ -132,23 +132,42 @@ impl TrainedModel {
             .iter()
             .map(|stump| (stump.split.node_id, stump))
             .collect::<HashMap<_, _>>();
-        let mut prediction = self.baseline_prediction;
+        let mut stumps_by_tree = BTreeMap::<u32, BTreeMap<u32, &TrainedStump>>::new();
         for stump in &self.stumps {
-            if !row_satisfies_stump_path_features(features, stump, &stumps_by_node)? {
-                continue;
+            let (tree_id, local_node_id) = decode_tree_node_id(stump.split.node_id);
+            if stumps_by_tree
+                .entry(tree_id)
+                .or_default()
+                .insert(local_node_id, stump)
+                .is_some()
+            {
+                return Err(EngineError::ContractViolation(format!(
+                    "tree {tree_id} contains duplicate local node_id {local_node_id}"
+                )));
             }
-            let feature_index = stump.split.feature_index as usize;
-            let feature_value = features[feature_index];
-            let leaf = if split_went_left(&stump.split, feature_value) {
-                stump.left_leaf_value.eval_row(features)
-            } else {
-                stump.right_leaf_value.eval_row(features)
-            };
-            // v0.9.0: DART artifacts carry a per-stump `tree_weight` that
-            // scales the leaf contribution at predict time. Non-DART
-            // models have `tree_weight = 1.0` and this multiplication is
-            // a no-op (bit-identical to v0.8.0).
-            prediction += stump.tree_weight * leaf;
+        }
+
+        let mut prediction = self.baseline_prediction;
+        for tree_stumps in stumps_by_tree.into_values() {
+            let mut contribution = 0.0_f32;
+            for stump in tree_stumps.into_values() {
+                if !row_satisfies_stump_path_features(features, stump, &stumps_by_node)? {
+                    continue;
+                }
+                let feature_index = stump.split.feature_index as usize;
+                let feature_value = features[feature_index];
+                let leaf = if split_went_left(&stump.split, feature_value) {
+                    stump.left_leaf_value.eval_row(features)
+                } else {
+                    stump.right_leaf_value.eval_row(features)
+                };
+                // v0.9.0: DART artifacts carry a per-stump `tree_weight` that
+                // scales the leaf contribution at predict time. Non-DART
+                // models have `tree_weight = 1.0` and this multiplication is
+                // a no-op (bit-identical to v0.8.0).
+                contribution += stump.tree_weight * leaf;
+            }
+            prediction += contribution;
         }
 
         Ok(prediction)
@@ -223,13 +242,11 @@ impl TrainedModel {
                 encode_dro_metadata_payload(dro),
             ));
         }
-        // Neutralization metadata section (optional — only for joint artifacts with
-        // factor neutralization active at training time).
+        // Neutralization metadata section (optional — joint artifacts with factor
+        // neutralization active at training time, and any artifact trained with
+        // `exposure_penalty`, which is written to its own kind-15 section).
         if let Some(neut) = self.neutralization_metadata.as_ref() {
-            sections.push((
-                ModelSectionKind::NeutralizationMetadata,
-                encode_neutralization_metadata_payload(neut),
-            ));
+            sections.push(encode_any_neutralization_metadata_section(neut));
         }
         // Linear leaf coefficients section (optional — only for pl-tree artifacts)
         {
@@ -372,6 +389,13 @@ impl TrainedModel {
         compatibility_mode: ArtifactCompatibilityMode,
     ) -> EngineResult<Self> {
         let parsed = deserialize_model_artifact_v1(bytes).map_err(EngineError::from)?;
+        if parsed.contract.metadata.objective == "multiclass_softmax"
+            || parsed.contract.metadata.num_classes.is_some()
+        {
+            return Err(EngineError::ContractViolation(
+                "multiclass metadata requires a MultiClassTrees artifact".to_string(),
+            ));
+        }
         let compatibility_report = artifact_compatibility_report_from_sections(&parsed.sections);
 
         match compatibility_mode {
@@ -422,21 +446,61 @@ impl TrainedModel {
             )));
         }
 
+        if !model.baseline_prediction.is_finite() {
+            return Err(EngineError::ContractViolation(
+                "decoded trees baseline_prediction must be finite".to_string(),
+            ));
+        }
+        for (stump_index, stump) in model.stumps.iter().enumerate() {
+            if stump.split.feature_index as usize >= model.feature_count {
+                return Err(EngineError::ContractViolation(format!(
+                    "stump {stump_index} split feature_index {} exceeds model feature_count {}",
+                    stump.split.feature_index, model.feature_count
+                )));
+            }
+            if !stump.split.gain.is_finite()
+                || !stump.left_leaf_value.as_scalar().is_finite()
+                || !stump.right_leaf_value.as_scalar().is_finite()
+            {
+                return Err(EngineError::ContractViolation(format!(
+                    "stump {stump_index} contains non-finite gain or leaf value"
+                )));
+            }
+        }
+
         model.categorical_state =
             decode_optional_categorical_state_section_v1(&parsed.sections, metadata_feature_count)?;
-        model.node_debug_stats = decode_optional_node_debug_stats_section(&parsed.sections)?;
+        let node_debug_stats = decode_optional_node_debug_stats_section(&parsed.sections)?;
+        model = model.with_node_debug_stats(node_debug_stats)?;
 
         // Decode optional native categorical splits section and populate stump bitsets.
         if let Some(cat_payload) =
             decode_optional_native_categorical_splits_section(&parsed.sections)?
         {
+            for &feature_index in &cat_payload.native_categorical_feature_indices {
+                if feature_index as usize >= model.feature_count {
+                    return Err(EngineError::ContractViolation(format!(
+                        "native categorical feature_index {feature_index} exceeds model feature_count {}",
+                        model.feature_count
+                    )));
+                }
+            }
             model.native_categorical_feature_indices =
                 cat_payload.native_categorical_feature_indices;
             for (stump_index, bitset) in cat_payload.stump_bitsets {
                 let idx = stump_index as usize;
-                if idx < model.stumps.len() {
-                    model.stumps[idx].split.categorical_bitset = Some(bitset);
+                let stump_count = model.stumps.len();
+                let stump = model.stumps.get_mut(idx).ok_or_else(|| {
+                    EngineError::ContractViolation(format!(
+                        "native categorical stump index {stump_index} exceeds stump count {stump_count}"
+                    ))
+                })?;
+                if !stump.split.is_categorical {
+                    return Err(EngineError::ContractViolation(format!(
+                        "native categorical stump index {stump_index} targets a non-categorical split"
+                    )));
                 }
+                stump.split.categorical_bitset = Some(bitset);
             }
         }
 
@@ -446,7 +510,7 @@ impl TrainedModel {
         model.dro_metadata = decode_optional_dro_metadata_artifact_section(&parsed.sections)
             .map_err(EngineError::from)?;
         model.neutralization_metadata =
-            decode_optional_neutralization_metadata_artifact_section(&parsed.sections)
+            decode_optional_any_neutralization_metadata_artifact_section(&parsed.sections)
                 .map_err(EngineError::from)?;
 
         // Decode optional linear leaf coefficients section and backfill LeafValue::Linear on stumps.
@@ -455,25 +519,36 @@ impl TrainedModel {
         {
             for entry in ll_payload.entries {
                 let idx = entry.stump_idx as usize;
-                if idx < model.stumps.len() {
-                    if let Some(ll) = entry.left_leaf {
-                        model.stumps[idx].left_leaf_value = LeafValue::Linear(ll);
-                    }
-                    if let Some(rl) = entry.right_leaf {
-                        model.stumps[idx].right_leaf_value = LeafValue::Linear(rl);
-                    }
+                if idx >= model.stumps.len() {
+                    return Err(EngineError::ContractViolation(format!(
+                        "linear leaf stump index {} exceeds stump count {}",
+                        entry.stump_idx,
+                        model.stumps.len()
+                    )));
+                }
+                if let Some(ll) = entry.left_leaf {
+                    validate_linear_leaf_features(&ll, model.feature_count, entry.stump_idx)?;
+                    model.stumps[idx].left_leaf_value = LeafValue::Linear(ll);
+                }
+                if let Some(rl) = entry.right_leaf {
+                    validate_linear_leaf_features(&rl, model.feature_count, entry.stump_idx)?;
+                    model.stumps[idx].right_leaf_value = LeafValue::Linear(rl);
                 }
             }
         }
 
-        // Decode optional FeatureBaseline section.  Only retain when the
-        // length matches feature_count to defend against artifact corruption
-        // or schema drift; mismatches silently fall back to `None`, which
-        // SHAP treats as "no linear-leaf support recorded for this artifact".
-        model.feature_baseline = decode_optional_feature_baseline_section(&parsed.sections)
+        model.feature_baseline = match decode_optional_feature_baseline_section(&parsed.sections)
             .map_err(EngineError::from)?
-            .map(|payload| payload.feature_means)
-            .filter(|means| means.len() == metadata_feature_count);
+        {
+            Some(payload) if payload.feature_means.len() != metadata_feature_count => {
+                return Err(EngineError::ContractViolation(format!(
+                    "FeatureBaseline count {} does not match model feature_count {metadata_feature_count}",
+                    payload.feature_means.len()
+                )));
+            }
+            Some(payload) => Some(payload.feature_means),
+            None => None,
+        };
 
         // Decode optional DartTreeWeights section and apply per-stump weights.
         // Pre-v0.9.0 artifacts have no section; stumps keep their default 1.0.
@@ -530,4 +605,19 @@ impl TrainedModel {
         model.objective = parsed.contract.metadata.objective.clone();
         Ok(model)
     }
+}
+
+fn validate_linear_leaf_features(
+    leaf: &LinearLeaf,
+    feature_count: usize,
+    stump_index: u32,
+) -> EngineResult<()> {
+    for &feature_index in &leaf.regressor_features {
+        if feature_index as usize >= feature_count {
+            return Err(EngineError::ContractViolation(format!(
+                "linear leaf stump index {stump_index} regressor feature_index {feature_index} exceeds model feature_count {feature_count}"
+            )));
+        }
+    }
+    Ok(())
 }

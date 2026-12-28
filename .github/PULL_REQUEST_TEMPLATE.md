@@ -31,7 +31,7 @@ doesn't apply, write "N/A" rather than deleting it.
 - [ ] `cargo fmt --all --check` passes locally
 - [ ] `.venv/bin/python -m pytest bindings/python/tests/ -q` passes locally
 - [ ] Added or updated tests covering the change
-- [ ] Updated user-facing docs (`docs/user/*.md` + Sphinx mirror under `docs/site/source/*.rst`) if the API surface changed
+- [ ] Updated user-facing docs (`docs/user/*.md`; the Sphinx site renders them) if the API surface changed
 - [ ] Updated `CHANGELOG.md` under the unreleased section
 - [ ] If this is part of a release: followed [`docs/reference/release_checklist.md`](../docs/reference/release_checklist.md)
 

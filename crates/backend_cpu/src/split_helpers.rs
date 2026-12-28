@@ -1,5 +1,5 @@
 use alloygbm_core::{SplitCandidate, leaf_gain_term};
-use alloygbm_engine::{MorphContext, SplitSelectionOptions};
+use alloygbm_engine::{MorphContext, SplitSelectionOptions, feature_weighted_gain};
 
 /// Controls which gain formula is used inside `best_split_for_feature_inner`.
 ///
@@ -30,12 +30,25 @@ pub(crate) struct MissingDirectionCandidate {
 /// The gain stored in `SplitCandidate` remains unweighted (the true gain);
 /// the weighted gain is only used when comparing splits across features.
 pub(crate) fn apply_feature_weight(candidate: &SplitCandidate, feature_weights: &[f32]) -> f32 {
-    let fi = candidate.feature_index as usize;
-    if fi < feature_weights.len() {
-        candidate.gain * feature_weights[fi]
-    } else {
-        candidate.gain
-    }
+    feature_weighted_gain(candidate, feature_weights)
+}
+
+/// A feature weighted `<= 0` is never a split candidate. Ranking alone can't
+/// exclude it: the winner keeps its raw gain for the `min_split_gain` check,
+/// so a zero-weight feature could still be chosen whenever no
+/// positively-weighted feature had positive gain.
+pub(crate) fn feature_weight_allows_split(
+    candidate: &SplitCandidate,
+    feature_weights: &[f32],
+) -> bool {
+    feature_weights
+        .get(candidate.feature_index as usize)
+        .is_none_or(|weight| *weight > 0.0)
+}
+
+pub(crate) fn gain_materially_exceeds(candidate: f32, current: f32) -> bool {
+    let tolerance = 1e-6_f32 * candidate.abs().max(current.abs()).max(1.0);
+    candidate > current + tolerance
 }
 
 pub(crate) fn l1_threshold_gradient(grad_sum: f32, l1_alpha: f32) -> f32 {

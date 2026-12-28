@@ -6,6 +6,7 @@ pub enum NeutralizationKind {
     PreTarget,
     PerRoundGradient,
     SplitPenalty,
+    ExposurePenalty,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

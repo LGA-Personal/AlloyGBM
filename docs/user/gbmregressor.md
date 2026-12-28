@@ -1,544 +1,177 @@
-# GBMRegressor Parameters
+# GBMRegressor
 
-`GBMRegressor` is the main Python estimator for regression in AlloyGBM.
-
-## Core Training Parameters
-
-- `learning_rate: float = 0.1`
-  - Step size for additive boosting updates.
-- `max_depth: int = 6`
-  - Maximum tree depth.
-- `n_estimators: int = 6`
-  - Number of boosting rounds requested.
-- `row_subsample: float = 1.0`
-  - Fraction of rows sampled per round.  Ignored when
-    `boosting_mode="goss"` (GOSS uses gradient-based sampling instead).
-- `col_subsample: float = 1.0`
-  - Fraction of features sampled per round.
-- `quantile_alpha: float = 0.5`
-  - Target quantile for `"quantile"` regression. Must be strictly in `(0.0, 1.0)`.
-
-## Boosting Mode
-
-- `boosting_mode: str = "standard"`
-  - Per-round sample-selection strategy.  Three values are accepted:
-    - `"standard"` (default) — uniform row subsampling under
-      `row_subsample`.  Byte-identical to v0.7.5.
-    - `"goss"` — LightGBM-style **G**radient-based **O**ne-**S**ide
-      **S**ampling.  Each round, score rows by `|gradient|`, keep
-      the top `goss_top_rate` fraction, uniformly sample
-      `goss_other_rate` from the rest, and amplify the sampled-low
-      rows' gradient and hessian by `(n - top_n) / other_n` so the
-      histogram statistics remain an unbiased estimator of the
-      full-data gradient sums.  Convergence is typically faster on
-      data with a long-tailed gradient distribution.
-    - `"dart"` — **D**ropouts meet **MART**.  Each round, drop a
-      random subset of previously-trained trees, fit a new tree on
-      the residuals of the dropped-out ensemble, and rescale the
-      dropped trees + the new tree so the prediction sum stays
-      unbiased.  Reduces over-specialization of late trees; can
-      improve generalization on noisy data.
-- `goss_top_rate: float = 0.2`
-  - Top-by-gradient kept fraction when `boosting_mode="goss"`.  Must
-    be in `(0, 1)`.
-- `goss_other_rate: float = 0.1`
-  - Random-sample fraction from remaining rows when
-    `boosting_mode="goss"`.  Must be in `(0, 1)` and
-    `goss_top_rate + goss_other_rate <= 1.0`.
-- `dart_drop_rate: float = 0.1`
-  - Per-tree drop probability per round when `boosting_mode="dart"`.
-    Must be in `(0, 1)`.
-- `dart_max_drop: int = 50`
-  - Cap on the number of trees dropped per round.  Must be `>= 1`.
-- `dart_normalize_type: str = "tree"`
-  - Rescale policy after the new tree is fit.  `"tree"` mode sets
-    new-tree weight to `1/(K+1)` and dropped-tree weights to
-    `K/(K+1)`; `"forest"` mode sets both to `1/(K+1)` (more
-    aggressive rescale).
-- `dart_sample_type: str = "uniform"`
-  - Dropout sampling strategy.  `"uniform"` picks each tree
-    independently with probability `dart_drop_rate`.  `"weighted"`
-    biases dropout probability toward heavier-weight trees.
-
-GOSS and DART are supported on the binary classifier / regression /
-ranking single-output objective.  The multiclass softmax path
-explicitly rejects non-`"standard"` boosting modes pending per-class
-gradient scoring (v0.10.x follow-up).
-
-As of v0.10.0, **DART + `warm_start`** is supported on
-`GBMRegressor`, binary `GBMClassifier`, and `GBMRanker`. The
-continuation seeds `dart_state.tree_weights` from the prior model's
-per-stump `tree_weight` snapshot and pre-populates the dropout
-bookkeeping arrays so new-round dropouts can correctly subtract /
-replay prior trees. Historical RNG-driven `dropped_per_round` is
-intentionally not persisted; new rounds start fresh dropout
-bookkeeping going forward.
+`GBMRegressor` fits gradient-boosted trees to a continuous target. It shares
+its constructor with the other estimators; see the
+[Parameter reference](parameters.md) for every parameter and
+[Automatic defaults](defaults.md) for what the defaults choose.
 
 ```python
-base = GBMRegressor(
-    n_estimators=10,
-    boosting_mode="dart",
-    dart_drop_rate=0.1,
-    seed=7,
-)
-base.fit(X, y)
+from alloygbm import GBMRegressor
 
-cont = GBMRegressor(
-    n_estimators=10,                # 10 additional rounds on top of base
-    boosting_mode="dart",
-    dart_drop_rate=0.1,
-    warm_start=True,
-    seed=7,
-)
-cont.fit(X, y, init_model=base)
+model = GBMRegressor(seed=7).fit(X_train, y_train)
+pred = model.predict(X_test)
 ```
 
-## Stopping And Training Policy
+## Objectives
 
-- `early_stopping_rounds: int | None = None`
-  - Stops training early when validation metric progress stalls.
-- `min_validation_improvement: float = 0.0`
-  - Minimum validation improvement treated as meaningful.
-- `training_policy: str = "auto"`
-  - `auto` applies dataset-aware training heuristics.
-  - `manual` preserves the requested controls more directly.
+Set `objective=`:
 
-`training_policy="auto"` is the recommended default unless you are doing a
-tight parameter ablation and want fewer adaptive adjustments.
-
-Early stopping is explicit-only. If `early_stopping_rounds` is set, you must
-call `fit(..., eval_set=(X_valid, y_valid))`.
-
-## Leaf And Split Controls
-
-- `min_data_in_leaf: int = 1`
-  - Minimum number of training rows allowed in a leaf. When
-    `training_policy="auto"`, the engine may increase this value based on
-    dataset size, but will never reduce it below the value you set.
-- `lambda_l1: float = 0.0`
-  - L1 regularization applied during split scoring.
-- `lambda_l2: float = 0.0`
-  - L2 regularization applied during split scoring.
-- `min_child_hessian: float = 0.0`
-  - Minimum child Hessian required for a split candidate.
-- `min_split_gain: float = 0.0`
-  - Minimum gain required for a split to be made. The auto training policy may
-    set this adaptively; passing it explicitly overrides that.
-
-## Tree Growth Strategy
-
-- `tree_growth: str = "level"`
-  - `level` grows trees level-by-level (depth-first). This is the default.
-  - `leaf` grows trees leaf-by-leaf (best-first), selecting the leaf with the
-    highest split gain at each step. This is similar to LightGBM's growth
-    strategy and is often more efficient for the same leaf budget.
-- `max_leaves: int | None = None`
-  - Maximum number of leaves when using `tree_growth="leaf"`. If not set,
-    defaults to `2^max_depth`.
-
-## Constraints
-
-- `monotone_constraints: list[int] | dict[int, int] | None = None`
-  - Constrains features to be monotonically increasing (+1), decreasing (-1),
-    or unconstrained (0). Pass a list with one entry per feature, or a dict
-    mapping feature indices to constraints.
-- `feature_weights: list[float] | dict[int, float] | None = None`
-  - Per-feature importance weights that influence split selection. Higher
-    weights make a feature more likely to be chosen as a split candidate.
-- `interaction_constraints: list[list[int]] | None = None`
-  - LightGBM-compatible interaction constraints. Each inner list is a group
-    of feature indices; any root-to-leaf path is restricted to splits on
-    features from a single still-active group. Up to 64 groups per fit;
-    enforced through both the level-wise and leaf-wise tree builders.
-    Features that appear in no group are allowed everywhere.
-
-## Reproducibility
-
-- `seed: int = 0`
-  - Random seed for training-time sampling.
-- `deterministic: bool = True`
-  - Keeps training deterministic when possible.
-
-## Continuous Feature Handling
-
-- `continuous_binning_strategy: str = "linear"`
-  - One of `linear`, `rank`, or `quantile`.
-- `continuous_binning_max_bins: int = 256`
-  - Upper bound on bins used for continuous quantization. Supports up to 65,535
-    bins. Higher bin counts may improve accuracy on high-cardinality features
-    at the cost of additional memory.
-
-Use `quantile` when you want more robust handling of skewed continuous feature
-distributions. Use `linear` when you want the simplest and usually fastest
-default.
-
-## Categorical Support
-
-- `categorical_feature_index: int | None = None`
-  - Single categorical feature column (legacy interface, still supported).
-- `categorical_feature_indices: list[int] | None = None`
-  - Multiple categorical feature columns. Each listed column is treated as
-    categorical during training.
-- `categorical_smoothing: float = 20.0`
-  - Smoothing strength for categorical target encoding.
-- `categorical_min_samples_leaf: int = 1`
-  - Minimum support for categorical leaf statistics.
-- `categorical_time_aware: bool = False`
-  - Enables time-aware categorical behavior when `time_index` is provided.
-- `max_cat_threshold: int = 0`
-  - Maximum number of categories for native categorical splits. When a
-    categorical feature has at most this many unique values, AlloyGBM uses the
-    Fisher-sort algorithm to find the optimal binary partition in O(K log K)
-    time and encodes it as a compact bitset for O(1) prediction. Features
-    exceeding this threshold fall back to target encoding. Default 0 disables
-    native categorical splits entirely (all categoricals use target encoding).
-
-When both `categorical_feature_index` and `categorical_feature_indices` are
-provided, they are merged.
-
-## DRO Leaf Solver
-
-- `leaf_solver: str = "standard"`
-  - `"standard"` (default): the usual scalar Newton leaf update.
-  - `"dro"`: a fast robust scalar update that penalizes weak leaf signal by
-    within-leaf gradient dispersion before solving the leaf value.
-- `dro_radius: float = 0.05`
-  - Non-negative radius scaling the gradient-uncertainty penalty. `0.0`
-    preserves standard-leaf predictions while recording DRO metadata.
-- `dro_metric: str = "wasserstein"`
-  - Accepted value for v0.7.4. It denotes the Wasserstein-inspired
-    closed-form robust counterpart over leaf gradient uncertainty.
-
-The v0.7.4 DRO solver is intentionally conservative: it is not a full
-Wasserstein optimizer over raw feature/target distributions and does not claim
-guaranteed live-market stability. It modifies split gain and final scalar leaf
-values consistently using the same robust effective gradient. Inference speed is
-unchanged because leaf values are baked into the artifact.
-
-`leaf_solver="dro"` works on `GBMRegressor`, `GBMClassifier`, and `GBMRanker`,
-and composes with `training_mode="morph"`. It requires
-`leaf_model="constant"` in v0.7.4; `leaf_model="linear"` continues to use the PL
-leaf solver.
-
-## Factor-Neutral Boosting
-
-- `neutralization: str = "none"`
-  - One of `"none"`, `"pre_target"`, `"per_round_gradient"`, or
-    `"split_penalty"`.
-- `factor_neutralization_lambda: float = 1e-6`
-  - Finite, non-negative ridge term added to `F^T W F`.
-- `factor_penalty: float = 0.0`
-  - Finite, non-negative split exposure penalty scale. Only active for
-    `neutralization="split_penalty"`.
-
-Pass factors as fit-time data:
-
-```python
-model = GBMRegressor(neutralization="per_round_gradient", seed=7)
-model.fit(X_train, y_train, factor_exposures=F_train)
-```
-
-`factor_exposures` must be dense, row-major, finite, and shaped
-`(n_rows, n_factors)`. It is not stored as an estimator constructor parameter,
-so sklearn cloning remains clean and large matrices are not embedded in
-estimator params.
-
-Mode semantics:
-
-`neutralization="none"` preserves current behavior and ignores
-`factor_exposures` unless a non-`None` matrix is provided with an inactive mode,
-in which case Python raises a clear validation error to prevent silent user
-mistakes.
-
-`neutralization="pre_target"` residualizes the regression target once before
-training:
-
-```text
-y_perp = y - F (F^T W F + lambda I)^-1 F^T W y
-```
-
-This mode is supported for `GBMRegressor` only. It is rejected for
-classification and ranking because target residualization is not well-defined
-for class labels or ranking relevance. `eval_set` is also rejected for
-`pre_target` in this release because the public API does not yet accept
-validation-set factor exposures to residualize validation targets consistently.
-
-`neutralization="per_round_gradient"` projects objective gradients before each
-boosting round:
-
-```text
-g_perp = g - F (F^T W F + lambda I)^-1 F^T W g
-```
-
-Hessians are unchanged. This mode is supported for regression, binary
-classification, multiclass, and ranking. For multiclass, each class-gradient
-column is projected independently against the same factor projector.
-
-`neutralization="split_penalty"` includes per-round gradient projection and
-subtracts a factor-load penalty from split gain:
-
-```text
-penalty = factor_penalty * || F_L^T update_L + F_R^T update_R ||^2 / max(row_count, 1)
-gain_final = gain_after_existing_modes - penalty
-```
-
-For scalar leaves, `update_L` and `update_R` are the candidate scalar leaf
-values before any final MorphBoost depth/iteration leaf scaling. For DRO
-leaves, the scalar values use the DRO effective gradients. For MorphBoost, the
-order is: project gradients, compute standard/DRO gradient gain, blend
-MorphBoost information score, subtract factor penalty, then apply MorphBoost
-leaf scaling when storing leaves. `split_penalty` performs additional
-factor-exposure work during split search and should be treated as the slowest
-neutralization mode until production-scale benchmarks justify stronger claims.
-
-Compatibility:
-
-| Feature | pre_target | per_round_gradient | split_penalty |
+| Value | Use | Target | `predict` returns |
 | --- | --- | --- | --- |
-| `GBMRegressor` | supported | supported | supported |
-| `GBMClassifier` | rejected | supported | supported |
-| `GBMRanker` | rejected | supported | supported |
-| `training_mode="morph"` | supported | supported | supported |
-| `leaf_solver="dro"` | supported | supported | supported |
-| `leaf_model="linear"` | supported | supported | rejected |
-| warm start | supported | supported | supported |
+| `None` or `"squared_error"` (default) | Least squares | any finite value | the prediction |
+| `"poisson"` | Counts | `y >= 0` | `exp(raw)`, the expected count |
+| `"gamma"` | Positive continuous | `y > 0` | `exp(raw)` |
+| `"tweedie"` | Zero-inflated positive (claims, spend) | `y >= 0` | `exp(raw)` |
+| `"quantile"` | A conditional quantile | any finite value | the quantile estimate |
+| callable | Your own loss | any | the raw score |
 
-This is a training-time regularization tool. It does not guarantee
-prediction-time zero exposure unless predictions are neutralized against
-evaluation-time factors outside the model.
-
-Exposure matrices are not persisted in the estimator or artifact. As of
-v0.7.1, neutralized warm-start and `init_model` continuation are supported
-across all three modes: the caller must supply the same `factor_exposures`
-matrix used for the initial fit, and `neutralization`,
-`factor_neutralization_lambda`, and (for `split_penalty`) `factor_penalty`
-must match the persisted contract. Mismatches raise a clear "does not
-match" error. `pre_target` neutralization is idempotent under repeated
-residualization against the same exposures, so warm-start continuation
-residualizes the original targets again on the resumed fit and trains on
-the same target stream as a fresh `N + M`-round fit.
-
-## Piecewise-Linear Leaves
-
-- `leaf_model: str = "constant"`
-  - `"constant"` (default): standard scalar leaf value — identical to all prior
-    AlloyGBM behaviour.
-  - `"linear"`: each leaf stores a small linear model
-    `f_s(x) = b_s + Σ α_j x_j` (up to 8 regressors per leaf, inherited from the
-    split path's feature indices; the per-leaf cap is internal and not
-    user-tunable in v0.7.4). Optimal weights are solved in closed form:
-    `α* = -(XᵀHX + λI)⁻¹ Xᵀg`, regularised by the same `lambda_l2` you pass to
-    the estimator.
-
-  **When to use `"linear"`**: datasets where the residual signal within each tree
-  node is approximately linear in the input features (e.g. smooth tabular
-  regression, classification with well-separated linear decision boundaries).
-  Benchmarks show ~10× faster convergence on linearly-structured data, +3.5%
-  RMSE on California Housing, and +1.75pp accuracy on Breast Cancer, at a 2–8×
-  training time overhead.
-
-  **Recommended `lambda_l2`**: pass at least `lambda_l2=0.01` when using
-  `leaf_model="linear"`. Without it, the closed-form ridge solve can produce
-  noisy per-leaf weights that overfit at high round counts on non-linear data.
-
-  **Multi-class softmax**: when `GBMClassifier` is fit with K > 2 classes, each
-  per-class tree sequence independently uses linear leaves.
-
-  **Limitations**:
-
-  - Training time scales with the number of regressors per node (≤ 8×8
-    Cholesky solve).
-  - Native-bitset categorical features that use Fisher-sort splits
-    (`max_cat_threshold > 0`) fall back to constant leaves for that split node;
-    descendant leaves below such a split use linear leaves on all remaining
-    numeric regressors.
-  - SHAP (`shap_values`, `feature_importances`) supports
-    `leaf_model="linear"` with strict additivity as of v0.7.4: the
-    path-attributed leaf "constant part" plus per-visited-node row
-    deviations against persisted global feature means reconstruct
-    `predict(x)` within `atol + rtol·|predict(x)|` on the default
-    predictor-aligned binning path. See
-    [explanations.md](explanations.md) for the full decomposition and
-    [../limitations.md](../limitations.md) for the legacy-non-binning
-    exemption.
-
-## MorphBoost (Adaptive Split Criterion)
-
-`GBMRegressor` supports an opt-in MorphBoost training mode that augments the
-standard gradient gain with an information-theoretic term, EMA-driven gain
-shaping, and depth/iteration leaf shrinkage. See
-[MorphBoost](morphboost.md) for the full parameter reference and the
-[paper](https://arxiv.org/pdf/2511.13234) for the formulation.
-
-- `training_mode: str = "auto"`
-  - `auto` (default): standard training with dataset-aware policy heuristics.
-  - `manual`: standard training, applies user-supplied controls verbatim.
-  - `morph`: enable MorphBoost.
-- `morph_rate: float = 0.1`
-  - Per-iteration leaf shrinkage rate when `training_mode="morph"`.
-- `evolution_pressure: float = 0.2`
-  - Strength of EMA-driven gain shaping when `training_mode="morph"`.
-- `morph_warmup_iters: int = 5`
-  - Initial rounds for which the morph blend collapses to the pure
-    gradient gain.
-- `info_score_weight: float = 0.3`
-  - Mixing weight for the information-theoretic term post-warmup. Set to
-    `0.0` to disable the info-theoretic term entirely.
-- `depth_penalty_base: float = 0.9`
-  - Base of the leaf depth penalty applied as
-    `depth_penalty_base ** (child_depth / 3.0)`.
-- `balance_penalty: bool = True`
-  - Penalize highly imbalanced splits.
-- `lr_schedule: str = "constant"`
-  - Per-iteration learning-rate schedule. One of `constant` or
-    `warmup_cosine`. Independent of `training_mode` — usable on its own.
-- `lr_warmup_frac: float = 0.1`
-  - Fraction of `n_estimators` spent in the linear-warmup phase when
-    `lr_schedule="warmup_cosine"`. Range `[0.0, 1.0]`.
-
-## Warm-Starting
-
-- `warm_start: bool = False`
-  - When `True`, calling `fit()` continues training from the previously fitted
-    model instead of starting from scratch. This enables incremental training.
-
-## Diagnostics
-
-- `store_node_stats: bool = False`
-  - Stores optional node-level training statistics in the model artifact for
-    later analysis.
-
-## Main Methods
-
-- `fit(X, y, *, sample_weight=None, eval_set=None, eval_sample_weight=None, group=None, eval_group=None, eval_time_index=None, categorical_feature_values=None, time_index=None, factor_exposures=None)`
-- `predict(X)`
-- `shap_values(X, *, include_expected_value=False)`
-- `feature_importances(X, *, method="shap")`
-- `predict_from_artifact(artifact_bytes, X)`
-- `save_model(path)`
-- `load_model(path)` (classmethod)
-- `artifact_bytes` -- property returning the raw artifact bytes
-- `score(X, y)` -- returns R-squared (sklearn `RegressorMixin` convention)
-
-Important `fit(...)` rules:
-
-- If `early_stopping_rounds` is set, `eval_set` is required.
-- If `eval_time_index` is passed, `eval_set` is required.
-- If `categorical_time_aware=True`, training requires `time_index`, and
-  validation also requires `eval_time_index` when `eval_set` is used.
-- `sample_weight` applies per-sample weights to the training loss.
-
-## Post-Fit Attributes
-
-After `fit(...)`, `GBMRegressor` may expose:
-
-- `best_iteration_`
-  - Best 0-based validation round, or `None` if no validation run happened.
-- `best_score_`
-  - Best validation metric, or `None` if no validation run happened.
-- `n_estimators_`
-  - Number of boosting rounds actually kept in the fitted model.
-- `evals_result_`
-  - Training summary shaped like `{"train": {"rmse": [...]}, "validation": {"rmse": [...]}}`.
-- `fit_timing_`
-  - Stage timing dictionary with:
-    - `input_adaptation_seconds`
-    - `native_bridge_prepare_seconds`
-    - `native_train_seconds`
-    - `total_fit_seconds`
-- `feature_names_`
-  - Feature names captured from the training data (when available), or
-    auto-generated as `f0`, `f1`, etc.
-- `diagnostics_per_round_`
-  - List of per-round dicts containing `gradient_l2_norm`,
-    `gradient_variance`, `hessian_l2_norm`, sampling counts
-    (`n_active_rows`, `n_active_features`), and (when factor neutralization
-    is active) `neutralization_effectiveness` in `[0, 1]`.
-- `stop_reason_` / `rounds_completed_`
-  - Engine's early-stop reason and actual committed round count.
-
-## Regression objectives (v0.11.1+)
-
-`GBMRegressor` accepts the following values for the `objective` kwarg:
-
-- `"squared_error"` (default) — standard least-squares regression.
-- `"poisson"` — log-link Poisson regression for count targets. Targets
-  must be `>= 0`. `predict()` returns `exp(raw)` (the conditional mean).
-  Newton gradients/hessians; weighted-mean-in-log-space initial prediction.
-- `"gamma"` — log-link Gamma regression for strictly-positive continuous
-  targets. Targets must be `> 0`. `predict()` returns `exp(raw)`.
-- `"tweedie"` — log-link compound Poisson-gamma regression for
-  `1 < variance_power < 2`. Useful for insurance/claims data with a mass
-  at zero and a positive tail. Set `tweedie_variance_power=1.5` (or
-  another value in `(1, 2)`). Targets must be `>= 0`. `predict()`
-  returns `exp(raw)`. Uses LightGBM/XGBoost's simplified Newton hessian
-  (drops the negative second-derivative term that breaks histogram aggregation).
-- `"quantile"` — pinball loss regression with parameter `quantile_alpha`.
-  Uses a proxy Hessian `h_i = w_i` (sample weight) during split-finding,
-  and performs an empirical quantile leaf refinement step at the end of
-  each round acting on the full dataset.
-- Custom callable — any user-supplied `(predictions, targets) →
-  (gradients, hessians)` function.
-
-`tweedie_variance_power: float = 1.5` — only used when
-`objective="tweedie"`. Must satisfy `1 < p < 2`. For `p = 1` use
-`objective="poisson"`; for `p = 2` use `objective="gamma"`.
-
-`quantile_alpha: float = 0.5` — quantile to estimate when `objective="quantile"`.
-Must be in `(0, 1)`.
-
-Target-domain pre-validation runs before training starts, raising
-`ValueError` with `min(y)` in the message when targets violate the
-objective's domain (negative y for Poisson/Tweedie, non-positive y for
-Gamma).
-
-The three GLM objectives compose with `boosting_mode="dart"`,
-`boosting_mode="goss"`, warm-start, `tree_growth="leaf"`,
-`neutralization="per_round_gradient"` and
-`neutralization="split_penalty"`, and `training_mode="morph"`.
-`neutralization="pre_target"` remains squared-error-only (the
-residualize-target == residualize-gradient identity doesn't hold under
-log-link).
-
-The `"quantile"` objective is supported in combination with DART, MorphBoost, and piecewise-linear leaves (`leaf_model="linear"`). It is explicitly rejected when combined with classification, ranking, or joint multi-output training.
-
-Three deviance metrics are exported from `alloygbm.evaluation`:
+- **GLM objectives** (`poisson`, `gamma`, `tweedie`) use a log link. Targets
+  outside the domain raise before training. `tweedie_variance_power` (default
+  1.5) must be in `(1, 2)`; use `poisson` for 1 and `gamma` for 2.
+  `poisson_max_delta_step` and `glm_hessian` control the step size (see the
+  [Parameter reference](parameters.md#objective)). Matching deviance metrics
+  are `alloygbm.poisson_deviance`, `gamma_deviance` and `tweedie_deviance`.
+- **Quantile** (`quantile_alpha`, default 0.5, in `(0, 1)`) minimizes pinball
+  loss. Splits use a unit Hessian, and after each tree every leaf value is
+  replaced by the empirical quantile of the residuals of all training rows in
+  the leaf. Quantile works with DART, MorphBoost and linear leaves; leaf
+  refinement is skipped while `neutralization="exposure_penalty"` is active.
+- **Custom objective**: a callable `objective(y_true, y_pred)` returning
+  `(gradient, hessian)` arrays, one value per row. Training starts from the
+  weighted mean of `y`. Custom objectives always use the fixed 100 rounds when
+  `n_estimators="auto"`, and models with a callable objective cannot be
+  pickled.
 
 ```python
-from alloygbm.evaluation import (
-    poisson_deviance, gamma_deviance, tweedie_deviance
-)
+import numpy as np
+
+def pseudo_huber(y_true, y_pred, delta=1.0):
+    r = y_pred - y_true
+    scale = 1.0 + (r / delta) ** 2
+    return r / np.sqrt(scale), 1.0 / scale ** 1.5
+
+model = GBMRegressor(objective=pseudo_huber, n_estimators=200).fit(X_train, y_train)
 ```
 
-## SHAP interaction values (v0.11.0+)
+`neutralization="pre_target"` only works with squared error;
+see [Specialized training modes](special-modes.md#factor-neutralization).
 
-`GBMRegressor.shap_interaction_values(X)` returns pairwise SHAP
-attributions as an `(n_rows, n_features, n_features)` tensor.
-Implements Lundberg et al. (2020) "From local explanations to global
-understanding with explainable AI for trees" Algorithm 2 in polynomial
-time `O(T · L · D² · M)` where `M` is the feature count.
+## Fitting
 
-Invariants (within `atol = 1e-5 + rtol = 1e-4 · |predict(x)|`):
+```text
+fit(X, y, *, sample_weight=None, eval_set=None, eval_sample_weight=None,
+    eval_time_index=None, time_index=None, eras=None,
+    categorical_feature_values=None, categorical_feature_values_list=None,
+    init_model=None, eval_metric=None, factor_exposures=None,
+    time_limit=None, callbacks=None)
+```
 
-- **Symmetric**: `values[r][i][j] == values[r][j][i]`.
-- **Row-marginal**: `sum_j values[r][i][j] == shap_values(X)[r][i]`.
-- **Full additivity**: `sum_i sum_j values[r][i][j] + expected_value
-  == predict(x)`.
+- `eval_set=(X_val, y_val)`: validation data for early stopping and for
+  `evals_result_`. With `n_estimators="auto"` it replaces the internal holdout.
+- `time_index`: the period of each row (integers). With
+  `n_estimators="auto"` the holdout becomes the newest periods; it also feeds
+  `categorical_time_aware` encoding, per-era exposure penalties and era
+  splitting. `eval_time_index` is the same for `eval_set`.
+- `eras`: era labels for era splitting; defaults to `time_index`.
+- `categorical_feature_values(_list)`: raw category labels; see
+  [Data handling](data.md#categorical-features).
+- `init_model`: a fitted model to continue from; see
+  [Saving models](persistence.md#continuing-training).
+- `eval_metric`: a callable `metric(y_true, y_pred)` returning
+  `(name, value, higher_is_better)`, evaluated on `eval_set` each round. It is
+  recorded in `evals_result_` and drives early stopping when
+  `early_stopping_rounds` is set. Requires `eval_set`.
+- `factor_exposures`: an `(n_rows, n_factors)` matrix for factor
+  neutralization.
+- `time_limit`: a wall-clock budget in seconds (see below).
+- `callbacks`: functions called after every round (see below).
 
-The diagonal `values[r][i][i]` is the "main effect" of feature `i`
-after subtracting all off-diagonal interactions; the off-diagonals
-`values[r][i][j]` (i ≠ j) are the pairwise interaction contributions.
+`group` and `eval_group` are accepted for compatibility with the ranker and are
+not used by regression objectives.
 
-Pass `include_expected_value=True` to receive a `(expected_value,
-interactions)` tuple.
+### Time budget
 
-Scope limits in v0.11.0:
+`fit(..., time_limit=seconds)` stops training at the first complete round
+after the budget runs out and sets `stop_reason_="TimeBudgetReached"`. The
+budget covers input preparation and both automatic-rounds passes. It is
+checked between rounds, so a long round can overrun it. If not even one round
+completes, `fit` raises `TimeoutError`.
 
-- `leaf_model="linear"` (piecewise-linear leaves) is rejected with a
-  clear error. The interventional row-deviation term lacks a
-  polynomial-time pairwise decomposition; this is deferred to a future
-  release.
-- Multi-output (joint multi-label) and multiclass softmax interactions
-  are not supported.
+### Callbacks
 
-See [Quickstart](quickstart.md) for an end-to-end example.
+`fit(..., callbacks=[...])` calls each callback after every round with an
+`alloygbm.callbacks.CallbackEnv` holding the round number, training and
+validation loss, the `eval_metric` value and the automatic-rounds phase. A
+truthy return value stops training (`stop_reason_="CallbackRequested"`); an
+exception aborts `fit` and propagates. Callbacks never change what a round
+trains. See [Hyperparameter tuning](tuning.md) for Optuna pruning.
+
+## Prediction intervals
+
+`alloygbm.conformal` turns point predictions into intervals with finite-sample
+coverage. Fit the model on one part of the data, calibrate on rows it never
+saw, then predict intervals:
+
+```python
+from alloygbm import GBMRegressor
+from alloygbm.conformal import LoBoost
+
+model = GBMRegressor().fit(X_fit, y_fit)
+intervals = LoBoost(model).calibrate(X_cal, y_cal, alpha=0.1)
+lower, upper = intervals.predict_interval(X_test)             # about 90% coverage
+lower, upper = intervals.predict_interval(X_test, alpha=0.2)  # reuse for 80%
+```
+
+- `SplitConformal(model)`: one quantile of `|y - predict(X)|` over the
+  calibration rows, so every interval has the same width. Works with any model
+  that has `predict`.
+- `LoBoost(model, *, n_part=50, p_min=0.005)`: local intervals from the
+  model's own trees (Santos et al., arXiv 2602.22432). Calibration rows are
+  grouped by the leaves they share while each group keeps at least
+  `max(n_part, ceil(p_min * n_cal))` rows, and each group gets its own
+  residual quantile, so widths adapt to the region a row falls in. With fewer
+  than about `2 * n_part` calibration rows there is a single group and LoBoost
+  equals split conformal. It needs leaf indices, so it works with
+  `GBMRegressor` and `GBMRanker` but not with the
+  [refit wrappers](refit.md).
+
+Coverage is marginal: about `1 - alpha` of new rows from the same distribution
+fall inside their interval. Neither wrapper accepts a classifier. Both pickle
+with the model they wrap and leave training and the saved model unchanged.
+
+## Methods
+
+| Method | Returns |
+| --- | --- |
+| `predict(X)` | 1-D `float32` array |
+| `score(X, y, sample_weight=None)` | R² |
+| `apply(X)` | `(n_rows, n_trees)` int32 array: the leaf each row reaches in each tree, numbered per tree like LightGBM's `pred_leaf` |
+| `shap_values(X, include_expected_value=False)` | per-feature contributions; see [Explanations](explanations.md) |
+| `shap_interaction_values(X, include_expected_value=False)` | pairwise contributions |
+| `feature_importances(X, method="shap")` | `(feature, mean |SHAP|)` pairs, largest first |
+| `save_model(path)`, `load_model(path)` | see [Saving models](persistence.md) |
+| `get_params()`, `set_params(**params)` | scikit-learn parameter access |
+
+`artifact_bytes`, `save_artifact` and `predict_from_artifact` work with the raw
+model artifact; see [Saving models](persistence.md#raw-artifacts).
+
+## Fitted attributes
+
+These exist after a successful `fit` (or `load_model`, which restores some of
+them; see [Saving models](persistence.md)).
+
+| Attribute | Meaning |
+| --- | --- |
+| `n_features_in_` | Number of input features. |
+| `feature_names_in_` | Column names, when `X` was a DataFrame with string column names. |
+| `n_estimators_` | Rounds trained by the latest `fit` (after a warm start, only the new rounds). |
+| `rounds_completed_`, `stop_reason_` | Rounds completed and why training stopped (for example `"CompletedRequestedRounds"`, `"ValidationLossPlateau"`, `"NoSplitCandidate"`, `"TimeBudgetReached"`, `"CallbackRequested"`). |
+| `best_iteration_`, `best_score_` | Best validation round (0-based) and its loss, or `None` without validation. The loss is the objective's own (mean squared error for regression), or the `eval_metric` value when one drives early stopping. |
+| `evals_result_` | Per-round curves, for example `{"train": {"rmse": [...], "mse": [...]}, "validation": {...}}`. |
+| `auto_rounds_`, `learning_rate_`, `max_depth_` | How the round count, learning rate and depth were chosen ([Automatic defaults](defaults.md)). |
+| `resolved_training_policy_` | Leaf size, subsampling, leaf L2 and split noise the policy chose. |
+| `fit_timing_` | Seconds spent in input adaptation, native preparation, native training and in total. |
+| `diagnostics_per_round_` | One dict per round: gradient and Hessian norms, gradient variance, active rows and features, and `neutralization_effectiveness` when neutralization is active. |
+| `factor_exposure_diagnostics_` | Exposure transform, column means and standard deviations, and prediction exposure; `None` without neutralization. |
+| `feature_quantile_cut_methods_` | `"exact"` or `"sketch"` per feature. |
+| `feature_bundling_diagnostics_` | Feature bundling summary. |
