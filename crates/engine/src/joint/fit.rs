@@ -9,16 +9,48 @@ use alloygbm_core::{
     BinnedMatrix, Device, DroMetadataPayload, FactorExposureMatrix, GradientPair, LeafValue,
     ModelMetadata, TrainParams, TreeGrowth,
 };
+use rayon::prelude::*;
 
-use crate::{TrainedModel, TrainedStump, encode_tree_node_id};
+use crate::profiling::{RoundProfile, Stage as ProfileStage};
+use crate::{TrainedModel, TrainedStump, apply_scaled_prediction_buffer, encode_tree_node_id};
 
 use super::TREE_NODE_STRIDE;
 use super::build_round::{build_joint_round_inner, build_joint_round_leafwise};
 use super::helpers::{
     effective_dro_config, effective_neutralization_config, select_joint_row_indices_for_round,
-    walk_tree_into_predictions,
+    walk_tree_into_predictions, walk_tree_into_predictions_and_accumulator,
 };
 use super::types::{JointMorphContext, JointObjective, JointTrainingSummary, JointWarmStartState};
+
+pub(super) fn compute_joint_gradients(
+    predictions: &[Vec<f32>],
+    effective_targets: &[&[f32]],
+    per_output_objective: &[JointObjective],
+    group_id: Option<&[u32]>,
+) -> Result<Vec<Vec<GradientPair>>, String> {
+    let n_outputs = predictions.len();
+    if effective_targets.len() != n_outputs {
+        return Err(format!(
+            "effective_targets length {} != n_outputs {n_outputs}",
+            effective_targets.len()
+        ));
+    }
+    if per_output_objective.len() != n_outputs {
+        return Err(format!(
+            "per_output_objective length {} != n_outputs {n_outputs}",
+            per_output_objective.len()
+        ));
+    }
+
+    (0..n_outputs)
+        .into_par_iter()
+        .map(|k| {
+            per_output_objective[k]
+                .compute_gradients(&predictions[k], effective_targets[k], group_id)
+                .map_err(|err| format!("output {k}: {err}"))
+        })
+        .collect()
+}
 
 pub fn fit_joint_multi_output(
     params: &TrainParams,
@@ -40,6 +72,8 @@ pub fn fit_joint_multi_output(
         /*categorical_features=*/ &[],
         /*warm_start=*/ None,
         /*factor_exposures=*/ None,
+        /*raw_features=*/ None,
+        /*time_index=*/ None,
     )
 }
 
@@ -71,6 +105,42 @@ pub fn fit_joint_multi_output_with_warm_start(
         categorical_features,
         warm_start,
         factor_exposures,
+        /*raw_features=*/ None,
+        /*time_index=*/ None,
+    )
+}
+
+/// Same as [`fit_joint_multi_output_with_warm_start`] plus optional raw dense
+/// training features and era indices (`time_index`) for
+/// `NeutralizationKind::ExposurePenalty`.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_joint_multi_output_with_context(
+    params: &TrainParams,
+    feature_count: usize,
+    binned_matrix: &BinnedMatrix,
+    targets_per_output: &[Vec<f32>],
+    group_id: Option<&[u32]>,
+    per_output_objective: &[JointObjective],
+    n_estimators: usize,
+    categorical_features: &[crate::CategoricalFeatureInfo],
+    warm_start: Option<JointWarmStartState>,
+    factor_exposures: Option<&FactorExposureMatrix>,
+    raw_features: Option<&[f32]>,
+    time_index: Option<&[i64]>,
+) -> Result<JointTrainingSummary, String> {
+    fit_joint_inner(
+        params,
+        feature_count,
+        binned_matrix,
+        targets_per_output,
+        group_id,
+        per_output_objective,
+        n_estimators,
+        categorical_features,
+        warm_start,
+        factor_exposures,
+        raw_features,
+        time_index,
     )
 }
 
@@ -101,6 +171,8 @@ pub fn fit_joint_multi_output_with_categorical(
         categorical_features,
         /*warm_start=*/ None,
         /*factor_exposures=*/ None,
+        /*raw_features=*/ None,
+        /*time_index=*/ None,
     )
 }
 
@@ -122,6 +194,8 @@ fn fit_joint_inner(
     categorical_features: &[crate::CategoricalFeatureInfo],
     warm_start: Option<JointWarmStartState>,
     factor_exposures: Option<&FactorExposureMatrix>,
+    raw_features: Option<&[f32]>,
+    time_index: Option<&[i64]>,
 ) -> Result<JointTrainingSummary, String> {
     let n_outputs = targets_per_output.len();
     if per_output_objective.len() != n_outputs {
@@ -141,6 +215,65 @@ fn fit_joint_inner(
     }
     if per_output_objective.iter().any(|o| o.requires_group()) && group_id.is_none() {
         return Err("at least one objective requires group_id".to_string());
+    }
+    if let Some(times) = time_index
+        && times.len() != n_rows
+    {
+        return Err(format!(
+            "time_index length {} != n_rows {n_rows}",
+            times.len()
+        ));
+    }
+    if let Some(cfg) = params.neutralization_config {
+        if !cfg.split_penalty.is_finite() || cfg.split_penalty < 0.0 {
+            return Err("factor_penalty must be finite and >= 0".to_string());
+        }
+        if !cfg.ridge_lambda.is_finite() || cfg.ridge_lambda < 0.0 {
+            return Err("factor_neutralization_lambda must be finite and >= 0".to_string());
+        }
+        if !matches!(
+            cfg.kind,
+            alloygbm_core::NeutralizationKind::SplitPenalty
+                | alloygbm_core::NeutralizationKind::ExposurePenalty
+        ) && cfg.split_penalty != 0.0
+        {
+            return Err(
+                "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'"
+                    .to_string(),
+            );
+        }
+        if cfg.kind == alloygbm_core::NeutralizationKind::ExposurePenalty
+            && let Some(exposures) = factor_exposures
+            && exposures.row_count != n_rows
+        {
+            return Err(format!(
+                "factor_exposures row_count {} != n_rows {n_rows}",
+                exposures.row_count
+            ));
+        }
+    }
+    if params.neutralization_per_era
+        && !params
+            .neutralization_config
+            .is_some_and(|cfg| cfg.kind == alloygbm_core::NeutralizationKind::ExposurePenalty)
+    {
+        return Err(
+            "neutralization_per_era is only valid with neutralization='exposure_penalty'"
+                .to_string(),
+        );
+    }
+    if params.neutralization_per_era && time_index.is_none() {
+        return Err(
+            "time_index is required when neutralization='exposure_penalty' and neutralization_per_era=True"
+                .to_string(),
+        );
+    }
+    if let alloygbm_core::BoostingMode::Mvs { reg: Some(r) } = params.boosting_mode
+        && (!r.is_finite() || r < 0.0)
+    {
+        return Err(format!(
+            "boosting_mode='mvs' requires mvs_reg >= 0 and finite, got {r}"
+        ));
     }
 
     // v0.10.6: pre_target neutralization — residualize each per-output target
@@ -165,10 +298,14 @@ fn fit_joint_inner(
                 let projector = crate::FactorProjector::new(exposures, None, cfg.ridge_lambda)
                     .map_err(|err| format!("pre_target projector: {err:?}"))?;
                 let mut projected: Vec<Vec<f32>> = Vec::with_capacity(n_outputs);
+                let mut projection_scratch: Vec<f32> = Vec::with_capacity(n_rows);
                 for tg in targets_per_output {
                     let mut owned = tg.clone();
                     projector
-                        .residualize_values_in_place(&mut owned)
+                        .residualize_values_in_place_with_scratch(
+                            &mut owned,
+                            &mut projection_scratch,
+                        )
                         .map_err(|err| format!("pre_target residualize: {err:?}"))?;
                     projected.push(owned);
                 }
@@ -268,12 +405,19 @@ fn fit_joint_inner(
             max_drop,
             normalize_type,
             sample_type,
-        } => Some((drop_rate, max_drop, normalize_type, sample_type)),
+            skip_drop,
+        } => Some((drop_rate, max_drop, normalize_type, sample_type, skip_drop)),
         _ => None,
     };
     let mut dart_state = crate::DartState::default();
     let mut dart_round_start_offsets: Vec<usize> = Vec::new();
     let mut dart_round_counts: Vec<usize> = Vec::new();
+    let mut dart_contribution: Option<Vec<Vec<f32>>> = dart_params.is_some().then(|| {
+        predictions
+            .iter()
+            .map(|output_predictions| vec![0.0; output_predictions.len()])
+            .collect()
+    });
 
     // v0.10.3: warm-start — replay prior-stump contributions onto
     // `predictions` so the new round's gradients see the correct
@@ -283,7 +427,7 @@ fn fit_joint_inner(
         // PR #36 review (C2): validate that every prior stump's
         // `feature_index` is `< feature_count` BEFORE replay. Without
         // this check `walk_tree_into_predictions` indexes
-        // `binned_matrix.bins[row * feature_count + feature]` which
+        // the row-major bin offset, which
         // panics across the PyO3 boundary if the prior fit was trained
         // on more features than the current one. Surface a clean
         // validation error instead.
@@ -402,8 +546,29 @@ fn fit_joint_inner(
             }
             _ => None,
         };
+    let cat_skip_cols: Vec<usize> = categorical_features
+        .iter()
+        .map(|c| c.feature_index)
+        .collect();
+    let exposure_neutralizer = crate::build_spectral_exposure_neutralizer_from_parts(
+        params,
+        n_rows,
+        feature_count,
+        raw_features,
+        factor_exposures,
+        None,
+        time_index,
+        &cat_skip_cols,
+    )
+    .map_err(|err| format!("exposure_penalty neutralizer: {err}"))?;
+
+    // The joint loop uses the same process-sequential profiler as the
+    // single-output trainer. Snapshotting remains outside the timed regions
+    // and is skipped entirely when profiling is disabled.
+    let mut profile = RoundProfile::new();
 
     for round in 0..n_estimators {
+        profile.note_round();
         // v0.10.3 warm-start: when continuing from a prior fit, all
         // per-round seeds, dropout indices, and `node_id` encodings
         // mix `global_round = round + initial_rounds` so a warm-resumed
@@ -417,7 +582,15 @@ fn fit_joint_inner(
         // fits on residuals of the dropped-out ensemble (mirrors the
         // single-output DART flow at crates/engine/src/lib.rs:4895).
         let dropped_tree_ids: Vec<usize> =
-            if let Some((drop_rate, max_drop, _normalize_type, sample_type)) = dart_params {
+            if let Some((drop_rate, max_drop, _normalize_type, sample_type, skip_drop)) =
+                dart_params
+            {
+                let contribution = dart_contribution.as_mut().ok_or_else(|| {
+                    "joint DART contribution buffer was not initialized".to_string()
+                })?;
+                for output_contribution in contribution.iter_mut() {
+                    output_contribution.fill(0.0);
+                }
                 if dart_state.tree_weights.is_empty() {
                     Vec::new()
                 } else {
@@ -429,22 +602,25 @@ fn fit_joint_inner(
                         &dart_state.tree_weights,
                         params.seed,
                         global_round,
+                        skip_drop,
                     );
                     for &tree_id in &drops {
                         let w_old = dart_state.tree_weights[tree_id];
                         let start = dart_round_start_offsets[tree_id];
                         let count = dart_round_counts[tree_id];
                         if count > 0 {
-                            walk_tree_into_predictions(
+                            walk_tree_into_predictions_and_accumulator(
                                 &all_stumps[start..start + count],
                                 binned_matrix,
                                 feature_count,
                                 n_rows,
                                 n_outputs,
                                 &mut predictions,
+                                contribution,
                                 -1.0,
                                 w_old,
-                            );
+                            )
+                            .map_err(|err| format!("joint DART aggregate subtraction: {err}"))?;
                         }
                     }
                     drops
@@ -453,26 +629,36 @@ fn fit_joint_inner(
                 Vec::new()
             };
 
-        // Compute per-output gradients on current predictions.
-        let mut grads_per_output: Vec<Vec<GradientPair>> = Vec::with_capacity(n_outputs);
-        for k in 0..n_outputs {
-            let g = per_output_objective[k].compute_gradients(
-                &predictions[k],
-                effective_targets[k],
+        // Compute per-output gradients on current predictions. Each output's
+        // buffer is independent, so parallelize across K.
+        let mut grads_per_output = profile.time(ProfileStage::Gradients, || {
+            compute_joint_gradients(
+                &predictions,
+                &effective_targets,
+                per_output_objective,
                 group_id,
-            )?;
-            grads_per_output.push(g);
-        }
+            )
+        })?;
 
         // v0.10.6: per_round_gradient — project each per-output gradient
         // buffer through the factor projector. Applied BEFORE row sampling
         // so the joint GOSS scorer (which mutates `grads_per_output`) and
         // the histogram builder both see projected residuals.
         if let Some(projector) = &gradient_projector {
+            let mut projection_scratch: Vec<f32> = Vec::with_capacity(n_rows);
             for buf in grads_per_output.iter_mut() {
                 projector
-                    .project_gradient_pairs_in_place(buf)
+                    .project_gradient_pairs_in_place_with_scratch(buf, &mut projection_scratch)
                     .map_err(|err| format!("per_round_gradient projection: {err:?}"))?;
+            }
+        }
+        if let Some(neutralizer) = &exposure_neutralizer {
+            for (k, buf) in grads_per_output.iter_mut().enumerate() {
+                neutralizer
+                    .apply_in_place(&predictions[k], buf, learning_rate)
+                    .map_err(|err| {
+                        format!("exposure_penalty neutralization (output {k}): {err}")
+                    })?;
             }
         }
 
@@ -512,42 +698,45 @@ fn fit_joint_inner(
         // matching LightGBM's `bagging_fraction` semantics where every
         // row's predictions are updated each round, but the tree itself
         // is fit on the sampled subset.
-        let sampled_rows_opt: Option<Vec<u32>> = if let Some(rows) =
-            select_joint_row_indices_for_round(
+        let sampled_rows_opt: Option<Vec<u32>> = profile.time(ProfileStage::RowSampling, || {
+            if let Some(rows) = select_joint_row_indices_for_round(
                 params.boosting_mode,
                 n_rows,
+                params.row_subsample,
                 params.seed,
                 global_round as u64,
                 &mut grads_per_output,
             ) {
-            Some(rows)
-        } else if params.row_subsample < 1.0 {
-            let mut rng_state: u64 = params.seed.wrapping_mul(0x9E3779B97F4A7C15)
-                ^ ((global_round as u64).wrapping_mul(0xBF58476D1CE4E5B9));
-            if rng_state == 0 {
-                rng_state = 0xDEADBEEFCAFEBABE;
-            }
-            let rate = params.row_subsample;
-            let mut sampled: Vec<u32> = Vec::with_capacity(n_rows / 2 + 1);
-            for row in 0..n_rows {
-                rng_state ^= rng_state << 13;
-                rng_state ^= rng_state >> 7;
-                rng_state ^= rng_state << 17;
-                let u01 = ((rng_state >> 11) & ((1u64 << 24) - 1)) as f32 / ((1u64 << 24) as f32);
-                if u01 < rate {
-                    sampled.push(row as u32);
+                Some(rows)
+            } else if params.row_subsample < 1.0 {
+                let mut rng_state: u64 = params.seed.wrapping_mul(0x9E3779B97F4A7C15)
+                    ^ ((global_round as u64).wrapping_mul(0xBF58476D1CE4E5B9));
+                if rng_state == 0 {
+                    rng_state = 0xDEADBEEFCAFEBABE;
                 }
-            }
-            // Edge case: nothing sampled. Fall back to all-rows for this
-            // round so the trainer doesn't produce a degenerate empty tree.
-            if sampled.is_empty() {
-                None
+                let rate = params.row_subsample;
+                let mut sampled: Vec<u32> = Vec::with_capacity(n_rows / 2 + 1);
+                for row in 0..n_rows {
+                    rng_state ^= rng_state << 13;
+                    rng_state ^= rng_state >> 7;
+                    rng_state ^= rng_state << 17;
+                    let u01 =
+                        ((rng_state >> 11) & ((1u64 << 24) - 1)) as f32 / ((1u64 << 24) as f32);
+                    if u01 < rate {
+                        sampled.push(row as u32);
+                    }
+                }
+                // Edge case: nothing sampled. Fall back to all-rows for this
+                // round so the trainer doesn't produce a degenerate empty tree.
+                if sampled.is_empty() {
+                    None
+                } else {
+                    Some(sampled)
+                }
             } else {
-                Some(sampled)
+                None
             }
-        } else {
-            None
-        };
+        });
         // Gradients pass through unchanged; the trainer indexes them by
         // row id from the (potentially filtered) row_indices list.
         let active_grads: &[Vec<GradientPair>] = grads_per_output.as_slice();
@@ -555,47 +744,52 @@ fn fit_joint_inner(
         // Build one shared tree. Dispatch on tree_growth: leaf-wise uses
         // the priority-queue best-first builder gated by `max_leaves`;
         // level-wise uses the BFS depth-bounded builder.
-        let mut round_result = if params.tree_growth == TreeGrowth::Leaf {
-            let max_leaves = params.max_leaves.ok_or_else(|| {
-                "tree_growth='leaf' requires max_leaves to be set on the joint trainer".to_string()
-            })?;
-            build_joint_round_leafwise(
-                params,
-                binned_matrix,
-                active_grads,
-                n_outputs,
-                max_leaves,
-                categorical_features,
-                global_round,
-                sampled_rows_opt.as_deref(),
-                morph_ctx.as_ref(),
-                factor_exposures,
-            )?
-        } else {
-            build_joint_round_inner(
-                params,
-                binned_matrix,
-                active_grads,
-                n_outputs,
-                categorical_features,
-                global_round,
-                sampled_rows_opt.as_deref(),
-                morph_ctx.as_ref(),
-                factor_exposures,
-            )?
-        };
+        let mut round_result = profile.time(ProfileStage::TreeBuild, || {
+            if params.tree_growth == TreeGrowth::Leaf {
+                let max_leaves = params.max_leaves.ok_or_else(|| {
+                    "tree_growth='leaf' requires max_leaves to be set on the joint trainer"
+                        .to_string()
+                })?;
+                build_joint_round_leafwise(
+                    params,
+                    binned_matrix,
+                    active_grads,
+                    n_outputs,
+                    max_leaves,
+                    categorical_features,
+                    global_round,
+                    sampled_rows_opt.as_deref(),
+                    morph_ctx.as_ref(),
+                    factor_exposures,
+                )
+            } else {
+                build_joint_round_inner(
+                    params,
+                    binned_matrix,
+                    active_grads,
+                    n_outputs,
+                    categorical_features,
+                    global_round,
+                    sampled_rows_opt.as_deref(),
+                    morph_ctx.as_ref(),
+                    factor_exposures,
+                )
+            }
+        })?;
         if round_result.stumps.is_empty() {
             break;
         }
 
-        crate::refine_joint_quantile_leaves(
-            &mut round_result.stumps,
-            binned_matrix,
-            &predictions,
-            &effective_targets,
-            per_output_objective,
-        )
-        .map_err(|e| e.to_string())?;
+        if !crate::has_active_exposure_penalty(params) {
+            crate::refine_joint_quantile_leaves(
+                &mut round_result.stumps,
+                binned_matrix,
+                &predictions,
+                &effective_targets,
+                per_output_objective,
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
         rounds_completed += 1;
 
@@ -605,43 +799,22 @@ fn fit_joint_inner(
         // values directly without re-applying `learning_rate`.
         //
         // Standard scale: `learning_rate` (unchanged from v0.10.0).
-        // Morph scale: `morph_lr * leaf_shrink * depth_penalty` where
-        //   morph_lr = MorphState::lr_for_iter(round)
-        //   leaf_shrink = max(0, 1 - morph_rate * round/total)
-        //   depth_penalty = depth_penalty_base ^ (depth/3), depth derived from
-        //     local_node_id via `(id+1).ilog2()`.
+        // Morph scale uses MorphState::leaf_scale_for_depth, matching the
+        // scalar tree builder and quantile leaf-refinement path.
         // Depth-penalty applies per-stump because non-root leaves have larger
         // depth than root leaves.
         let standard_scale_active =
             morph_state.is_none() && (learning_rate - 1.0).abs() > f32::EPSILON;
         let morph_active = morph_state.is_some();
         if standard_scale_active || morph_active {
-            // Pre-compute morph scalars that are stump-independent.
-            let (morph_lr, leaf_shrink) = if let Some(ms) = morph_state.as_ref() {
-                let lr = ms.lr_for_iter(global_round);
-                let t = global_round as f32;
-                let total_t = total_iterations_u32.max(1) as f32;
-                let shrink = (1.0 - ms.config.morph_rate * (t / total_t)).max(0.0);
-                (lr, shrink)
-            } else {
-                (learning_rate, 1.0_f32)
-            };
-            let depth_penalty_base = morph_state
-                .as_ref()
-                .map(|ms| ms.config.depth_penalty_base)
-                .unwrap_or(1.0);
             for stump in round_result.stumps.iter_mut() {
                 // local_node_id is the pre-encode id (re-encode happens
                 // later). depth = floor(log2(id + 1)).
                 let local_id = stump.split.node_id;
                 let depth = (local_id + 1).ilog2();
-                let depth_penalty = if morph_active {
-                    depth_penalty_base.powf(depth as f32 / 3.0)
-                } else {
-                    1.0
-                };
-                let scale = if morph_active {
-                    morph_lr * leaf_shrink * depth_penalty
+                let scale = if let Some(ms) = morph_state.as_ref() {
+                    ms.leaf_scale_for_depth(global_round, total_iterations_u32, depth)
+                        .total
                 } else {
                     learning_rate
                 };
@@ -677,16 +850,18 @@ fn fit_joint_inner(
         // `round_result.stumps` are still pre-encode at this point
         // (local node IDs); the helper extracts local IDs via
         // `node_id % TREE_NODE_STRIDE` which works under both encodings.
-        walk_tree_into_predictions(
-            &round_result.stumps,
-            binned_matrix,
-            feature_count,
-            n_rows,
-            n_outputs,
-            &mut predictions,
-            1.0,
-            1.0,
-        );
+        profile.time(ProfileStage::PredictionUpdate, || {
+            walk_tree_into_predictions(
+                &round_result.stumps,
+                binned_matrix,
+                feature_count,
+                n_rows,
+                n_outputs,
+                &mut predictions,
+                1.0,
+                1.0,
+            );
+        });
 
         // Re-encode node_id to be globally unique across rounds (joint
         // trainer outputs one tree per round; local_node_id stays the
@@ -708,7 +883,7 @@ fn fit_joint_inner(
         // down to `new_w = 1 / (K + 1)`, and re-add each dropped tree
         // at its rescaled weight. Mirrors the single-output DART
         // finalize block in crates/engine/src/lib.rs:5118.
-        if let Some((_, _, normalize_type, _)) = dart_params {
+        if let Some((_, _, normalize_type, _, _)) = dart_params {
             let k = dropped_tree_ids.len() as f32;
             let new_w = 1.0 / (k + 1.0);
             let drop_factor = match normalize_type {
@@ -730,25 +905,20 @@ fn fit_joint_inner(
                     delta_scale,
                 );
             }
-            // 2. Re-add each dropped tree at its post-normalize weight
-            //    `w_new = w_old * drop_factor`.
-            for &tree_id in &dropped_tree_ids {
-                let w_old = dart_state.tree_weights[tree_id];
-                let w_new = w_old * drop_factor;
-                let start = dart_round_start_offsets[tree_id];
-                let count = dart_round_counts[tree_id];
-                if count > 0 {
-                    walk_tree_into_predictions(
-                        &all_stumps[start..start + count],
-                        binned_matrix,
-                        feature_count,
-                        n_rows,
-                        n_outputs,
-                        &mut predictions,
-                        1.0,
-                        w_new,
-                    );
-                }
+            // 2. Re-add all dropped trees at their shared post-normalize
+            // factor. The contribution buffer was built in dropout order.
+            let contribution = dart_contribution
+                .as_ref()
+                .ok_or_else(|| "joint DART contribution buffer was not initialized".to_string())?;
+            for (output_predictions, output_contribution) in
+                predictions.iter_mut().zip(contribution)
+            {
+                apply_scaled_prediction_buffer(
+                    output_predictions,
+                    output_contribution,
+                    drop_factor,
+                )
+                .map_err(|err| format!("joint DART aggregate finalization: {err}"))?;
             }
             // 3. Push placeholder weight for the new tree, then run
             //    `apply_normalization` which rescales dropped trees in
@@ -763,6 +933,11 @@ fn fit_joint_inner(
             );
         }
     }
+
+    // Freeze loop timing before DART stamping, metadata assembly, or model
+    // construction so finalization is excluded from `loop_wall_ns`.
+    let profile_snapshot =
+        profile.snapshot_if_enabled(n_rows, feature_count, rayon::current_num_threads());
 
     // v0.10.3 joint DART: stamp the per-tree `tree_weight` onto every
     // stump in that tree so the artifact's `DartTreeWeights` section
@@ -805,14 +980,21 @@ fn fit_joint_inner(
         morph_metadata,
         dro_metadata: effective_dro_config(params).map(|cfg| DroMetadataPayload { config: *cfg }),
         feature_baseline: None,
-        neutralization_metadata: effective_neutralization_config(params)
-            .map(|cfg| alloygbm_core::NeutralizationMetadataPayload { config: *cfg }),
+        neutralization_metadata: effective_neutralization_config(params).map(|cfg| {
+            let exposure = cfg.kind == alloygbm_core::NeutralizationKind::ExposurePenalty;
+            alloygbm_core::NeutralizationMetadataPayload {
+                config: *cfg,
+                per_era: exposure && params.neutralization_per_era,
+                feature_only: exposure && factor_exposures.is_none(),
+            }
+        }),
     };
 
     // v0.10.3 warm-start: report TOTAL rounds completed (prior + new)
     // so a downstream consumer can decode "total tree count" from a
     // single integer.
     let total_rounds_completed = initial_rounds + rounds_completed;
+    profile.report(profile_snapshot.as_ref());
 
     Ok(JointTrainingSummary {
         baselines,

@@ -2,16 +2,33 @@
 
 from __future__ import annotations
 
+from .._fit_budget import fit_budget, native_budget_kwargs
+from ..callbacks import (
+    PHASE_AUTO_ROUNDS_HOLDOUT,
+    PHASE_AUTO_ROUNDS_REFIT,
+    callback_phase,
+    callback_raised,
+    fit_callbacks,
+    native_callback_kwargs,
+    validate_callbacks,
+)
+
+import contextlib
 import math
 import time
+import warnings
+from numbers import Integral
 
-from ._validation import _ValidationMixin
+import numpy as np
+
+from .._sklearn_compat import _RegressorMixin, _check_is_fitted
+from ._validation import _ValidationMixin, _resolved_training_policy_to_dict
 from ._quantization import _QuantizationMixin
 from ._shap import _ShapMixin
 from ._persistence import _PersistenceMixin
-from . import _base
+from . import _auto_rounds, _base
 from ._base import (
-    _GBMRegressorBase,
+    _GBMEstimatorBase,
     _MAX_CONTINUOUS_QUANTIZED_BIN,
     _max_data_bin_for_max_bins,
     _MIN_CONTINUOUS_QUANTIZED_BINS,
@@ -24,17 +41,319 @@ from ._base import (
 )
 
 
-class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _PersistenceMixin, _GBMRegressorBase):
-    """Gradient Boosted Decision Tree regressor with sklearn-compatible API."""
+def _validate_random_strength(value: object) -> float | None:
+    message = "random_strength must be None or a finite float >= 0"
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(message)
+    try:
+        strength = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(strength) or strength < 0.0:
+        raise ValueError(message)
+    return strength
 
-    def __init__(
+
+_MULTICLASS_STRATEGIES = ("auto", "per_class_trees", "vector_leaves")
+
+
+_MULTICLASS_HESSIANS = ("diagonal", "full", "abs_residual")
+
+
+def _validate_multiclass_hessian(value: object) -> str:
+    if not isinstance(value, str) or value not in _MULTICLASS_HESSIANS:
+        raise ValueError(
+            "multiclass_hessian must be 'diagonal', 'full' or 'abs_residual'"
+        )
+    return value
+
+
+# Where ``multiclass_strategy="auto"`` switches to vector leaves. Set from a
+# learning-curve sweep at default settings (500 to 20k training rows, 14
+# multiclass datasets): the number of classes decided it, not rows or
+# features. With 10+ classes vector leaves won at 1k rows and up (mnist -13 to
+# -17% log loss, krkopt -1 to -3%, volkert -1 to -3%); with 3 to 7 classes
+# they mostly lost (waveform +5%, nursery +3 to +6%, okcupid +1 to +2%).
+# Below 1k rows they lost even with many classes (led24 +3%, and collins,
+# soybean and micro-mass in the PMLB suite).
+_AUTO_VECTOR_MIN_CLASSES = 10
+_AUTO_VECTOR_MIN_ROWS = 1000
+
+
+def _prefers_vector_leaves(rows: int, features: int, classes: int) -> bool:
+    """Whether ``multiclass_strategy="auto"`` picks vector leaves."""
+    del features  # did not separate wins from losses in the sweep
+    return classes >= _AUTO_VECTOR_MIN_CLASSES and rows >= _AUTO_VECTOR_MIN_ROWS
+
+
+_MULTICLASS_SKETCHES = ("none", "top_outputs", "random_sampling", "random_projection")
+
+
+def _validate_multiclass_sketch(value: object) -> str:
+    if not isinstance(value, str) or value not in _MULTICLASS_SKETCHES:
+        raise ValueError(
+            "multiclass_sketch must be 'none', 'top_outputs', 'random_sampling' "
+            "or 'random_projection'"
+        )
+    return value
+
+
+# ``max_depth="auto"``: depth 4 for regression objectives under the auto
+# training policy (docs/benchmarks/regression_defaults_v1.md), the long-
+# standing 6 everywhere else.
+AUTO_MAX_DEPTH = "auto"
+AUTO_MAX_DEPTH_REGRESSION = 4
+DEFAULT_MAX_DEPTH = 6
+_REGRESSION_FAMILY_OBJECTIVES = frozenset(
+    {"squared_error", "poisson", "gamma", "tweedie", "quantile", "custom"}
+)
+
+
+def _validate_max_depth(value: object) -> int | str:
+    """``"auto"`` or a positive integer."""
+    if value == AUTO_MAX_DEPTH:
+        return AUTO_MAX_DEPTH
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError('max_depth must be "auto" or an integer greater than 0')
+    if int(value) <= 0:
+        raise ValueError("max_depth must be greater than 0")
+    return int(value)
+
+
+def _validate_categorical_encoding_folds(value: object) -> int:
+    """Folds for out-of-fold categorical target encoding (0 = in-sample)."""
+    message = "categorical_encoding_folds must be 0 (in-sample encoding) or an integer >= 2"
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(message)
+    folds = int(value)
+    if folds == 1 or folds < 0:
+        raise ValueError(message)
+    return folds
+
+
+def _validate_multiclass_sketch_dim(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
+        raise ValueError("multiclass_sketch_dim must be an integer >= 1")
+    return int(value)
+
+
+def _validate_multiclass_strategy(value: object) -> str:
+    if not isinstance(value, str) or value not in _MULTICLASS_STRATEGIES:
+        raise ValueError(
+            "multiclass_strategy must be 'auto', 'per_class_trees' or 'vector_leaves'"
+        )
+    return value
+
+
+_GLM_HESSIANS = ("exact", "bounded")
+_GRN_FORMS = ("per_leaf", "per_row")
+
+
+def _validate_glm_hessian(value: object) -> str:
+    if value not in _GLM_HESSIANS:
+        raise ValueError(f"glm_hessian must be one of {_GLM_HESSIANS}, got {value!r}")
+    return str(value)
+
+
+def _validate_grn_strength(value: object) -> float:
+    message = "grn_strength must be a finite float >= 0"
+    if isinstance(value, bool):
+        raise ValueError(message)
+    try:
+        strength = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(strength) or strength < 0.0:
+        raise ValueError(message)
+    return strength
+
+
+def _validate_mvs_reg(value: object) -> float | None:
+    if value is None:
+        return None
+    message = "mvs_reg must be None or a finite float >= 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        reg = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(reg) or reg < 0.0:
+        raise ValueError(message)
+    return reg
+
+
+def _validate_grn_form(value: object) -> str:
+    if value not in _GRN_FORMS:
+        raise ValueError(f"grn_form must be one of {_GRN_FORMS}, got {value!r}")
+    return str(value)
+
+
+def _validate_quantized_grad(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"quantized_grad must be a bool, got {value!r}")
+    return value
+
+
+_VALID_NEUTRALIZATION_MODES = (
+    "none",
+    "pre_target",
+    "per_round_gradient",
+    "split_penalty",
+    "exposure_penalty",
+)
+
+
+def _validate_neutralization(value: object) -> str:
+    nz = str(value)
+    if nz not in _VALID_NEUTRALIZATION_MODES:
+        raise ValueError(
+            "neutralization must be 'none', 'pre_target', "
+            "'per_round_gradient', 'split_penalty', or 'exposure_penalty'"
+        )
+    return nz
+
+
+def _validate_factor_penalty(value: object) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("factor_penalty must be finite and >= 0, not bool")
+    fp = float(value)  # type: ignore[arg-type]
+    if not math.isfinite(fp) or fp < 0.0:
+        raise ValueError("factor_penalty must be finite and >= 0")
+    return fp
+
+
+def _validate_neutralization_per_era(value: object) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"neutralization_per_era must be a bool, got {value!r}")
+    return bool(value)
+
+
+def _validate_quantized_grad_bits(value: object) -> int:
+    message = "quantized_grad_bits must be an int in [2, 8]"
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise ValueError(message)
+    bits = int(value)
+    if not 2 <= bits <= 8:
+        raise ValueError(message)
+    return bits
+
+
+_ERA_SPLIT_MODES = ("none", "mean", "boltzmann", "directional", "directional_gain")
+
+
+def _validate_era_split_mode(value: object) -> str:
+    if not isinstance(value, str) or value not in _ERA_SPLIT_MODES:
+        raise ValueError(
+            f"era_split_mode must be one of {_ERA_SPLIT_MODES}, got {value!r}"
+        )
+    return value
+
+
+def _validate_era_split_buckets(value: object) -> int:
+    message = "era_split_buckets must be an integer in [1, 256]"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise ValueError(message)
+    buckets = int(value)
+    if not 1 <= buckets <= 256:
+        raise ValueError(message)
+    return buckets
+
+
+def _validate_era_split_min_eras(value: object) -> int:
+    message = "era_split_min_eras must be an integer >= 1"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise ValueError(message)
+    min_eras = int(value)
+    if min_eras < 1:
+        raise ValueError(message)
+    return min_eras
+
+
+def _validate_era_split_beta(value: object) -> float:
+    message = "era_split_beta must be a finite float"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        beta = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(beta):
+        raise ValueError(message)
+    return beta
+
+
+def _validate_era_split_directional_power(value: object) -> float:
+    message = "era_split_directional_power must be a finite float > 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        power = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(power) or power <= 0.0:
+        raise ValueError(message)
+    return power
+
+
+def _validate_n_jobs(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise ValueError("n_jobs must be None, -1, or a positive integer")
+    normalized = int(value)
+    if normalized == -1 or normalized > 0:
+        return normalized
+    raise ValueError("n_jobs must be None, -1, or a positive integer")
+
+
+def _validate_pl_split_candidates(value: object) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise ValueError(
+            "pl_split_candidates must be an integer between 0 and 4294967295"
+        )
+    normalized = int(value)
+    if normalized < 0 or normalized > 0xFFFF_FFFF:
+        raise ValueError(
+            "pl_split_candidates must be an integer between 0 and 4294967295"
+        )
+    return normalized
+
+
+def _validate_tail_bin_fraction(value: object) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("tail_bin_fraction must be a finite float in [0.0, 0.5]")
+    try:
+        normalized = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "tail_bin_fraction must be a finite float in [0.0, 0.5]"
+        ) from exc
+    if not math.isfinite(normalized) or not (0.0 <= normalized <= 0.5):
+        raise ValueError("tail_bin_fraction must be a finite float in [0.0, 0.5]")
+    return normalized
+
+
+class _GBMEstimatorCore(
+    _ValidationMixin,
+    _QuantizationMixin,
+    _ShapMixin,
+    _PersistenceMixin,
+    _GBMEstimatorBase,
+):
+    """Shared implementation for AlloyGBM's single-output estimators."""
+
+    def _initialize_validation_probe(
         self,
         *,
-        learning_rate: float = 0.1,
-        max_depth: int = 6,
-        n_estimators: int = 6,
+        learning_rate: float | str = "auto",
+        max_depth: int | str = "auto",
+        n_estimators: int | str = "auto",
         row_subsample: float = 1.0,
         col_subsample: float = 1.0,
+        colsample_bynode: float = 1.0,
         early_stopping_rounds: int | None = None,
         min_validation_improvement: float = 0.0,
         min_data_in_leaf: int = 1,
@@ -44,8 +363,11 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         min_split_gain: float = 0.0,
         seed: int = 0,
         deterministic: bool = True,
-        continuous_binning_strategy: str = "linear",
+        continuous_binning_strategy: str = "quantile",
         continuous_binning_max_bins: int = 256,
+        quantile_sketch_max_rows: int | None = None,
+        tail_bin_fraction: float = 0.0,
+        feature_bundling: str = "off",
         categorical_feature_index: int | None = None,
         categorical_feature_indices: list[int] | None = None,
         training_policy: str = "auto",
@@ -65,38 +387,60 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         morph_rate: float = 0.1,
         evolution_pressure: float = 0.2,
         morph_warmup_iters: int = 5,
-        info_score_weight: float = 0.3,
+        info_score_weight: float = 0.1,
         depth_penalty_base: float = 0.9,
         balance_penalty: bool = True,
         lr_schedule: str = "constant",
         lr_warmup_frac: float = 0.1,
         leaf_model: str = "constant",
+        pl_split_candidates: int = 0,
         leaf_solver: str = "standard",
         dro_radius: float = 0.05,
         dro_metric: str = "wasserstein",
         neutralization: str = "none",
         factor_neutralization_lambda: float = 1e-6,
         factor_penalty: float = 0.0,
+        neutralization_per_era: bool = False,
+        factor_exposure_transform: str = "none",
         boosting_mode: str = "standard",
         goss_top_rate: float = 0.2,
         goss_other_rate: float = 0.1,
         dart_drop_rate: float = 0.1,
-        dart_max_drop: int = 50,
+        dart_max_drop: int = 5,
         dart_normalize_type: str = "tree",
         dart_sample_type: str = "uniform",
+        dart_skip_drop: float = 0.5,
+        mvs_reg: float | None = None,
         tweedie_variance_power: float = 1.5,
+        poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
+        n_jobs: int | None = None,
+        random_strength: float | None = None,
+        multiclass_strategy: str = "auto",
+        multiclass_hessian: str = "diagonal",
+        glm_hessian: str = "exact",
+        grn_strength: float = 0.0,
+        grn_form: str = "per_leaf",
+        quantized_grad: bool = False,
+        quantized_grad_bits: int = 4,
+        multiclass_sketch: str = "none",
+        multiclass_sketch_dim: int = 5,
+        era_split_mode: str = "none",
+        era_split_buckets: int = 64,
+        era_split_min_eras: int = 2,
+        era_split_beta: float = 0.0,
+        era_split_directional_power: float = 1.0,
+        categorical_encoding_folds: int = 5,
     ) -> None:
-        if not (0.0 < learning_rate <= 1.0):
-            raise ValueError("learning_rate must be in (0.0, 1.0]")
-        if max_depth <= 0:
-            raise ValueError("max_depth must be greater than 0")
-        if n_estimators <= 0:
-            raise ValueError("n_estimators must be greater than 0")
+        learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
+        max_depth = _validate_max_depth(max_depth)
+        n_estimators = _auto_rounds.validate_n_estimators(n_estimators)
         if not (0.0 < row_subsample <= 1.0):
             raise ValueError("row_subsample must be in (0.0, 1.0]")
         if not (0.0 < col_subsample <= 1.0):
             raise ValueError("col_subsample must be in (0.0, 1.0]")
+        if not (0.0 < colsample_bynode <= 1.0):
+            raise ValueError("colsample_bynode must be in (0.0, 1.0]")
         if early_stopping_rounds is not None and int(early_stopping_rounds) <= 0:
             raise ValueError("early_stopping_rounds must be greater than 0 when set")
         if min_validation_improvement < 0.0:
@@ -152,6 +496,16 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 "continuous_binning_max_bins must be in "
                 f"[{_MIN_CONTINUOUS_QUANTIZED_BINS}, {_MAX_CONTINUOUS_QUANTIZED_BIN + 1}]"
             )
+        sketch_max_rows = (
+            int(quantile_sketch_max_rows)
+            if quantile_sketch_max_rows is not None
+            else None
+        )
+        if sketch_max_rows is not None and sketch_max_rows <= 0:
+            raise ValueError("quantile_sketch_max_rows must be greater than 0 when set")
+        normalized_tail_bin_fraction = _validate_tail_bin_fraction(tail_bin_fraction)
+        if feature_bundling not in {"off", "exact"}:
+            raise ValueError("feature_bundling must be 'off' or 'exact'")
         if monotone_constraints is not None:
             if isinstance(monotone_constraints, dict):
                 for v in monotone_constraints.values():
@@ -232,9 +586,18 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     "tweedie_variance_power must satisfy 1 < p < 2 when objective='tweedie' "
                     f"(got {tweedie_variance_power!r})"
                 )
+        if (
+            not math.isfinite(float(poisson_max_delta_step))
+            or float(poisson_max_delta_step) < 0.0
+        ):
+            raise ValueError("poisson_max_delta_step must be finite and >= 0")
         _validate_quantile_alpha(quantile_alpha)
         if int(max_cat_threshold) < 0:
             raise ValueError("max_cat_threshold must be >= 0")
+        # "auto" delegates the split-criterion choice to AlloyGBM and today
+        # resolves to the standard criterion (i.e. same behaviour as
+        # "manual"); it may become adaptive in a future release. "manual" is
+        # the commitment to the standard criterion across upgrades.
         if training_mode not in ("auto", "manual", "morph"):
             raise ValueError(
                 f"training_mode must be 'auto', 'manual', or 'morph', got {training_mode!r}"
@@ -270,6 +633,9 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             raise ValueError(
                 f"leaf_model must be 'constant' or 'linear', got {leaf_model!r}"
             )
+        normalized_pl_split_candidates = _validate_pl_split_candidates(
+            pl_split_candidates
+        )
         if str(leaf_solver) not in ("standard", "dro"):
             raise ValueError(
                 f"leaf_solver must be 'standard' or 'dro', got {leaf_solver!r}"
@@ -284,28 +650,32 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             raise ValueError(
                 "leaf_solver='dro' requires leaf_model='constant'"
             )
-        if str(neutralization) not in (
-            "none",
-            "pre_target",
-            "per_round_gradient",
-            "split_penalty",
-        ):
-            raise ValueError(
-                "neutralization must be 'none', 'pre_target', "
-                "'per_round_gradient', or 'split_penalty'"
-            )
+        normalized_neutralization = _validate_neutralization(neutralization)
         if (
             not math.isfinite(float(factor_neutralization_lambda))
             or float(factor_neutralization_lambda) < 0.0
         ):
             raise ValueError("factor_neutralization_lambda must be finite and >= 0")
-        if not math.isfinite(float(factor_penalty)) or float(factor_penalty) < 0.0:
-            raise ValueError("factor_penalty must be finite and >= 0")
-        if str(neutralization) != "split_penalty" and float(factor_penalty) != 0.0:
+        normalized_factor_penalty = _validate_factor_penalty(factor_penalty)
+        normalized_neutralization_per_era = _validate_neutralization_per_era(
+            neutralization_per_era
+        )
+        if str(factor_exposure_transform) not in ("none", "center", "standardize"):
             raise ValueError(
-                "factor_penalty is only valid with neutralization='split_penalty'"
+                "factor_exposure_transform must be 'none', 'center', or 'standardize'"
             )
-        if str(neutralization) == "split_penalty" and str(leaf_model) == "linear":
+        if (
+            normalized_neutralization not in ("split_penalty", "exposure_penalty")
+            and normalized_factor_penalty != 0.0
+        ):
+            raise ValueError(
+                "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'"
+            )
+        if normalized_neutralization_per_era and normalized_neutralization != "exposure_penalty":
+            raise ValueError(
+                "neutralization_per_era is only valid with neutralization='exposure_penalty'"
+            )
+        if normalized_neutralization == "split_penalty" and str(leaf_model) == "linear":
             raise ValueError(
                 "neutralization='split_penalty' requires leaf_model='constant'"
             )
@@ -355,12 +725,19 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     "dart_sample_type in {'uniform', 'weighted'}, "
                     f"got {dart_sample_type!r}"
                 )
+            skip_drop_value = float(dart_skip_drop)
+            if not math.isfinite(skip_drop_value) or not 0.0 <= skip_drop_value <= 1.0:
+                raise ValueError(
+                    "dart_skip_drop must be a finite value in [0.0, 1.0], "
+                    f"got {dart_skip_drop!r}"
+                )
 
-        self.learning_rate = float(learning_rate)
-        self.max_depth = int(max_depth)
-        self.n_estimators = int(n_estimators)
+        self.learning_rate = learning_rate
+        self.max_depth = max_depth
+        self.n_estimators = n_estimators
         self.row_subsample = float(row_subsample)
         self.col_subsample = float(col_subsample)
+        self.colsample_bynode = float(colsample_bynode)
         self.early_stopping_rounds = (
             int(early_stopping_rounds)
             if early_stopping_rounds is not None
@@ -376,6 +753,9 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         self.deterministic = bool(deterministic)
         self.continuous_binning_strategy = str(continuous_binning_strategy)
         self.continuous_binning_max_bins = max_bins
+        self.quantile_sketch_max_rows = sketch_max_rows
+        self.tail_bin_fraction = normalized_tail_bin_fraction
+        self.feature_bundling = str(feature_bundling)
         self.categorical_feature_index = (
             int(categorical_feature_index)
             if categorical_feature_index is not None
@@ -417,12 +797,15 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         self.lr_schedule = str(lr_schedule)
         self.lr_warmup_frac = float(lr_warmup_frac)
         self.leaf_model = str(leaf_model)
+        self.pl_split_candidates = normalized_pl_split_candidates
         self.leaf_solver = str(leaf_solver)
         self.dro_radius = float(dro_radius)
         self.dro_metric = str(dro_metric)
-        self.neutralization = str(neutralization)
+        self.neutralization = normalized_neutralization
         self.factor_neutralization_lambda = float(factor_neutralization_lambda)
-        self.factor_penalty = float(factor_penalty)
+        self.factor_penalty = normalized_factor_penalty
+        self.neutralization_per_era = normalized_neutralization_per_era
+        self.factor_exposure_transform = str(factor_exposure_transform)
         # v0.8.0+: per-round boosting strategy.  Default "standard" is
         # byte-identical to v0.7.5 behaviour.  "goss" enables
         # gradient-based one-side sampling.  v0.9.0+: "dart" enables
@@ -434,11 +817,36 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         self.dart_max_drop = int(dart_max_drop)
         self.dart_normalize_type = str(dart_normalize_type)
         self.dart_sample_type = str(dart_sample_type)
+        self.dart_skip_drop = float(dart_skip_drop)
+        self.mvs_reg = _validate_mvs_reg(mvs_reg)
         self.tweedie_variance_power = float(tweedie_variance_power)
+        self.poisson_max_delta_step = float(poisson_max_delta_step)
         self.quantile_alpha = float(quantile_alpha)
+        self.n_jobs = _validate_n_jobs(n_jobs)
+        self.random_strength = _validate_random_strength(random_strength)
+        self.multiclass_strategy = _validate_multiclass_strategy(multiclass_strategy)
+        self.multiclass_hessian = _validate_multiclass_hessian(multiclass_hessian)
+        self.glm_hessian = _validate_glm_hessian(glm_hessian)
+        self.grn_strength = _validate_grn_strength(grn_strength)
+        self.grn_form = _validate_grn_form(grn_form)
+        self.quantized_grad = _validate_quantized_grad(quantized_grad)
+        self.quantized_grad_bits = _validate_quantized_grad_bits(quantized_grad_bits)
+        self.multiclass_sketch = _validate_multiclass_sketch(multiclass_sketch)
+        self.multiclass_sketch_dim = _validate_multiclass_sketch_dim(multiclass_sketch_dim)
+        self.era_split_mode = _validate_era_split_mode(era_split_mode)
+        self.era_split_buckets = _validate_era_split_buckets(era_split_buckets)
+        self.era_split_min_eras = _validate_era_split_min_eras(era_split_min_eras)
+        self.era_split_beta = _validate_era_split_beta(era_split_beta)
+        self.era_split_directional_power = _validate_era_split_directional_power(
+            era_split_directional_power
+        )
+        self.categorical_encoding_folds = _validate_categorical_encoding_folds(
+            categorical_encoding_folds
+        )
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
+        self._fit_neutralization_per_era: bool | None = None
         self._is_fitted = False
         self._artifact_bytes: bytes | None = None
         self._native_predictor_handle: object | None = None
@@ -450,23 +858,206 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         self._continuous_feature_sorted_values: list[list[float]] | None = None
         self._continuous_feature_quantile_cuts: list[list[float]] | None = None
         self._continuous_feature_linear_rank_flags: list[bool] | None = None
-        self.feature_names_in_: list[str] | None = None
         self._native_cat_mappings_: dict[int, dict[str, int]] | None = None
-        self.best_iteration_: int | None = None
-        self.best_score_: float | None = None
-        self.n_estimators_: int | None = None
-        self.evals_result_: dict[str, dict[str, list[float]]] | None = None
-        self.fit_timing_: dict[str, float] | None = None
-        self.diagnostics_per_round_: list[dict] | None = None
+        self._target_encoding_bins_: dict[int, dict] | None = None
+
+    def __init__(
+        self,
+        *,
+        learning_rate: float | str = "auto",
+        max_depth: int | str = "auto",
+        n_estimators: int | str = "auto",
+        row_subsample: float = 1.0,
+        col_subsample: float = 1.0,
+        colsample_bynode: float = 1.0,
+        early_stopping_rounds: int | None = None,
+        min_validation_improvement: float = 0.0,
+        min_data_in_leaf: int = 1,
+        lambda_l1: float = 0.0,
+        lambda_l2: float = 0.0,
+        min_child_hessian: float = 0.0,
+        min_split_gain: float = 0.0,
+        seed: int = 0,
+        deterministic: bool = True,
+        continuous_binning_strategy: str = "quantile",
+        continuous_binning_max_bins: int = 256,
+        quantile_sketch_max_rows: int | None = None,
+        tail_bin_fraction: float = 0.0,
+        feature_bundling: str = "off",
+        categorical_feature_index: int | None = None,
+        categorical_feature_indices: list[int] | None = None,
+        training_policy: str = "auto",
+        store_node_stats: bool = False,
+        categorical_smoothing: float = 20.0,
+        categorical_min_samples_leaf: int = 1,
+        categorical_time_aware: bool = False,
+        monotone_constraints: list[int] | dict[int, int] | None = None,
+        feature_weights: list[float] | dict[int, float] | None = None,
+        interaction_constraints: list[list[int]] | None = None,
+        max_leaves: int | None = None,
+        tree_growth: str = "level",
+        warm_start: bool = False,
+        objective: "str | None | object" = None,
+        max_cat_threshold: int = 0,
+        training_mode: str = "auto",
+        morph_rate: float = 0.1,
+        evolution_pressure: float = 0.2,
+        morph_warmup_iters: int = 5,
+        info_score_weight: float = 0.1,
+        depth_penalty_base: float = 0.9,
+        balance_penalty: bool = True,
+        lr_schedule: str = "constant",
+        lr_warmup_frac: float = 0.1,
+        leaf_model: str = "constant",
+        pl_split_candidates: int = 0,
+        leaf_solver: str = "standard",
+        dro_radius: float = 0.05,
+        dro_metric: str = "wasserstein",
+        neutralization: str = "none",
+        factor_neutralization_lambda: float = 1e-6,
+        factor_penalty: float = 0.0,
+        neutralization_per_era: bool = False,
+        factor_exposure_transform: str = "none",
+        boosting_mode: str = "standard",
+        goss_top_rate: float = 0.2,
+        goss_other_rate: float = 0.1,
+        dart_drop_rate: float = 0.1,
+        dart_max_drop: int = 5,
+        dart_normalize_type: str = "tree",
+        dart_sample_type: str = "uniform",
+        dart_skip_drop: float = 0.5,
+        mvs_reg: float | None = None,
+        tweedie_variance_power: float = 1.5,
+        poisson_max_delta_step: float = 0.7,
+        quantile_alpha: float = 0.5,
+        n_jobs: int | None = None,
+        random_strength: float | None = None,
+        multiclass_strategy: str = "auto",
+        multiclass_hessian: str = "diagonal",
+        glm_hessian: str = "exact",
+        grn_strength: float = 0.0,
+        grn_form: str = "per_leaf",
+        quantized_grad: bool = False,
+        quantized_grad_bits: int = 4,
+        multiclass_sketch: str = "none",
+        multiclass_sketch_dim: int = 5,
+        era_split_mode: str = "none",
+        era_split_buckets: int = 64,
+        era_split_min_eras: int = 2,
+        era_split_beta: float = 0.0,
+        era_split_directional_power: float = 1.0,
+        categorical_encoding_folds: int = 5,
+    ) -> None:
+        self.learning_rate = learning_rate
+        self.max_depth = max_depth
+        self.n_estimators = n_estimators
+        self.row_subsample = row_subsample
+        self.col_subsample = col_subsample
+        self.colsample_bynode = colsample_bynode
+        self.early_stopping_rounds = early_stopping_rounds
+        self.min_validation_improvement = min_validation_improvement
+        self.min_data_in_leaf = min_data_in_leaf
+        self.lambda_l1 = lambda_l1
+        self.lambda_l2 = lambda_l2
+        self.min_child_hessian = min_child_hessian
+        self.min_split_gain = min_split_gain
+        self.seed = seed
+        self.deterministic = deterministic
+        self.continuous_binning_strategy = continuous_binning_strategy
+        self.continuous_binning_max_bins = continuous_binning_max_bins
+        self.quantile_sketch_max_rows = quantile_sketch_max_rows
+        self.tail_bin_fraction = tail_bin_fraction
+        self.feature_bundling = feature_bundling
+        self.categorical_feature_index = categorical_feature_index
+        self.categorical_feature_indices = categorical_feature_indices
+        self.training_policy = training_policy
+        self.store_node_stats = store_node_stats
+        self.categorical_smoothing = categorical_smoothing
+        self.categorical_min_samples_leaf = categorical_min_samples_leaf
+        self.categorical_time_aware = categorical_time_aware
+        self.monotone_constraints = monotone_constraints
+        self.feature_weights = feature_weights
+        self.interaction_constraints = interaction_constraints
+        self.max_leaves = max_leaves
+        self.tree_growth = tree_growth
+        self.warm_start = warm_start
+        self.objective = objective
+        self.max_cat_threshold = max_cat_threshold
+        self.training_mode = training_mode
+        self.morph_rate = morph_rate
+        self.evolution_pressure = evolution_pressure
+        self.morph_warmup_iters = morph_warmup_iters
+        self.info_score_weight = info_score_weight
+        self.depth_penalty_base = depth_penalty_base
+        self.balance_penalty = balance_penalty
+        self.lr_schedule = lr_schedule
+        self.lr_warmup_frac = lr_warmup_frac
+        self.leaf_model = leaf_model
+        self.pl_split_candidates = pl_split_candidates
+        self.leaf_solver = leaf_solver
+        self.dro_radius = dro_radius
+        self.dro_metric = dro_metric
+        self.neutralization = neutralization
+        self.factor_neutralization_lambda = factor_neutralization_lambda
+        self.factor_penalty = factor_penalty
+        self.neutralization_per_era = neutralization_per_era
+        self.factor_exposure_transform = factor_exposure_transform
+        self.boosting_mode = boosting_mode
+        self.goss_top_rate = goss_top_rate
+        self.goss_other_rate = goss_other_rate
+        self.dart_drop_rate = dart_drop_rate
+        self.dart_max_drop = dart_max_drop
+        self.dart_normalize_type = dart_normalize_type
+        self.dart_sample_type = dart_sample_type
+        self.dart_skip_drop = dart_skip_drop
+        self.mvs_reg = mvs_reg
+        self.tweedie_variance_power = tweedie_variance_power
+        self.poisson_max_delta_step = poisson_max_delta_step
+        self.quantile_alpha = quantile_alpha
+        self.n_jobs = n_jobs
+        self.random_strength = random_strength
+        self.multiclass_strategy = multiclass_strategy
+        self.multiclass_hessian = multiclass_hessian
+        self.glm_hessian = glm_hessian
+        self.grn_strength = grn_strength
+        self.grn_form = grn_form
+        self.quantized_grad = quantized_grad
+        self.quantized_grad_bits = quantized_grad_bits
+        self.multiclass_sketch = multiclass_sketch
+        self.multiclass_sketch_dim = multiclass_sketch_dim
+        self.era_split_mode = era_split_mode
+        self.era_split_buckets = era_split_buckets
+        self.era_split_min_eras = era_split_min_eras
+        self.era_split_beta = era_split_beta
+        self.era_split_directional_power = era_split_directional_power
+        self.categorical_encoding_folds = categorical_encoding_folds
+        self._fit_neutralization: str | None = None
+        self._fit_factor_neutralization_lambda: float | None = None
+        self._fit_factor_penalty: float | None = None
+        self._fit_neutralization_per_era: bool | None = None
+        self._is_fitted = False
+        self._artifact_bytes: bytes | None = None
+        self._native_predictor_handle: object | None = None
+        self._float_thresholds_converted = False
+        self._n_features_in = 0
+        self._uses_continuous_binning = False
+        self._continuous_feature_mins: list[float] | None = None
+        self._continuous_feature_maxs: list[float] | None = None
+        self._continuous_feature_sorted_values: list[list[float]] | None = None
+        self._continuous_feature_quantile_cuts: list[list[float]] | None = None
+        self._continuous_feature_linear_rank_flags: list[bool] | None = None
+        self._native_cat_mappings_: dict[int, dict[str, int]] | None = None
+        self._target_encoding_bins_: dict[int, dict] | None = None
 
     def __repr__(self) -> str:
         return (
             "GBMRegressor("
-            f"learning_rate={self.learning_rate}, "
-            f"max_depth={self.max_depth}, "
-            f"n_estimators={self.n_estimators}, "
+            f"learning_rate={self.learning_rate!r}, "
+            f"max_depth={self.max_depth!r}, "
+            f"n_estimators={self.n_estimators!r}, "
             f"row_subsample={self.row_subsample}, "
             f"col_subsample={self.col_subsample}, "
+            f"colsample_bynode={self.colsample_bynode}, "
             f"early_stopping_rounds={self.early_stopping_rounds}, "
             f"min_validation_improvement={self.min_validation_improvement}, "
             f"min_data_in_leaf={self.min_data_in_leaf}, "
@@ -478,6 +1069,9 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             f"deterministic={self.deterministic}, "
             f"continuous_binning_strategy='{self.continuous_binning_strategy}', "
             f"continuous_binning_max_bins={self.continuous_binning_max_bins}, "
+            f"quantile_sketch_max_rows={self.quantile_sketch_max_rows}, "
+            f"tail_bin_fraction={self.tail_bin_fraction}, "
+            f"feature_bundling='{self.feature_bundling}', "
             f"categorical_feature_index={self.categorical_feature_index}, "
             f"categorical_feature_indices={self.categorical_feature_indices}, "
             f"training_policy='{self.training_policy}', "
@@ -503,12 +1097,15 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             f"lr_schedule='{self.lr_schedule}', "
             f"lr_warmup_frac={self.lr_warmup_frac}, "
             f"leaf_model='{self.leaf_model}', "
+            f"pl_split_candidates={self.pl_split_candidates}, "
             f"leaf_solver='{self.leaf_solver}', "
             f"dro_radius={self.dro_radius}, "
             f"dro_metric='{self.dro_metric}', "
             f"neutralization='{self.neutralization}', "
             f"factor_neutralization_lambda={self.factor_neutralization_lambda}, "
             f"factor_penalty={self.factor_penalty}, "
+            f"neutralization_per_era={self.neutralization_per_era}, "
+            f"factor_exposure_transform='{self.factor_exposure_transform}', "
             f"boosting_mode='{self.boosting_mode}', "
             f"goss_top_rate={self.goss_top_rate}, "
             f"goss_other_rate={self.goss_other_rate}, "
@@ -516,7 +1113,27 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             f"dart_max_drop={self.dart_max_drop}, "
             f"dart_normalize_type='{self.dart_normalize_type}', "
             f"dart_sample_type='{self.dart_sample_type}', "
-            f"quantile_alpha={self.quantile_alpha}"
+            f"dart_skip_drop={self.dart_skip_drop}, "
+            f"mvs_reg={self.mvs_reg}, "
+            f"poisson_max_delta_step={self.poisson_max_delta_step}, "
+            f"quantile_alpha={self.quantile_alpha}, "
+            f"n_jobs={self.n_jobs}, "
+            f"random_strength={self.random_strength}, "
+            f"multiclass_strategy='{self.multiclass_strategy}', "
+            f"multiclass_hessian='{self.multiclass_hessian}', "
+            f"glm_hessian='{self.glm_hessian}', "
+            f"grn_strength={self.grn_strength}, "
+            f"grn_form='{self.grn_form}', "
+            f"quantized_grad={self.quantized_grad}, "
+            f"quantized_grad_bits={self.quantized_grad_bits}, "
+            f"multiclass_sketch='{self.multiclass_sketch}', "
+            f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
+            f"era_split_mode='{self.era_split_mode}', "
+            f"era_split_buckets={self.era_split_buckets}, "
+            f"era_split_min_eras={self.era_split_min_eras}, "
+            f"era_split_beta={self.era_split_beta}, "
+            f"era_split_directional_power={self.era_split_directional_power}, "
+            f"categorical_encoding_folds={self.categorical_encoding_folds}"
             ")"
         )
 
@@ -529,6 +1146,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "n_estimators": self.n_estimators,
             "row_subsample": self.row_subsample,
             "col_subsample": self.col_subsample,
+            "colsample_bynode": self.colsample_bynode,
             "early_stopping_rounds": self.early_stopping_rounds,
             "min_validation_improvement": self.min_validation_improvement,
             "min_data_in_leaf": self.min_data_in_leaf,
@@ -540,6 +1158,9 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "deterministic": self.deterministic,
             "continuous_binning_strategy": self.continuous_binning_strategy,
             "continuous_binning_max_bins": self.continuous_binning_max_bins,
+            "quantile_sketch_max_rows": self.quantile_sketch_max_rows,
+            "tail_bin_fraction": self.tail_bin_fraction,
+            "feature_bundling": self.feature_bundling,
             "categorical_feature_index": self.categorical_feature_index,
             "categorical_feature_indices": self.categorical_feature_indices,
             "training_policy": self.training_policy,
@@ -565,12 +1186,15 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "lr_schedule": self.lr_schedule,
             "lr_warmup_frac": self.lr_warmup_frac,
             "leaf_model": self.leaf_model,
+            "pl_split_candidates": self.pl_split_candidates,
             "leaf_solver": self.leaf_solver,
             "dro_radius": self.dro_radius,
             "dro_metric": self.dro_metric,
             "neutralization": self.neutralization,
             "factor_neutralization_lambda": self.factor_neutralization_lambda,
             "factor_penalty": self.factor_penalty,
+            "neutralization_per_era": self.neutralization_per_era,
+            "factor_exposure_transform": self.factor_exposure_transform,
             "boosting_mode": self.boosting_mode,
             "goss_top_rate": self.goss_top_rate,
             "goss_other_rate": self.goss_other_rate,
@@ -578,18 +1202,39 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "dart_max_drop": self.dart_max_drop,
             "dart_normalize_type": self.dart_normalize_type,
             "dart_sample_type": self.dart_sample_type,
+            "dart_skip_drop": self.dart_skip_drop,
+            "mvs_reg": self.mvs_reg,
             "tweedie_variance_power": self.tweedie_variance_power,
+            "poisson_max_delta_step": self.poisson_max_delta_step,
             "quantile_alpha": self.quantile_alpha,
+            "n_jobs": self.n_jobs,
+            "random_strength": self.random_strength,
+            "multiclass_strategy": self.multiclass_strategy,
+            "multiclass_hessian": self.multiclass_hessian,
+            "glm_hessian": self.glm_hessian,
+            "grn_strength": self.grn_strength,
+            "grn_form": self.grn_form,
+            "quantized_grad": self.quantized_grad,
+            "quantized_grad_bits": self.quantized_grad_bits,
+            "multiclass_sketch": self.multiclass_sketch,
+            "multiclass_sketch_dim": self.multiclass_sketch_dim,
+            "era_split_mode": self.era_split_mode,
+            "era_split_buckets": self.era_split_buckets,
+            "era_split_min_eras": self.era_split_min_eras,
+            "era_split_beta": self.era_split_beta,
+            "era_split_directional_power": self.era_split_directional_power,
+            "categorical_encoding_folds": self.categorical_encoding_folds,
         }
 
-    def set_params(self, **params: object) -> "GBMRegressor":
-        """Set estimator parameters with constructor-equivalent validation."""
+    def _validate_parameter_updates(self, **params: object) -> "_GBMEstimatorCore":
+        """Validate parameter values on an isolated probe estimator."""
         allowed = {
             "learning_rate",
             "max_depth",
             "n_estimators",
             "row_subsample",
             "col_subsample",
+            "colsample_bynode",
             "early_stopping_rounds",
             "min_validation_improvement",
             "min_data_in_leaf",
@@ -601,6 +1246,9 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "deterministic",
             "continuous_binning_strategy",
             "continuous_binning_max_bins",
+            "quantile_sketch_max_rows",
+            "tail_bin_fraction",
+            "feature_bundling",
             "categorical_feature_index",
             "categorical_feature_indices",
             "training_policy",
@@ -626,12 +1274,15 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "lr_schedule",
             "lr_warmup_frac",
             "leaf_model",
+            "pl_split_candidates",
             "leaf_solver",
             "dro_radius",
             "dro_metric",
             "neutralization",
             "factor_neutralization_lambda",
             "factor_penalty",
+            "neutralization_per_era",
+            "factor_exposure_transform",
             "boosting_mode",
             "goss_top_rate",
             "goss_other_rate",
@@ -639,8 +1290,28 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "dart_max_drop",
             "dart_normalize_type",
             "dart_sample_type",
+            "dart_skip_drop",
+            "mvs_reg",
             "tweedie_variance_power",
+            "poisson_max_delta_step",
             "quantile_alpha",
+            "n_jobs",
+            "random_strength",
+            "multiclass_strategy",
+            "multiclass_hessian",
+            "glm_hessian",
+            "grn_strength",
+            "grn_form",
+            "quantized_grad",
+            "quantized_grad_bits",
+            "multiclass_sketch",
+            "multiclass_sketch_dim",
+            "era_split_mode",
+            "era_split_buckets",
+            "era_split_min_eras",
+            "era_split_beta",
+            "era_split_directional_power",
+            "categorical_encoding_folds",
         }
         unknown = sorted(set(params) - allowed)
         if unknown:
@@ -650,21 +1321,13 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "neutralization" in params
             or "factor_neutralization_lambda" in params
             or "factor_penalty" in params
+            or "neutralization_per_era" in params
+            or "factor_exposure_transform" in params
             or "leaf_model" in params
         ):
-            candidate_neutralization = str(
+            candidate_neutralization = _validate_neutralization(
                 params.get("neutralization", self.neutralization)
             )
-            if candidate_neutralization not in (
-                "none",
-                "pre_target",
-                "per_round_gradient",
-                "split_penalty",
-            ):
-                raise ValueError(
-                    "neutralization must be 'none', 'pre_target', "
-                    "'per_round_gradient', or 'split_penalty'"
-                )
             candidate_factor_neutralization_lambda = float(
                 params.get(
                     "factor_neutralization_lambda",
@@ -676,21 +1339,37 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 or candidate_factor_neutralization_lambda < 0.0
             ):
                 raise ValueError("factor_neutralization_lambda must be finite and >= 0")
-            candidate_factor_penalty = float(
+            candidate_factor_penalty = _validate_factor_penalty(
                 params.get("factor_penalty", self.factor_penalty)
             )
-            if (
-                not math.isfinite(candidate_factor_penalty)
-                or candidate_factor_penalty < 0.0
+            candidate_neutralization_per_era = _validate_neutralization_per_era(
+                params.get("neutralization_per_era", self.neutralization_per_era)
+            )
+            candidate_factor_exposure_transform = str(
+                params.get("factor_exposure_transform", self.factor_exposure_transform)
+            )
+            if candidate_factor_exposure_transform not in (
+                "none",
+                "center",
+                "standardize",
             ):
-                raise ValueError("factor_penalty must be finite and >= 0")
+                raise ValueError(
+                    "factor_exposure_transform must be 'none', 'center', or 'standardize'"
+                )
             candidate_leaf_model = str(params.get("leaf_model", self.leaf_model))
             if (
-                candidate_neutralization != "split_penalty"
+                candidate_neutralization not in ("split_penalty", "exposure_penalty")
                 and candidate_factor_penalty != 0.0
             ):
                 raise ValueError(
-                    "factor_penalty is only valid with neutralization='split_penalty'"
+                    "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'"
+                )
+            if (
+                candidate_neutralization_per_era
+                and candidate_neutralization != "exposure_penalty"
+            ):
+                raise ValueError(
+                    "neutralization_per_era is only valid with neutralization='exposure_penalty'"
                 )
             if (
                 candidate_neutralization == "split_penalty"
@@ -701,22 +1380,71 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 )
 
         if "learning_rate" in params:
-            learning_rate = float(params["learning_rate"])
-            if not (0.0 < learning_rate <= 1.0):
-                raise ValueError("learning_rate must be in (0.0, 1.0]")
-            self.learning_rate = learning_rate
+            self.learning_rate = _auto_rounds.validate_learning_rate(params["learning_rate"])
 
         if "max_depth" in params:
-            max_depth = int(params["max_depth"])
-            if max_depth <= 0:
-                raise ValueError("max_depth must be greater than 0")
-            self.max_depth = max_depth
+            self.max_depth = _validate_max_depth(params["max_depth"])
 
         if "n_estimators" in params:
-            n_estimators = int(params["n_estimators"])
-            if n_estimators <= 0:
-                raise ValueError("n_estimators must be greater than 0")
-            self.n_estimators = n_estimators
+            self.n_estimators = _auto_rounds.validate_n_estimators(params["n_estimators"])
+
+        if "n_jobs" in params:
+            self.n_jobs = _validate_n_jobs(params["n_jobs"])
+
+        if "random_strength" in params:
+            self.random_strength = _validate_random_strength(params["random_strength"])
+
+        if "multiclass_strategy" in params:
+            self.multiclass_strategy = _validate_multiclass_strategy(
+                params["multiclass_strategy"]
+            )
+        if "multiclass_hessian" in params:
+            self.multiclass_hessian = _validate_multiclass_hessian(
+                params["multiclass_hessian"]
+            )
+        if "glm_hessian" in params:
+            self.glm_hessian = _validate_glm_hessian(params["glm_hessian"])
+
+        if "grn_strength" in params:
+            self.grn_strength = _validate_grn_strength(params["grn_strength"])
+
+        if "grn_form" in params:
+            self.grn_form = _validate_grn_form(params["grn_form"])
+
+        if "quantized_grad" in params:
+            self.quantized_grad = _validate_quantized_grad(params["quantized_grad"])
+
+        if "quantized_grad_bits" in params:
+            self.quantized_grad_bits = _validate_quantized_grad_bits(
+                params["quantized_grad_bits"]
+            )
+
+        if "multiclass_sketch" in params:
+            self.multiclass_sketch = _validate_multiclass_sketch(params["multiclass_sketch"])
+        if "multiclass_sketch_dim" in params:
+            self.multiclass_sketch_dim = _validate_multiclass_sketch_dim(
+                params["multiclass_sketch_dim"]
+            )
+        if "era_split_mode" in params:
+            self.era_split_mode = _validate_era_split_mode(params["era_split_mode"])
+        if "era_split_buckets" in params:
+            self.era_split_buckets = _validate_era_split_buckets(
+                params["era_split_buckets"]
+            )
+        if "era_split_min_eras" in params:
+            self.era_split_min_eras = _validate_era_split_min_eras(
+                params["era_split_min_eras"]
+            )
+        if "era_split_beta" in params:
+            self.era_split_beta = _validate_era_split_beta(params["era_split_beta"])
+        if "era_split_directional_power" in params:
+            self.era_split_directional_power = _validate_era_split_directional_power(
+                params["era_split_directional_power"]
+            )
+        if "categorical_encoding_folds" in params:
+            self.categorical_encoding_folds = _validate_categorical_encoding_folds(
+                params["categorical_encoding_folds"]
+            )
 
         if "row_subsample" in params:
             row_subsample = float(params["row_subsample"])
@@ -729,6 +1457,12 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             if not (0.0 < col_subsample <= 1.0):
                 raise ValueError("col_subsample must be in (0.0, 1.0]")
             self.col_subsample = col_subsample
+
+        if "colsample_bynode" in params:
+            colsample_bynode = float(params["colsample_bynode"])
+            if not (0.0 < colsample_bynode <= 1.0):
+                raise ValueError("colsample_bynode must be in (0.0, 1.0]")
+            self.colsample_bynode = colsample_bynode
 
         if "early_stopping_rounds" in params:
             if params["early_stopping_rounds"] is None:
@@ -808,6 +1542,34 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             if max_bins != self.continuous_binning_max_bins and self._is_fitted:
                 self._reset_fitted_state()
             self.continuous_binning_max_bins = max_bins
+
+        if "quantile_sketch_max_rows" in params:
+            sketch_max_rows = (
+                int(params["quantile_sketch_max_rows"])
+                if params["quantile_sketch_max_rows"] is not None
+                else None
+            )
+            if sketch_max_rows is not None and sketch_max_rows <= 0:
+                raise ValueError(
+                    "quantile_sketch_max_rows must be greater than 0 when set"
+                )
+            if sketch_max_rows != self.quantile_sketch_max_rows and self._is_fitted:
+                self._reset_fitted_state()
+            self.quantile_sketch_max_rows = sketch_max_rows
+
+        if "tail_bin_fraction" in params:
+            tail_bin_fraction = _validate_tail_bin_fraction(params["tail_bin_fraction"])
+            if tail_bin_fraction != self.tail_bin_fraction and self._is_fitted:
+                self._reset_fitted_state()
+            self.tail_bin_fraction = tail_bin_fraction
+
+        if "feature_bundling" in params:
+            feature_bundling = str(params["feature_bundling"])
+            if feature_bundling not in {"off", "exact"}:
+                raise ValueError("feature_bundling must be 'off' or 'exact'")
+            if feature_bundling != self.feature_bundling and self._is_fitted:
+                self._reset_fitted_state()
+            self.feature_bundling = feature_bundling
 
         if "categorical_feature_index" in params:
             if params["categorical_feature_index"] is None:
@@ -1022,6 +1784,11 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 )
             self.leaf_model = lm
 
+        if "pl_split_candidates" in params:
+            self.pl_split_candidates = _validate_pl_split_candidates(
+                params["pl_split_candidates"]
+            )
+
         if "leaf_solver" in params:
             ls = str(params["leaf_solver"])
             if ls not in ("standard", "dro"):
@@ -1043,13 +1810,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             self.dro_metric = dm
 
         if "neutralization" in params:
-            nz = str(params["neutralization"])
-            if nz not in ("none", "pre_target", "per_round_gradient", "split_penalty"):
-                raise ValueError(
-                    "neutralization must be 'none', 'pre_target', "
-                    "'per_round_gradient', or 'split_penalty'"
-                )
-            self.neutralization = nz
+            self.neutralization = _validate_neutralization(params["neutralization"])
 
         if "factor_neutralization_lambda" in params:
             fnl = float(params["factor_neutralization_lambda"])
@@ -1058,10 +1819,20 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             self.factor_neutralization_lambda = fnl
 
         if "factor_penalty" in params:
-            fp = float(params["factor_penalty"])
-            if not math.isfinite(fp) or fp < 0.0:
-                raise ValueError("factor_penalty must be finite and >= 0")
-            self.factor_penalty = fp
+            self.factor_penalty = _validate_factor_penalty(params["factor_penalty"])
+
+        if "neutralization_per_era" in params:
+            self.neutralization_per_era = _validate_neutralization_per_era(
+                params["neutralization_per_era"]
+            )
+
+        if "factor_exposure_transform" in params:
+            fet = str(params["factor_exposure_transform"])
+            if fet not in ("none", "center", "standardize"):
+                raise ValueError(
+                    "factor_exposure_transform must be 'none', 'center', or 'standardize'"
+                )
+            self.factor_exposure_transform = fet
 
         if "boosting_mode" in params:
             bm = str(params["boosting_mode"])
@@ -1107,9 +1878,24 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     f"got {s!r}"
                 )
             self.dart_sample_type = s
+        if "dart_skip_drop" in params:
+            value = float(params["dart_skip_drop"])
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(
+                    "dart_skip_drop must be a finite value in [0.0, 1.0], "
+                    f"got {params['dart_skip_drop']!r}"
+                )
+            self.dart_skip_drop = value
+        if "mvs_reg" in params:
+            self.mvs_reg = _validate_mvs_reg(params["mvs_reg"])
         if "tweedie_variance_power" in params:
             v = float(params["tweedie_variance_power"])
             self.tweedie_variance_power = v
+        if "poisson_max_delta_step" in params:
+            v = float(params["poisson_max_delta_step"])
+            if not math.isfinite(v) or v < 0.0:
+                raise ValueError("poisson_max_delta_step must be finite and >= 0")
+            self.poisson_max_delta_step = v
         if "quantile_alpha" in params:
             qa = float(params["quantile_alpha"])
             _validate_quantile_alpha(qa)
@@ -1156,9 +1942,16 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             raise ValueError(
                 "leaf_solver='dro' requires leaf_model='constant'"
             )
-        if self.neutralization != "split_penalty" and self.factor_penalty != 0.0:
+        if (
+            self.neutralization not in ("split_penalty", "exposure_penalty")
+            and self.factor_penalty != 0.0
+        ):
             raise ValueError(
-                "factor_penalty is only valid with neutralization='split_penalty'"
+                "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'"
+            )
+        if self.neutralization_per_era and self.neutralization != "exposure_penalty":
+            raise ValueError(
+                "neutralization_per_era is only valid with neutralization='exposure_penalty'"
             )
         if self.neutralization == "split_penalty" and self.leaf_model == "linear":
             raise ValueError(
@@ -1166,6 +1959,59 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             )
 
         return self
+
+    def set_params(self, **params: object) -> "_GBMEstimatorCore":
+        """Assign known estimator parameters without validating their values."""
+        if not params:
+            return self
+
+        valid_params = self.get_params(deep=True)
+        nested_params: dict[str, dict[str, object]] = {}
+        invalidate_fitted_state = False
+        fitted_sensitive_params = {
+            "continuous_binning_strategy",
+            "continuous_binning_max_bins",
+            "quantile_sketch_max_rows",
+            "tail_bin_fraction",
+            "feature_bundling",
+            "era_split_mode",
+            "era_split_buckets",
+            "era_split_min_eras",
+            "era_split_beta",
+            "era_split_directional_power",
+        }
+        for full_name, value in params.items():
+            name, delimiter, nested_name = full_name.partition("__")
+            if name not in valid_params:
+                valid_names = ", ".join(sorted(valid_params))
+                raise ValueError(
+                    f"Invalid parameter {name!r} for estimator {self!r}. "
+                    f"Valid parameters are: {valid_names}."
+                )
+            if delimiter:
+                nested_params.setdefault(name, {})[nested_name] = value
+            else:
+                if (
+                    self._is_fitted
+                    and name in fitted_sensitive_params
+                    and getattr(self, name) != value
+                ):
+                    invalidate_fitted_state = True
+                setattr(self, name, value)
+
+        for name, nested in nested_params.items():
+            valid_params[name].set_params(**nested)
+        if invalidate_fitted_state:
+            self._reset_fitted_state()
+        return self
+
+    def _validate_hyperparameters(self) -> None:
+        """Apply the established parameter contract without mutating ``self``."""
+        probe = _GBMEstimatorCore.__new__(_GBMEstimatorCore)
+        probe._initialize_validation_probe()
+        probe._validate_parameter_updates(
+            **_GBMEstimatorCore.get_params(self, deep=False)
+        )
 
     def fit(
         self,
@@ -1181,14 +2027,89 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
+        init_model: "GBMRegressor | None" = None,
+        eval_metric: object | None = None,
+        factor_exposures: object | None = None,
+        time_limit: float | None = None,
+        callbacks: object | None = None,
+    ) -> "GBMRegressor":
+        """Fit with an optional positive wall-clock budget in seconds.
+
+        ``time_limit=None`` leaves training unrestricted. The budget includes
+        input preparation and automatic-round phases, and is checked at native
+        complete-round boundaries; an individual round can overrun it.
+        ``eval_set`` is used directly for automatic rounds when supplied.
+
+        ``callbacks`` is a callable or list of callables called after every
+        boosting round with an :class:`alloygbm.callbacks.CallbackEnv`
+        (round, training/validation loss, custom metric, phase). A truthy
+        return value stops training; an exception aborts ``fit`` and
+        propagates unchanged (``optuna.TrialPruned`` included). Callbacks
+        never change what a round trains. See :mod:`alloygbm.callbacks`.
+        """
+        callbacks = validate_callbacks(callbacks)
+        with fit_budget(time_limit), fit_callbacks(self, callbacks):
+            try:
+                return self._fit_with_auto_rounds(
+                    X, y,
+                    sample_weight=sample_weight,
+                    eval_set=eval_set,
+                    eval_sample_weight=eval_sample_weight,
+                    group=group,
+                    eval_group=eval_group,
+                    eval_time_index=eval_time_index,
+                    categorical_feature_values=categorical_feature_values,
+                    categorical_feature_values_list=categorical_feature_values_list,
+                    time_index=time_index,
+                    eras=eras,
+                    init_model=init_model,
+                    eval_metric=eval_metric,
+                    factor_exposures=factor_exposures
+                )
+            except TimeoutError:
+                self._reset_fitted_state()
+                raise
+            except BaseException:
+                if callback_raised():
+                    # A callback aborted the fit (e.g. optuna.TrialPruned):
+                    # don't leave a half-trained model behind.
+                    self._reset_fitted_state()
+                raise
+
+    def _fit_with_auto_rounds(
+        self,
+        X: object,
+        y: object,
+        *,
+        sample_weight: object | None = None,
+        eval_set: tuple[object, object] | None = None,
+        eval_sample_weight: object | None = None,
+        group: object | None = None,
+        eval_group: object | None = None,
+        eval_time_index: object | None = None,
+        categorical_feature_values: object | None = None,
+        categorical_feature_values_list: object | None = None,
+        time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
     ) -> "GBMRegressor":
         """Fit native-backed regression model artifact state.
 
+        With ``n_estimators="auto"`` (the default) the round count is chosen
+        by early stopping: on ``eval_set`` when one is given, otherwise on a
+        seeded internal holdout followed by a refit on every row. See
+        ``auto_rounds_`` after fitting for what was chosen.
+
         Parameters
         ----------
+        time_index : array-like of int or None, optional
+            Period of each row (era, day, week...). With
+            ``n_estimators="auto"``, the holdout that picks the round count
+            becomes the newest periods instead of random rows. Also feeds
+            ``categorical_time_aware`` encoding.
         init_model : GBMRegressor or None, optional
             A previously fitted model to continue training from (warm-start).
             When provided, training resumes from this model's trees and
@@ -1203,8 +2124,539 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             evaluated after each boosting round and can drive early stopping
             (instead of the built-in loss) when ``early_stopping_rounds`` is set.
         """
+        self._validate_hyperparameters()
+        fit_kwargs = {
+            "sample_weight": sample_weight,
+            "eval_set": eval_set,
+            "eval_sample_weight": eval_sample_weight,
+            "group": group,
+            "eval_group": eval_group,
+            "eval_time_index": eval_time_index,
+            "categorical_feature_values": categorical_feature_values,
+            "categorical_feature_values_list": categorical_feature_values_list,
+            "time_index": time_index,
+            "eras": eras,
+            "init_model": init_model,
+            "eval_metric": eval_metric,
+            "factor_exposures": factor_exposures,
+        }
+        targets = (
+            np.asarray(self._validate_targets(y))
+            if self.n_estimators == _auto_rounds.AUTO
+            else None
+        )
+        mode = self._auto_rounds_mode(targets, fit_kwargs)
+        if mode == _auto_rounds.MODE_HOLDOUT:
+            self._check_holdout_inputs(X, targets, fit_kwargs)
+            validated_holdout_eras = (
+                self._validate_eras(eras, len(targets)) if eras is not None else None
+            )
+            holdout_time_index = (
+                time_index
+                if time_index is not None
+                else (
+                    validated_holdout_eras
+                    if self.era_split_mode != "none"
+                    else None
+                )
+            )
+            split = self._auto_rounds_split(targets, group, holdout_time_index)
+            if split is not None and not self._split_has_weight_on_both_sides(
+                sample_weight, split
+            ):
+                split = None
+            if split is not None:
+                return self._fit_auto_rounds_holdout(X, targets, fit_kwargs, split)
+            mode = _auto_rounds.MODE_LEGACY
+        learning_rate = self._resolved_learning_rate(mode, init_model)
+        if mode == _auto_rounds.MODE_EVAL_SET:
+            rounds = self._auto_round_cap()
+            patience = self.early_stopping_rounds or _auto_rounds.AUTO_PATIENCE
+        elif mode == _auto_rounds.MODE_LEGACY:
+            rounds, patience = _auto_rounds.LEGACY_N_ESTIMATORS, self.early_stopping_rounds
+            if self.n_estimators == _auto_rounds.AUTO and eval_set is None:
+                # Without eval_set, early_stopping_rounds only set the holdout's
+                # patience; with no holdout there is nothing to stop on.
+                patience = None
+        else:
+            rounds, patience = self.n_estimators, self.early_stopping_rounds
+        with self._round_overrides(rounds, learning_rate, patience):
+            self._fit_once(X, y, **fit_kwargs)
+        self.learning_rate_ = learning_rate
+        self.auto_rounds_ = {"mode": mode, "learning_rate": learning_rate}
+        if mode == _auto_rounds.MODE_EVAL_SET:
+            self.auto_rounds_.update(round_cap=rounds, patience=patience)
+        return self
+
+    # ── Automatic rounds (n_estimators="auto") ──────────────────────────
+
+    def _auto_rounds_mode(self, targets: np.ndarray | None, fit_kwargs: dict) -> str:
+        """How this fit picks its round count; see ``_auto_rounds``."""
+        if self.n_estimators != _auto_rounds.AUTO:
+            return _auto_rounds.MODE_EXPLICIT
+        continues_training = fit_kwargs["init_model"] is not None or (
+            self.warm_start and self._is_fitted
+        )
+        unsupported = (
+            self.training_policy != "auto"
+            or continues_training
+            or callable(getattr(self, "objective", None))
+            or self.boosting_mode == "dart"
+            or self.training_mode == "morph"
+            or self.lr_schedule != "constant"
+        )
+        if unsupported:
+            return _auto_rounds.MODE_LEGACY
+        if fit_kwargs["eval_set"] is not None:
+            return _auto_rounds.MODE_EVAL_SET
+        holdout_unsupported = (
+            self.neutralization != "none"
+            or fit_kwargs["factor_exposures"] is not None
+            or self.categorical_time_aware
+            or len(targets) < _auto_rounds.AUTO_MIN_ROWS
+        )
+        return _auto_rounds.MODE_LEGACY if holdout_unsupported else _auto_rounds.MODE_HOLDOUT
+
+    def _auto_rounds_split(
+        self, targets: np.ndarray, group: object | None, time_index: object | None = None
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        row_count = len(targets)
+        class_labels = None
+        group_ids = None
+        if group is not None:
+            group_ids = np.asarray(self._validate_group(group, row_count))
+        if time_index is not None:
+            # The fit is a forecast of later periods, so its round count is
+            # tuned on the newest ones, not on a random sample of the past.
+            return _auto_rounds.time_holdout_split(
+                np.asarray(self._validate_time_index(time_index, row_count)),
+                _auto_rounds.AUTO_VALIDATION_FRACTION,
+                group_ids=group_ids,
+            )
+        if group_ids is None and self._objective_name() in (
+            "binary_crossentropy",
+            "multiclass_softmax",
+        ):
+            class_labels = targets
+        return _auto_rounds.holdout_split(
+            row_count,
+            _auto_rounds.AUTO_VALIDATION_FRACTION,
+            int(self.seed),
+            class_labels=class_labels,
+            group_ids=group_ids,
+        )
+
+    def _check_holdout_inputs(self, X: object, targets: np.ndarray, fit_kwargs: dict) -> None:
+        """Reject bad inputs before the holdout pass, not after it.
+
+        The holdout fit supplies its own ``eval_set``, so the full-data checks
+        in ``_fit_once`` would otherwise only run at the refit.
+        """
+        for name in ("eval_sample_weight", "eval_group", "eval_time_index", "eval_metric"):
+            if fit_kwargs[name] is not None:
+                raise ValueError(f"{name} requires eval_set to be provided")
+        if hasattr(X, "shape") and len(getattr(X, "shape")) > 0:
+            x_rows = int(X.shape[0])
+        elif hasattr(X, "__len__"):
+            x_rows = len(X)
+        else:
+            x_rows = int(np.asarray(X).shape[0])
+        if x_rows != len(targets):
+            raise ValueError("X and y must contain the same number of rows")
+
+    def _split_has_weight_on_both_sides(
+        self, sample_weight: object | None, split: tuple[np.ndarray, np.ndarray]
+    ) -> bool:
+        """Whether both holdout partitions keep some positive sample weight.
+
+        Zero-weight rows are valid, so a dataset with few weighted rows can
+        leave one side of the split with no weight at all; the fit then keeps
+        the fixed defaults instead.
+        """
+        if sample_weight is None:
+            return True
+        train_idx, valid_idx = split
+        weights = np.asarray(
+            self._validate_sample_weight(sample_weight, len(train_idx) + len(valid_idx)),
+            dtype=float,
+        )
+        return bool(weights[train_idx].sum() > 0.0 and weights[valid_idx].sum() > 0.0)
+
+    def _take_rows(self, values: object, indices: np.ndarray) -> object:
+        """Row subset of an array-like, keeping DataFrames as DataFrames."""
+        if values is None:
+            return None
+        if hasattr(values, "iloc") or isinstance(values, np.ndarray):
+            return _auto_rounds.take_rows(values, indices)
+        if hasattr(values, "__array__"):
+            return _auto_rounds.take_rows(np.asarray(values), indices)
+        rows = self._coerce_sequence_like(values, "X")
+        return _auto_rounds.take_rows(rows, indices)
+
+    def _early_stopping_relative_kwargs(self) -> dict:
+        """Native kwargs for the holdout pass's relative early stopping.
+
+        Empty outside that pass, so ordinary fits call the native trainer
+        exactly as before.
+        """
+        tolerance = getattr(self, "_holdout_relative_tolerance", 0.0)
+        if not tolerance or self.early_stopping_rounds is None:
+            return {}
+        return {"early_stopping_relative_tolerance": float(tolerance)}
+
+    def _resolved_max_depth(self) -> int:
+        """The depth a fit uses: an explicit ``max_depth``, or the auto choice.
+
+        ``"auto"`` picks 4 for regression-family objectives (squared error,
+        GLM, quantile, custom) under ``training_policy="auto"`` with standard
+        training and constant leaves, and 6 otherwise: classification,
+        ranking, the manual policy, MorphBoost and linear leaves keep the
+        depth they always had.
+        """
+        depth = getattr(self, "max_depth", DEFAULT_MAX_DEPTH)
+        if depth is None or depth != AUTO_MAX_DEPTH:
+            return depth  # type: ignore[return-value]
+        regression = (
+            not getattr(self, "_is_classifier_estimator", False)
+            and self._objective_name() in _REGRESSION_FAMILY_OBJECTIVES
+            and self.training_policy == "auto"
+            and self.training_mode != "morph"
+            and self.leaf_model == "constant"
+        )
+        return AUTO_MAX_DEPTH_REGRESSION if regression else DEFAULT_MAX_DEPTH
+
+    def _split_noise_kwargs(self) -> dict:
+        """Native kwargs for an explicit ``random_strength``.
+
+        Empty when it is ``None``, so the training policy decides and the
+        native trainer is called exactly as before.
+        """
+        if self.random_strength is None:
+            return {}
+        return {"split_noise_strength": float(self.random_strength)}
+
+    def _multiclass_strategy_kwargs(self) -> dict:
+        """Native kwargs for a non-default ``multiclass_strategy`` or
+        ``multiclass_hessian``.
+
+        Empty for the defaults, so the native trainer is called exactly as
+        before.
+        """
+        kwargs = {}
+        strategy = getattr(self, "multiclass_strategy_", None) or "per_class_trees"
+        if strategy != "per_class_trees":
+            kwargs["multiclass_strategy"] = strategy
+        if self.multiclass_hessian != "diagonal":
+            kwargs["multiclass_hessian"] = self.multiclass_hessian
+        if strategy == "vector_leaves" and self.multiclass_sketch != "none":
+            kwargs["multiclass_sketch"] = self.multiclass_sketch
+            kwargs["multiclass_sketch_dim"] = int(self.multiclass_sketch_dim)
+        return kwargs
+
+    def _auto_round_cap(self) -> int:
+        """Round cap for ``n_estimators="auto"``.
+
+        A vector-leaf round fits all classes with one shared tree and needs
+        about twice as many rounds as per-class trees, so it gets twice the
+        cap.
+        """
+        if getattr(self, "multiclass_strategy_", None) == "vector_leaves":
+            return 2 * _auto_rounds.AUTO_ROUND_CAP
+        return _auto_rounds.AUTO_ROUND_CAP
+
+    def _resolve_multiclass_strategy(self, rows: int, features: int, classes: int) -> str:
+        """The ``multiclass_strategy`` a multiclass fit uses.
+
+        An explicit strategy is used as given. ``"auto"`` picks
+        ``"vector_leaves"`` only under ``training_policy="auto"``, when the
+        fit uses nothing vector leaves do not support, and when the data is
+        large enough for one shared tree per round to beat per-class trees
+        (see ``_prefers_vector_leaves``). ``multiclass_hessian=
+        "full"`` and a ``multiclass_sketch`` need vector leaves, so they
+        select them whenever they are supported.
+        """
+        if self.multiclass_strategy == "per_class_trees" and self.multiclass_sketch != "none":
+            raise ValueError(
+                "multiclass_sketch scores the splits of vector-leaf trees; use "
+                "multiclass_strategy='vector_leaves' or 'auto', or multiclass_sketch='none'"
+            )
+        if self.multiclass_strategy != "auto":
+            return self.multiclass_strategy
+        supported = not (
+            self.training_mode == "morph"
+            or self.leaf_model == "linear"
+            or self.leaf_solver == "dro"
+            or self.neutralization == "split_penalty"
+            or self.interaction_constraints
+            or (self.max_cat_threshold > 0 and self.categorical_feature_indices)
+            or self.era_split_mode != "none"
+        )
+        if not supported:
+            return "per_class_trees"
+        if self.multiclass_hessian == "full" or self.multiclass_sketch != "none":
+            return "vector_leaves"
+        if self.training_policy != "auto":
+            return "per_class_trees"
+        if _prefers_vector_leaves(rows, features, classes):
+            return "vector_leaves"
+        return "per_class_trees"
+
+    def _leaf_math_kwargs(self) -> dict:
+        """Native kwargs for the opt-in ``glm_hessian``, GRN and
+        ``quantized_grad`` parameters.
+
+        Only non-default values are passed, so default fits call the native
+        trainer exactly as before.
+        """
+        kwargs: dict = {}
+        if self.glm_hessian != "exact":
+            kwargs["glm_hessian"] = self.glm_hessian
+        if self.grn_strength > 0.0:
+            kwargs["grn_strength"] = float(self.grn_strength)
+            kwargs["grn_form"] = self.grn_form
+        if self.quantized_grad:
+            unsupported = [
+                name
+                for name, active in (
+                    ("leaf_solver='dro'", self.leaf_solver == "dro"),
+                    ("leaf_model='linear'", self.leaf_model == "linear"),
+                    ("training_mode='morph'", self.training_mode == "morph"),
+                )
+                if active
+            ]
+            if unsupported:
+                raise ValueError(
+                    f"quantized gradients are not supported with {unsupported[0]}"
+                )
+            kwargs["quantized_grad_bits"] = int(self.quantized_grad_bits)
+        return kwargs
+
+    def _era_split_kwargs(
+        self,
+        validated_eras: list[int] | None,
+        validated_time_index: list[int] | None,
+    ) -> dict:
+        """Native kwargs for opt-in Era Splitting / Directional Era Splitting.
+
+        Returns an empty dict when ``era_split_mode == "none"`` so default fits
+        keep calling the native bridge identically.
+        """
+        if self.era_split_mode == "none":
+            return {}
+        if self.leaf_model == "linear":
+            raise ValueError(
+                "era_split_mode is not supported with leaf_model='linear'"
+            )
+        if self.training_mode == "morph":
+            raise ValueError(
+                "era_split_mode is not supported with training_mode='morph'"
+            )
+        if self.neutralization == "split_penalty" and float(self.factor_penalty) > 0.0:
+            raise ValueError(
+                "era_split_mode is not supported with neutralization='split_penalty' and factor_penalty > 0"
+            )
+        if self.quantized_grad:
+            raise ValueError(
+                "era_split_mode is not supported with quantized gradients"
+            )
+        if self.leaf_solver == "dro" and float(self.dro_radius) > 0.0:
+            raise ValueError(
+                "era_split_mode is not supported with leaf_solver='dro' and dro_radius > 0"
+            )
+        effective_eras = (
+            validated_eras if validated_eras is not None else validated_time_index
+        )
+        if effective_eras is None:
+            raise ValueError(
+                "era_split_mode requires 'eras' or 'time_index' to be provided in fit()"
+            )
+        return {
+            "era_split_mode": self.era_split_mode,
+            "era_split_buckets": int(self.era_split_buckets),
+            "era_split_min_eras": int(self.era_split_min_eras),
+            "era_split_beta": float(self.era_split_beta),
+            "era_split_directional_power": float(self.era_split_directional_power),
+            "eras": effective_eras,
+        }
+
+    def _resolved_learning_rate(self, mode: str, init_model: object | None) -> float:
+        if self.learning_rate != _auto_rounds.AUTO:
+            return float(self.learning_rate)
+        if mode in (_auto_rounds.MODE_EVAL_SET, _auto_rounds.MODE_HOLDOUT):
+            return _auto_rounds.AUTO_LEARNING_RATE
+        # Continued training keeps the step size the earlier fit used.
+        previous = init_model if init_model is not None else self
+        previous_rate = getattr(previous, "learning_rate_", None)
+        if previous_rate is not None and (init_model is not None or self.warm_start):
+            return float(previous_rate)
+        return _auto_rounds.LEGACY_LEARNING_RATE
+
+    def _round_overrides(
+        self, rounds: int, learning_rate: float, patience: int | None
+    ) -> "contextlib.AbstractContextManager[None]":
+        """Run a fit with concrete round parameters, then restore ``"auto"``."""
+        estimator = self
+
+        @contextlib.contextmanager
+        def overrides():
+            saved = (
+                estimator.n_estimators,
+                estimator.learning_rate,
+                estimator.early_stopping_rounds,
+            )
+            estimator.n_estimators = int(rounds)
+            estimator.learning_rate = float(learning_rate)
+            estimator.early_stopping_rounds = patience
+            try:
+                yield
+            finally:
+                (
+                    estimator.n_estimators,
+                    estimator.learning_rate,
+                    estimator.early_stopping_rounds,
+                ) = saved
+
+        return overrides()
+
+    def _fit_auto_rounds_holdout(
+        self,
+        X: object,
+        targets: np.ndarray,
+        fit_kwargs: dict,
+        split: tuple[np.ndarray, np.ndarray],
+    ) -> "GBMRegressor":
+        """Pick the round count on a holdout, then refit on every row."""
+        train_idx, valid_idx = split
+        take = self._take_rows
+        # Stratified and grouped splits need not hold out exactly the target
+        # fraction, so scale the refit by the share actually held out.
+        fraction = len(valid_idx) / (len(train_idx) + len(valid_idx))
+        learning_rate = self._resolved_learning_rate(_auto_rounds.MODE_HOLDOUT, None)
+        patience = self.early_stopping_rounds or _auto_rounds.AUTO_PATIENCE
+        y_array = targets
+
+        holdout_kwargs = dict(fit_kwargs)
+        holdout_kwargs["sample_weight"] = take(fit_kwargs["sample_weight"], train_idx)
+        holdout_kwargs["eval_set"] = (take(X, valid_idx), y_array[valid_idx])
+        holdout_kwargs["eval_sample_weight"] = take(fit_kwargs["sample_weight"], valid_idx)
+        if fit_kwargs["group"] is not None:
+            holdout_kwargs["group"] = take(fit_kwargs["group"], train_idx)
+            holdout_kwargs["eval_group"] = take(fit_kwargs["group"], valid_idx)
+        if fit_kwargs["time_index"] is not None:
+            holdout_kwargs["time_index"] = take(fit_kwargs["time_index"], train_idx)
+        if fit_kwargs["eras"] is not None:
+            holdout_kwargs["eras"] = take(fit_kwargs["eras"], train_idx)
+        if fit_kwargs["categorical_feature_values"] is not None:
+            holdout_kwargs["categorical_feature_values"] = take(
+                fit_kwargs["categorical_feature_values"], train_idx
+            )
+            holdout_kwargs["eval_categorical_feature_values_list"] = [
+                take(fit_kwargs["categorical_feature_values"], valid_idx)
+            ]
+        if fit_kwargs["categorical_feature_values_list"] is not None:
+            holdout_kwargs["categorical_feature_values_list"] = [
+                take(values, train_idx)
+                for values in fit_kwargs["categorical_feature_values_list"]
+            ]
+            # Validation rows keep their explicit category values; the pass
+            # maps them with the training subset's statistics only.
+            holdout_kwargs["eval_categorical_feature_values_list"] = [
+                take(values, valid_idx)
+                for values in fit_kwargs["categorical_feature_values_list"]
+            ]
+
+        holdout_started = time.perf_counter()
+        # The engine stops the holdout pass under the same relative rule that
+        # picks the round below, so it does not train out a long flat tail
+        # that the rule ignores anyway. The chosen round is unchanged.
+        self._holdout_relative_tolerance = _auto_rounds.AUTO_RELATIVE_TOLERANCE
+        try:
+            with self._round_overrides(
+                self._auto_round_cap(), learning_rate, patience
+            ), callback_phase(PHASE_AUTO_ROUNDS_HOLDOUT):
+                self._fit_once(take(X, train_idx), y_array[train_idx], **holdout_kwargs)
+        finally:
+            self._holdout_relative_tolerance = 0.0
+        holdout_seconds = time.perf_counter() - holdout_started
+        validation_curves = self.evals_result_.get("validation", {})
+        curve = next(
+            (values for name, values in validation_curves.items() if name != "rmse"),
+            validation_curves.get("rmse"),
+        )
+        # Early stopping truncates the model (and its curves) to the best round.
+        engine_best = int(self.rounds_completed_)
+        best_round = (
+            _auto_rounds.best_round_with_relative_tolerance(
+                list(curve), patience, _auto_rounds.AUTO_RELATIVE_TOLERANCE
+            )
+            if curve
+            else engine_best
+        )
+        best_round = max(1, min(best_round, engine_best))
+        rounds = _auto_rounds.refit_rounds(best_round, fraction)
+
+        # The refit must start from scratch even under warm_start=True.
+        self._reset_fitted_state()
+        with self._round_overrides(rounds, learning_rate, None), callback_phase(
+            PHASE_AUTO_ROUNDS_REFIT
+        ):
+            self._fit_once(X, targets, **fit_kwargs)
+        self.learning_rate_ = learning_rate
+        self.auto_rounds_ = {
+            "mode": _auto_rounds.MODE_HOLDOUT,
+            "learning_rate": learning_rate,
+            "validation_fraction": fraction,
+            "validation_rows": int(len(valid_idx)),
+            "round_cap": self._auto_round_cap(),
+            "patience": patience,
+            "relative_tolerance": _auto_rounds.AUTO_RELATIVE_TOLERANCE,
+            "holdout_best_round": best_round,
+            "refit_rounds": rounds,
+            "holdout_fit_seconds": holdout_seconds,
+            "holdout_split": (
+                "latest_periods"
+                if (
+                    fit_kwargs["time_index"] is not None
+                    or (self.era_split_mode != "none" and fit_kwargs["eras"] is not None)
+                )
+                else "random"
+            ),
+        }
+        return self
+
+    def _fit_once(
+        self,
+        X: object,
+        y: object,
+        *,
+        sample_weight: object | None = None,
+        eval_set: tuple[object, object] | None = None,
+        eval_sample_weight: object | None = None,
+        group: object | None = None,
+        eval_group: object | None = None,
+        eval_time_index: object | None = None,
+        categorical_feature_values: object | None = None,
+        categorical_feature_values_list: object | None = None,
+        time_index: object | None = None,
+        eras: object | None = None,
+        init_model: "GBMRegressor | None" = None,
+        eval_metric: object | None = None,
+        factor_exposures: object | None = None,
+        eval_categorical_feature_values_list: object | None = None,
+    ) -> "GBMRegressor":
+        """One native fit with concrete ``n_estimators`` and ``learning_rate``.
+
+        ``eval_categorical_feature_values_list`` is internal: the automatic
+        rounds holdout passes the validation slice of explicit
+        ``categorical_feature_values(_list)`` here, so validation rows are
+        mapped by the same category values as training rows instead of being
+        re-read from the raw ``X`` column.
+        """
+        self._validate_hyperparameters()
         fit_start = time.perf_counter()
         self._fit_start_time = fit_start
+        if not self.warm_start:
+            self._reset_fitted_state()
         targets = self._validate_targets(y)
         obj = self._objective_name()
         if obj == "quantile":
@@ -1230,6 +2682,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
 
         # ── Resolve warm-start artifact bytes ──────────────────────────
         init_artifact_bytes: bytes | None = None
+        init_continuous_feature_quantile_cuts: list[list[float]] | None = None
         if init_model is not None:
             if not hasattr(init_model, "_artifact_bytes") or init_model._artifact_bytes is None:
                 raise ValueError("init_model must be a fitted GBMRegressor with artifact bytes")
@@ -1246,6 +2699,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 init_lambda,
                 init_penalty,
                 origin="init_model",
+                init_per_era=init_model._fitted_neutralization_per_era(),
             )
             self._raise_if_neutralized_warm_start_contract(
                 init_neutralization, factor_exposures
@@ -1258,7 +2712,16 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                         f"init_model objective '{init_objective}' does not match "
                         f"current objective '{current_objective}'"
                     )
+            if hasattr(init_model, "continuous_binning_strategy"):
+                if init_model.continuous_binning_strategy != self.continuous_binning_strategy:
+                    raise ValueError(
+                        f"init_model continuous_binning_strategy '{init_model.continuous_binning_strategy}' "
+                        f"does not match current continuous_binning_strategy '{self.continuous_binning_strategy}'"
+                    )
             init_artifact_bytes = init_model._artifact_bytes
+            init_continuous_feature_quantile_cuts = getattr(
+                init_model, "_continuous_feature_quantile_cuts", None
+            )
         elif self.warm_start and self._is_fitted and self._artifact_bytes is not None:
             fit_neutralization, fit_lambda, fit_penalty = (
                 self._fitted_neutralization_contract()
@@ -1268,11 +2731,15 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 fit_lambda,
                 fit_penalty,
                 origin="warm_start",
+                init_per_era=self._fitted_neutralization_per_era(),
             )
             self._raise_if_neutralized_warm_start_contract(
                 fit_neutralization, factor_exposures
             )
             init_artifact_bytes = self._artifact_bytes
+            init_continuous_feature_quantile_cuts = getattr(
+                self, "_continuous_feature_quantile_cuts", None
+            )
 
         # ── Normalize categorical configuration to plural form ──────────
         # effective_categorical_indices: list of column indices (or None if no categoricals)
@@ -1305,6 +2772,9 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             effective_categorical_indices is not None
             and len(effective_categorical_indices) > 0
         )
+
+        if not has_categorical:
+            X = self._validate_numeric_features(X)
 
         # Backward-compat aliases used by some downstream code paths
         effective_categorical_feature_index: int | None = (
@@ -1342,12 +2812,6 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             feature_count = len(training_rows[0])
         if row_count != len(targets):
             raise ValueError("X and y must contain the same number of rows")
-        (
-            factor_exposure_values,
-            factor_exposure_row_count,
-            factor_exposure_factor_count,
-        ) = self._prepare_factor_exposures(factor_exposures, row_count)
-
         if init_model is not None and hasattr(init_model, "_n_features_in"):
             if (
                 init_model._n_features_in is not None
@@ -1358,12 +2822,33 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     f"but X has {feature_count} features"
                 )
 
+        if (
+            self.boosting_mode == "mvs"
+            and self.training_policy == "manual"
+            and self.row_subsample >= 1.0
+        ):
+            import warnings
+
+            warnings.warn(
+                "boosting_mode='mvs' has no effect when training_policy='manual' and "
+                "row_subsample=1.0; set row_subsample < 1.0 (or use training_policy='auto') "
+                "to enable Minimal Variance Sampling.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         # Validate sample_weight if provided.
         validated_sample_weights: list[float] | None = None
         if sample_weight is not None:
             validated_sample_weights = self._validate_sample_weight(sample_weight, row_count)
             obj = self._objective_name()
-            if obj in ("rank_pairwise", "rank_ndcg", "rank_xendcg", "yetirank"):
+            if obj in (
+                "rank_pairwise",
+                "rank_ndcg",
+                "rank_xendcg",
+                "rank_ndcg_smoothed",
+                "yetirank",
+            ):
                 import warnings
 
                 warnings.warn(
@@ -1371,6 +2856,56 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     UserWarning,
                     stacklevel=2,
                 )
+            else:
+                repeats = self._frequency_weight_repeats(validated_sample_weights)
+                if repeats is not None:
+                    X = self._repeat_arraylike_rows(X, repeats)
+                    targets = self._repeat_arraylike_rows(targets, repeats).tolist()
+                    y = targets
+                    group = self._repeat_arraylike_rows(group, repeats)
+                    time_index = self._repeat_arraylike_rows(time_index, repeats)
+                    eras = self._repeat_arraylike_rows(eras, repeats)
+                    factor_exposures = self._repeat_arraylike_rows(
+                        factor_exposures, repeats
+                    )
+                    if categorical_values_list is not None:
+                        categorical_values_list = [
+                            self._repeat_arraylike_rows(values, repeats).tolist()
+                            for values in categorical_values_list
+                        ]
+                        categorical_values = (
+                            categorical_values_list[0]
+                            if len(categorical_values_list) == 1
+                            else None
+                        )
+                    row_count = len(targets)
+                    dense_training_bytes_payload = (
+                        self._native_matrix_bytes_payload(X)
+                        if not has_categorical
+                        else None
+                    )
+                    dense_training_payload = (
+                        self._native_matrix_flat_payload(X)
+                        if not has_categorical and dense_training_bytes_payload is None
+                        else None
+                    )
+                    training_rows = (
+                        self._validate_rows(
+                            X,
+                            categorical_feature_indices=effective_categorical_indices,
+                        )
+                        if dense_training_bytes_payload is None
+                        and dense_training_payload is None
+                        else None
+                    )
+                    validated_sample_weights = None
+
+        (
+            factor_exposure_values,
+            factor_exposure_row_count,
+            factor_exposure_factor_count,
+            transformed_factor_exposures,
+        ) = self._prepare_factor_exposures(factor_exposures, row_count)
 
         # Target-domain validation for GLM objectives — applied to training
         # targets here, and again to validation targets after `eval_set` is
@@ -1387,17 +2922,6 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             raise ValueError("eval_sample_weight requires eval_set to be provided")
         if eval_group is not None and eval_set is None:
             raise ValueError("eval_group requires eval_set to be provided")
-
-        # Capture feature names from DataFrame columns if available.
-        columns = getattr(X, "columns", None)
-        if columns is not None:
-            names = [str(c) for c in columns]
-            if len(names) == feature_count:
-                self.feature_names_in_ = names
-            else:
-                self.feature_names_in_ = None
-        else:
-            self.feature_names_in_ = None
 
         if has_categorical:
             assert effective_categorical_indices is not None
@@ -1428,11 +2952,15 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         validated_time_index = (
             self._validate_time_index(time_index, row_count) if time_index is not None else None
         )
+        validated_eras = (
+            self._validate_eras(eras, row_count) if eras is not None else None
+        )
+        era_split_kwargs = self._era_split_kwargs(validated_eras, validated_time_index)
 
         validation_X: object | None = None
         validation_targets: list[float] | None = None
         validation_dense_payload: tuple[list[float], int, int] | None = None
-        validation_dense_bytes_payload: tuple[bytes, int, int] | None = None
+        validation_dense_bytes_payload: tuple[object, int, int] | None = None
         validation_rows: list[list[float]] | None = None
         validation_categorical_values: list[str] | None = None
         validation_categorical_values_list: list[list[str]] | None = None
@@ -1478,7 +3006,17 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 validated_eval_time_index = self._validate_time_index(
                     eval_time_index, validation_row_count
                 )
-            if has_categorical:
+            if has_categorical and eval_categorical_feature_values_list is not None:
+                validation_categorical_values_list = self._validate_categorical_values_list(
+                    eval_categorical_feature_values_list, validation_row_count
+                )
+                if len(validation_categorical_values_list) != len(
+                    effective_categorical_indices  # type: ignore[arg-type]
+                ):
+                    raise ValueError(
+                        "validation categorical values must cover every categorical feature"
+                    )
+            elif has_categorical:
                 validation_categorical_values_list = (
                     self._extract_categorical_values_for_indices(
                         validation_X,
@@ -1515,6 +3053,15 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             raise ValueError(
                 "eval_time_index must be provided when categorical_time_aware=True and eval_set is used"
             )
+        if (
+            self.neutralization == "exposure_penalty"
+            and self.neutralization_per_era
+            and validated_time_index is None
+        ):
+            raise ValueError(
+                "time_index must be provided when neutralization='exposure_penalty' "
+                "and neutralization_per_era=True"
+            )
 
         import numpy as np
         targets_bytes = np.asarray(targets, dtype=np.float32).tobytes() if dense_training_bytes_payload is not None else None
@@ -1525,6 +3072,15 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         )
 
         input_adaptation_seconds = time.perf_counter() - fit_start
+        ranking_sigma_kwargs = (
+            {
+                "ranking_sigma": self.ranking_sigma,
+                "lambdarank_truncation_level": self.lambdarank_truncation_level,
+                "lambdarank_normalize": self.lambdarank_normalize,
+            }
+            if hasattr(self, "ranking_sigma")
+            else {}
+        )
 
         # Resolve custom objective / metric callables for the native bridge.
         _custom_objective_fn = self.objective if callable(self.objective) else None
@@ -1532,7 +3088,8 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         _custom_metric_fn = eval_metric if callable(eval_metric) else None
 
         # Resolve morph-mode training profile.
-        _effective_max_depth = self.max_depth
+        _effective_max_depth = self._resolved_max_depth()
+        self.max_depth_ = _effective_max_depth
         self._morph_config_: dict | None = None
         if self.training_mode == "morph":
             from alloygbm._morph import build_morph_config_dict, compute_morph_fingerprint
@@ -1587,6 +3144,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     max_depth=_effective_max_depth,
                     row_subsample=self.row_subsample,
                     col_subsample=self.col_subsample,
+                    colsample_bynode=self.colsample_bynode,
                     min_validation_improvement=self.min_validation_improvement,
                     seed=self.seed,
                     deterministic=self.deterministic,
@@ -1621,9 +3179,13 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     categorical_smoothing=self.categorical_smoothing,
                     categorical_min_samples_leaf=self.categorical_min_samples_leaf,
                     categorical_time_aware=self.categorical_time_aware,
+                    categorical_encoding_folds=int(self.categorical_encoding_folds),
                     time_index=validated_time_index,
                     continuous_binning_strategy=self.continuous_binning_strategy,
                     continuous_binning_max_bins=self.continuous_binning_max_bins,
+                    quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                    tail_bin_fraction=self.tail_bin_fraction,
+                    feature_bundling=self.feature_bundling,
                     objective=self._objective_name(),
                     monotone_constraints=self._resolve_monotone_constraints(feature_count),
                     feature_weights=self._resolve_feature_weights(feature_count),
@@ -1634,6 +3196,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     categorical_feature_values_list=categorical_values_list if has_categorical else None,
                     validation_categorical_feature_values_list=validation_categorical_values_list if has_categorical else None,
                     init_artifact_bytes=init_artifact_bytes,
+                    init_continuous_feature_quantile_cuts=init_continuous_feature_quantile_cuts,
                     num_classes=getattr(self, '_num_classes_for_training', None),
                     custom_objective_fn=_custom_objective_fn,
                     custom_loss_fn=_custom_loss_fn,
@@ -1641,12 +3204,14 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     max_cat_threshold=self.max_cat_threshold,
                     morph_config=self._morph_config_,
                     leaf_model=self.leaf_model,
+                    pl_split_candidates=self.pl_split_candidates,
                     leaf_solver=self.leaf_solver,
                     dro_radius=self.dro_radius,
                     dro_metric=self.dro_metric,
                     neutralization=self.neutralization,
                     factor_neutralization_lambda=self.factor_neutralization_lambda,
                     factor_penalty=self.factor_penalty,
+                    neutralization_per_era=self.neutralization_per_era,
                     factor_exposure_values=factor_exposure_values,
                     factor_exposure_row_count=(
                         factor_exposure_row_count
@@ -1677,9 +3242,20 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     dart_sample_type=(
                         self.dart_sample_type if self.boosting_mode == "dart" else None
                     ),
+                    dart_skip_drop=(
+                        self.dart_skip_drop if self.boosting_mode == "dart" else None
+                    ),
+                    mvs_reg=(
+                        self.mvs_reg if self.boosting_mode == "mvs" else None
+                    ),
                     tweedie_variance_power=(
                         self.tweedie_variance_power
                         if self._objective_name() == "tweedie"
+                        else None
+                    ),
+                    poisson_max_delta_step=(
+                        self.poisson_max_delta_step
+                        if self._objective_name() == "poisson"
                         else None
                     ),
                     quantile_alpha=(
@@ -1687,11 +3263,30 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                         if self._objective_name() == "quantile"
                         else None
                     ),
+                    n_jobs=self.n_jobs,
+                    **self._early_stopping_relative_kwargs(),
+                **native_budget_kwargs(),
+                **native_callback_kwargs(),
+                    **self._split_noise_kwargs(),
+                    **self._multiclass_strategy_kwargs(),
+                    **self._leaf_math_kwargs(),
+                    **era_split_kwargs,
+                    **ranking_sigma_kwargs,
                 )
-                return self._finalize_training_result(native_result, input_adaptation_seconds, feature_count=feature_count)
+                return self._finalize_training_result(
+                    native_result,
+                    input_adaptation_seconds,
+                    feature_count=feature_count,
+                    fit_X=X,
+                    transformed_factor_exposures=transformed_factor_exposures,
+                )
             except (ImportError, AttributeError):
+                if callback_raised():
+                    raise  # a user callback's own exception, not a missing path
                 pass  # Fall through to list-based path
             except Exception:
+                if callback_raised():
+                    raise  # a user callback aborted the fit; don't retry it
                 pass  # Bytes path not available or failed; fall through
 
         # Compute dense_training_payload lazily if only bytes payload was prepared
@@ -1718,6 +3313,8 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 factor_exposure_values=factor_exposure_values,
                 factor_exposure_row_count=factor_exposure_row_count,
                 factor_exposure_factor_count=factor_exposure_factor_count,
+                transformed_factor_exposures=transformed_factor_exposures,
+                init_continuous_feature_quantile_cuts=init_continuous_feature_quantile_cuts,
             )
 
         if dense_training_payload is not None:
@@ -1730,6 +3327,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 max_depth=_effective_max_depth,
                 row_subsample=self.row_subsample,
                 col_subsample=self.col_subsample,
+                colsample_bynode=self.colsample_bynode,
                 min_validation_improvement=self.min_validation_improvement,
                 seed=self.seed,
                 deterministic=self.deterministic,
@@ -1764,9 +3362,13 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 categorical_smoothing=self.categorical_smoothing,
                 categorical_min_samples_leaf=self.categorical_min_samples_leaf,
                 categorical_time_aware=self.categorical_time_aware,
+                categorical_encoding_folds=int(self.categorical_encoding_folds),
                 time_index=validated_time_index,
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
+                quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
+                feature_bundling=self.feature_bundling,
                 objective=self._objective_name(),
                 monotone_constraints=self._resolve_monotone_constraints(feature_count),
                 feature_weights=self._resolve_feature_weights(feature_count),
@@ -1777,6 +3379,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 categorical_feature_values_list=categorical_values_list if has_categorical else None,
                 validation_categorical_feature_values_list=validation_categorical_values_list if has_categorical else None,
                 init_artifact_bytes=init_artifact_bytes,
+                init_continuous_feature_quantile_cuts=init_continuous_feature_quantile_cuts,
                 num_classes=getattr(self, '_num_classes_for_training', None),
                 custom_objective_fn=_custom_objective_fn,
                 custom_loss_fn=_custom_loss_fn,
@@ -1784,12 +3387,14 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 max_cat_threshold=self.max_cat_threshold,
                 morph_config=self._morph_config_,
                 leaf_model=self.leaf_model,
+                pl_split_candidates=self.pl_split_candidates,
                 leaf_solver=self.leaf_solver,
                 dro_radius=self.dro_radius,
                 dro_metric=self.dro_metric,
                 neutralization=self.neutralization,
                 factor_neutralization_lambda=self.factor_neutralization_lambda,
                 factor_penalty=self.factor_penalty,
+                neutralization_per_era=self.neutralization_per_era,
                 factor_exposure_values=factor_exposure_values,
                 factor_exposure_row_count=(
                     factor_exposure_row_count if factor_exposure_values is not None else None
@@ -1818,9 +3423,20 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 dart_sample_type=(
                     self.dart_sample_type if self.boosting_mode == "dart" else None
                 ),
+                dart_skip_drop=(
+                    self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
+                    else None
+                ),
+                poisson_max_delta_step=(
+                    self.poisson_max_delta_step
+                    if self._objective_name() == "poisson"
                     else None
                 ),
                 quantile_alpha=(
@@ -1828,6 +3444,15 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     if self._objective_name() == "quantile"
                     else None
                 ),
+                n_jobs=self.n_jobs,
+                **self._early_stopping_relative_kwargs(),
+                **native_budget_kwargs(),
+                **native_callback_kwargs(),
+                **self._split_noise_kwargs(),
+                **self._multiclass_strategy_kwargs(),
+                **self._leaf_math_kwargs(),
+                **era_split_kwargs,
+                **ranking_sigma_kwargs,
             )
         else:
             assert training_rows is not None
@@ -1838,6 +3463,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 max_depth=_effective_max_depth,
                 row_subsample=self.row_subsample,
                 col_subsample=self.col_subsample,
+                colsample_bynode=self.colsample_bynode,
                 min_validation_improvement=self.min_validation_improvement,
                 seed=self.seed,
                 deterministic=self.deterministic,
@@ -1863,9 +3489,13 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 categorical_smoothing=self.categorical_smoothing,
                 categorical_min_samples_leaf=self.categorical_min_samples_leaf,
                 categorical_time_aware=self.categorical_time_aware,
+                categorical_encoding_folds=int(self.categorical_encoding_folds),
                 time_index=validated_time_index,
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
+                quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
+                feature_bundling=self.feature_bundling,
                 objective=self._objective_name(),
                 monotone_constraints=self._resolve_monotone_constraints(feature_count),
                 feature_weights=self._resolve_feature_weights(feature_count),
@@ -1876,6 +3506,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 categorical_feature_values_list=categorical_values_list if has_categorical else None,
                 validation_categorical_feature_values_list=validation_categorical_values_list if has_categorical else None,
                 init_artifact_bytes=init_artifact_bytes,
+                init_continuous_feature_quantile_cuts=init_continuous_feature_quantile_cuts,
                 num_classes=getattr(self, '_num_classes_for_training', None),
                 custom_objective_fn=_custom_objective_fn,
                 custom_loss_fn=_custom_loss_fn,
@@ -1883,12 +3514,14 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 max_cat_threshold=self.max_cat_threshold,
                 morph_config=self._morph_config_,
                 leaf_model=self.leaf_model,
+                pl_split_candidates=self.pl_split_candidates,
                 leaf_solver=self.leaf_solver,
                 dro_radius=self.dro_radius,
                 dro_metric=self.dro_metric,
                 neutralization=self.neutralization,
                 factor_neutralization_lambda=self.factor_neutralization_lambda,
                 factor_penalty=self.factor_penalty,
+                neutralization_per_era=self.neutralization_per_era,
                 factor_exposure_values=factor_exposure_values,
                 factor_exposure_row_count=(
                     factor_exposure_row_count if factor_exposure_values is not None else None
@@ -1917,9 +3550,20 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 dart_sample_type=(
                     self.dart_sample_type if self.boosting_mode == "dart" else None
                 ),
+                dart_skip_drop=(
+                    self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
+                    else None
+                ),
+                poisson_max_delta_step=(
+                    self.poisson_max_delta_step
+                    if self._objective_name() == "poisson"
                     else None
                 ),
                 quantile_alpha=(
@@ -1927,10 +3571,20 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     if self._objective_name() == "quantile"
                     else None
                 ),
+                n_jobs=self.n_jobs,
+                **self._early_stopping_relative_kwargs(),
+                **native_budget_kwargs(),
+                **native_callback_kwargs(),
+                **self._split_noise_kwargs(),
+                **self._multiclass_strategy_kwargs(),
+                **self._leaf_math_kwargs(),
+                **era_split_kwargs,
+                **ranking_sigma_kwargs,
             )
 
         self._apply_continuous_binning_metadata(native_result.continuous_binning_metadata)
         self._n_features_in = feature_count
+        self._apply_feature_bundling_diagnostics(native_result, feature_count)
         self._artifact_bytes = bytes(native_result.artifact_bytes)
         self._native_predictor_handle = self._build_native_predictor_handle(
             self._artifact_bytes
@@ -1944,6 +3598,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             }
         else:
             self._native_cat_mappings_ = None
+        self._target_encoding_bins_ = self._target_encoding_bins_from_native(native_result)
         summary = native_result.summary
         self.best_iteration_ = summary.best_validation_round
         self.best_score_ = (
@@ -1959,6 +3614,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         self.diagnostics_per_round_ = _diagnostics_to_dicts(
             getattr(summary, "diagnostics_per_round", None)
         )
+        self.resolved_training_policy_ = _resolved_training_policy_to_dict(summary)
         self.evals_result_ = self._build_evals_result(summary)
         total_fit_seconds = time.perf_counter() - fit_start
         self.fit_timing_ = {
@@ -1968,7 +3624,11 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "total_fit_seconds": float(total_fit_seconds),
         }
         self._record_fit_neutralization_contract()
+        self._publish_fitted_schema(X, feature_count)
         self._is_fitted = True
+        self._record_post_fit_factor_exposure_diagnostics(
+            X, transformed_factor_exposures
+        )
         return self
 
     def _finalize_training_result(
@@ -1976,10 +3636,13 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         native_result: object,
         input_adaptation_seconds: float,
         feature_count: int | None = None,
+        fit_X: object | None = None,
+        transformed_factor_exposures: object | None = None,
     ) -> "GBMRegressor":
         self._apply_continuous_binning_metadata(native_result.continuous_binning_metadata)
         if feature_count is not None:
             self._n_features_in = feature_count
+        self._apply_feature_bundling_diagnostics(native_result, self._n_features_in)
         self._artifact_bytes = bytes(native_result.artifact_bytes)
         self._native_predictor_handle = self._build_native_predictor_handle(
             self._artifact_bytes
@@ -1993,6 +3656,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             }
         else:
             self._native_cat_mappings_ = None
+        self._target_encoding_bins_ = self._target_encoding_bins_from_native(native_result)
         summary = native_result.summary
         self.best_iteration_ = summary.best_validation_round
         self.best_score_ = (
@@ -2008,6 +3672,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         self.diagnostics_per_round_ = _diagnostics_to_dicts(
             getattr(summary, "diagnostics_per_round", None)
         )
+        self.resolved_training_policy_ = _resolved_training_policy_to_dict(summary)
         self.evals_result_ = self._build_evals_result(summary)
         total_fit_seconds = time.perf_counter() - self._fit_start_time
         self.fit_timing_ = {
@@ -2017,8 +3682,98 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "total_fit_seconds": float(total_fit_seconds),
         }
         self._record_fit_neutralization_contract()
+        if fit_X is not None:
+            self._publish_fitted_schema(fit_X, self._n_features_in)
+        else:
+            self.n_features_in_ = int(self._n_features_in)
         self._is_fitted = True
+        if fit_X is not None:
+            self._record_post_fit_factor_exposure_diagnostics(
+                fit_X, transformed_factor_exposures
+            )
         return self
+
+    def _apply_feature_bundling_diagnostics(
+        self, native_result: object, feature_count: int
+    ) -> None:
+        diagnostics = getattr(native_result, "feature_bundling_diagnostics", None)
+        if diagnostics is None:
+            self.feature_bundling_diagnostics_ = {
+                "active": False,
+                "original_feature_count": int(feature_count),
+                "effective_feature_count": int(feature_count),
+                "bundle_count": 0,
+                "bundled_feature_count": 0,
+                "skipped_feature_count": 0,
+                "observed_conflict_count": 0,
+            }
+            return
+        self.feature_bundling_diagnostics_ = {
+            "active": bool(diagnostics.active),
+            "original_feature_count": int(diagnostics.original_feature_count),
+            "effective_feature_count": int(diagnostics.effective_feature_count),
+            "bundle_count": int(diagnostics.bundle_count),
+            "bundled_feature_count": int(diagnostics.bundled_feature_count),
+            "skipped_feature_count": int(diagnostics.skipped_feature_count),
+            "observed_conflict_count": int(diagnostics.observed_conflict_count),
+        }
+        self._warn_if_feature_bundling_inert()
+
+    def _warn_if_feature_bundling_inert(self) -> None:
+        """Warn when bundling was asked for but nothing could be bundled.
+
+        Bundle discovery treats *bin 0* as a feature's "empty" value and
+        skips any column that is more than a quarter non-zero. Linear
+        binning and the default greedy ``"quantile"`` borders map a
+        nonnegative column's 0.0 to bin 0; under ``"rank"`` (or a column with
+        negative values) the zeros can land in a higher bin, so every
+        candidate is skipped and the request silently does nothing.
+        """
+        diagnostics = getattr(self, "feature_bundling_diagnostics_", None)
+        if not diagnostics or diagnostics.get("active"):
+            return
+        if getattr(self, "feature_bundling", "off") == "off":
+            return
+        message = (
+            "feature_bundling='exact' produced no bundles, so training ran "
+            f"unbundled ({diagnostics.get('skipped_feature_count', 0)} of "
+            f"{diagnostics.get('original_feature_count', 0)} features were "
+            "skipped as bundle candidates)."
+        )
+        if diagnostics.get("observed_conflict_count"):
+            message += (
+                " Some candidate features were not mutually exclusive on "
+                "every row."
+            )
+        elif self.continuous_binning_strategy == "quantile":
+            message += (
+                " Bundle discovery requires each sparse feature's dominant "
+                "value to occupy bin 0. continuous_binning_strategy='quantile' "
+                "guarantees this only for columns without negative values; "
+                "for columns with negative values, try "
+                "continuous_binning_strategy='linear'."
+            )
+        elif self.continuous_binning_strategy != "linear":
+            message += (
+                " Bundle discovery requires each sparse feature's dominant "
+                "value to occupy bin 0, which "
+                f"continuous_binning_strategy='{self.continuous_binning_strategy}' "
+                "does not guarantee; try continuous_binning_strategy='linear'."
+            )
+        warnings.warn(message, UserWarning, stacklevel=3)
+
+    def _publish_fitted_schema(self, X: object, feature_count: int) -> None:
+        self.n_features_in_ = int(feature_count)
+        columns = getattr(X, "columns", None)
+        if columns is not None:
+            names = list(columns)
+            if len(names) == feature_count and all(
+                isinstance(name, str) for name in names
+            ):
+                self.feature_names_in_ = np.asarray(names, dtype=object)
+                return
+        if hasattr(self, "feature_names_in_"):
+            del self.feature_names_in_
 
     def _fit_with_legacy_native_bridge(
         self,
@@ -2036,7 +3791,39 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         factor_exposure_values: list[float] | None,
         factor_exposure_row_count: int,
         factor_exposure_factor_count: int,
+        transformed_factor_exposures: object | None,
+        init_continuous_feature_quantile_cuts: list[list[float]] | None = None,
     ) -> "GBMRegressor":
+        if native_callback_kwargs():
+            raise RuntimeError(
+                "callbacks require a native alloygbm build "
+                "with training summary support"
+            )
+        if self.feature_bundling != "off":
+            raise RuntimeError(
+                "feature_bundling='exact' requires a native alloygbm build "
+                "with training summary support"
+            )
+        if self.random_strength is not None:
+            raise RuntimeError(
+                "random_strength requires a native alloygbm build "
+                "with training summary support"
+            )
+        if self._multiclass_strategy_kwargs():
+            raise RuntimeError(
+                "multiclass_strategy and multiclass_hessian require a native alloygbm build "
+                "with training summary support"
+            )
+        if self._leaf_math_kwargs():
+            raise RuntimeError(
+                "glm_hessian, grn_strength and quantized_grad require a native alloygbm build "
+                "with training summary support"
+            )
+        if self.era_split_mode != "none":
+            raise RuntimeError(
+                "era_split_mode requires a native alloygbm build "
+                "with training summary support"
+            )
         if eval_set is not None:
             raise RuntimeError(
                 "eval_set requires a native alloygbm build with training summary support"
@@ -2056,12 +3843,23 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             )
 
         fit_start = time.perf_counter()
+        ranking_sigma_kwargs = (
+            {
+                "ranking_sigma": self.ranking_sigma,
+                "lambdarank_truncation_level": self.lambdarank_truncation_level,
+                "lambdarank_normalize": self.lambdarank_normalize,
+            }
+            if hasattr(self, "ranking_sigma")
+            else {}
+        )
         native_training_rows: object | None = None
         active_dense_training_payload = dense_training_payload
         rows = training_rows
         if active_dense_training_payload is None:
             assert rows is not None
-            self._uses_continuous_binning = not self._rows_are_pre_binned(rows)
+            self._uses_continuous_binning = not self._rows_are_pre_binned(
+                rows, self.continuous_binning_max_bins
+            )
             if self._uses_continuous_binning:
                 if self.continuous_binning_strategy == "linear":
                     mins, maxs = self._derive_continuous_feature_bounds(rows)
@@ -2111,9 +3909,14 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                         max_bins=self.continuous_binning_max_bins,
                     )
                 else:
-                    quantile_cuts = self._derive_continuous_feature_quantile_cuts(
-                        rows, self.continuous_binning_max_bins
-                    )
+                    if init_continuous_feature_quantile_cuts is not None:
+                        quantile_cuts = init_continuous_feature_quantile_cuts
+                    else:
+                        quantile_cuts = self._derive_continuous_feature_quantile_cuts(
+                            rows,
+                            self.continuous_binning_max_bins,
+                            tail_bin_fraction=self.tail_bin_fraction,
+                        )
                     self._continuous_feature_quantile_cuts = quantile_cuts
                     self._continuous_feature_sorted_values = None
                     self._continuous_feature_mins = None
@@ -2132,7 +3935,9 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 native_training_rows = rows
         else:
             flat_values, row_count, dense_feature_count = active_dense_training_payload
-            if self._check_pre_binned_integers(flat_values):
+            if self._check_pre_binned_integers(
+                flat_values, self.continuous_binning_max_bins
+            ):
                 self._uses_continuous_binning = False
                 self._continuous_feature_mins = None
                 self._continuous_feature_maxs = None
@@ -2214,12 +4019,16 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                         dense_feature_count,
                     )
                 else:
-                    quantile_cuts = self._derive_dense_feature_quantile_cuts(
-                        flat_values,
-                        row_count,
-                        dense_feature_count,
-                        self.continuous_binning_max_bins,
-                    )
+                    if init_continuous_feature_quantile_cuts is not None:
+                        quantile_cuts = init_continuous_feature_quantile_cuts
+                    else:
+                        quantile_cuts = self._derive_dense_feature_quantile_cuts(
+                            flat_values,
+                            row_count,
+                            dense_feature_count,
+                            self.continuous_binning_max_bins,
+                            tail_bin_fraction=self.tail_bin_fraction,
+                        )
                     self._continuous_feature_quantile_cuts = quantile_cuts
                     self._continuous_feature_sorted_values = None
                     self._continuous_feature_mins = None
@@ -2242,9 +4051,10 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 feature_count=active_dense_training_payload[2],
                 targets=targets,
                 learning_rate=self.learning_rate,
-                max_depth=self.max_depth,
+                max_depth=self._resolved_max_depth(),
                 row_subsample=self.row_subsample,
                 col_subsample=self.col_subsample,
+                colsample_bynode=self.colsample_bynode,
                 min_validation_improvement=self.min_validation_improvement,
                 seed=self.seed,
                 deterministic=self.deterministic,
@@ -2257,17 +4067,22 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 categorical_smoothing=self.categorical_smoothing,
                 categorical_min_samples_leaf=self.categorical_min_samples_leaf,
                 categorical_time_aware=self.categorical_time_aware,
+                categorical_encoding_folds=int(self.categorical_encoding_folds),
                 time_index=time_index,
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
+                quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
                 objective=self._objective_name(),
                 leaf_model=self.leaf_model,
+                pl_split_candidates=self.pl_split_candidates,
                 leaf_solver=self.leaf_solver,
                 dro_radius=self.dro_radius,
                 dro_metric=self.dro_metric,
                 neutralization=self.neutralization,
                 factor_neutralization_lambda=self.factor_neutralization_lambda,
                 factor_penalty=self.factor_penalty,
+                neutralization_per_era=self.neutralization_per_era,
                 factor_exposure_values=factor_exposure_values,
                 factor_exposure_row_count=(
                     factor_exposure_row_count if factor_exposure_values is not None else None
@@ -2296,9 +4111,20 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 dart_sample_type=(
                     self.dart_sample_type if self.boosting_mode == "dart" else None
                 ),
+                dart_skip_drop=(
+                    self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
+                    else None
+                ),
+                poisson_max_delta_step=(
+                    self.poisson_max_delta_step
+                    if self._objective_name() == "poisson"
                     else None
                 ),
                 quantile_alpha=(
@@ -2306,6 +4132,8 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     if self._objective_name() == "quantile"
                     else None
                 ),
+                n_jobs=self.n_jobs,
+                **ranking_sigma_kwargs,
             )
         else:
             train_regression_artifact = _base._load_native_train_regression_artifact()
@@ -2313,9 +4141,10 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 rows=native_training_rows,
                 targets=targets,
                 learning_rate=self.learning_rate,
-                max_depth=self.max_depth,
+                max_depth=self._resolved_max_depth(),
                 row_subsample=self.row_subsample,
                 col_subsample=self.col_subsample,
+                colsample_bynode=self.colsample_bynode,
                 min_validation_improvement=self.min_validation_improvement,
                 seed=self.seed,
                 deterministic=self.deterministic,
@@ -2328,17 +4157,22 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 categorical_smoothing=self.categorical_smoothing,
                 categorical_min_samples_leaf=self.categorical_min_samples_leaf,
                 categorical_time_aware=self.categorical_time_aware,
+                categorical_encoding_folds=int(self.categorical_encoding_folds),
                 time_index=time_index,
                 continuous_binning_strategy=self.continuous_binning_strategy,
                 continuous_binning_max_bins=self.continuous_binning_max_bins,
+                quantile_sketch_max_rows=self.quantile_sketch_max_rows,
+                tail_bin_fraction=self.tail_bin_fraction,
                 objective=self._objective_name(),
                 leaf_model=self.leaf_model,
+                pl_split_candidates=self.pl_split_candidates,
                 leaf_solver=self.leaf_solver,
                 dro_radius=self.dro_radius,
                 dro_metric=self.dro_metric,
                 neutralization=self.neutralization,
                 factor_neutralization_lambda=self.factor_neutralization_lambda,
                 factor_penalty=self.factor_penalty,
+                neutralization_per_era=self.neutralization_per_era,
                 factor_exposure_values=factor_exposure_values,
                 factor_exposure_row_count=(
                     factor_exposure_row_count if factor_exposure_values is not None else None
@@ -2367,9 +4201,20 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 dart_sample_type=(
                     self.dart_sample_type if self.boosting_mode == "dart" else None
                 ),
+                dart_skip_drop=(
+                    self.dart_skip_drop if self.boosting_mode == "dart" else None
+                ),
+                mvs_reg=(
+                    self.mvs_reg if self.boosting_mode == "mvs" else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
+                    else None
+                ),
+                poisson_max_delta_step=(
+                    self.poisson_max_delta_step
+                    if self._objective_name() == "poisson"
                     else None
                 ),
                 quantile_alpha=(
@@ -2377,6 +4222,8 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                     if self._objective_name() == "quantile"
                     else None
                 ),
+                n_jobs=self.n_jobs,
+                **ranking_sigma_kwargs,
             )
 
         self._n_features_in = feature_count
@@ -2398,13 +4245,29 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             "total_fit_seconds": float(total_fit_seconds),
         }
         self._record_fit_neutralization_contract()
+        self._publish_fitted_schema(X, feature_count)
         self._is_fitted = True
+        self._record_post_fit_factor_exposure_diagnostics(
+            X, transformed_factor_exposures
+        )
         return self
 
-    def predict(self, X: object) -> list[float]:
+    @staticmethod
+    def _prediction_array(values: object) -> np.ndarray:
+        if isinstance(values, np.ndarray):
+            return values.reshape(-1)
+        return np.asarray(values, dtype=np.float32).reshape(-1)
+
+    def _check_prediction_feature_count(self, feature_count: int) -> None:
+        if feature_count != self.n_features_in_:
+            raise ValueError(
+                f"X has {feature_count} features, but {type(self).__name__} is expecting "
+                f"{self.n_features_in_} features as input"
+            )
+
+    def predict(self, X: object) -> np.ndarray:
         """Predict using the fitted native artifact."""
-        if not self._is_fitted:
-            raise RuntimeError("GBMRegressor must be fit before predict")
+        self._require_fitted()
         if self._artifact_bytes is None:
             raise RuntimeError("GBMRegressor native artifact is not available")
         # Lazily reconstruct the native predictor after pickle roundtrip.
@@ -2418,6 +4281,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             self._convert_predictor_thresholds_to_float()
         # Convert native categorical columns to integer IDs before prediction.
         X = self._apply_native_cat_mappings_for_predict(X)
+        X = self._validate_numeric_features(X)
         rows: object
         # Fast path: float thresholds + zero-copy numpy — no data copying
         if self._float_thresholds_converted:
@@ -2427,16 +4291,12 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 candidate = self._native_matrix_fast_path_candidate(X)
                 if candidate is not None:
                     arr = _np.ascontiguousarray(candidate, dtype=_np.float32)
-                    if arr.shape[1] != self._n_features_in:
-                        raise ValueError(
-                            f"X feature count {arr.shape[1]} does not match fitted "
-                            f"feature count {self._n_features_in}"
-                        )
+                    self._check_prediction_feature_count(arr.shape[1])
                     predict_numpy = getattr(
                         self._native_predictor_handle, "predict_numpy", None
                     )
                     if callable(predict_numpy):
-                        return list(predict_numpy(arr))
+                        return self._prediction_array(predict_numpy(arr))
             except ImportError:
                 pass
 
@@ -2444,18 +4304,16 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             dense_payload = self._native_matrix_flat_payload(X)
             if dense_payload is not None:
                 flat_values, row_count, feature_count = dense_payload
-                if feature_count != self._n_features_in:
-                    raise ValueError(
-                        f"X feature count {feature_count} does not match fitted feature count "
-                        f"{self._n_features_in}"
-                    )
+                self._check_prediction_feature_count(feature_count)
                 # Float threshold fallback (when bytes path unavailable)
                 if self._float_thresholds_converted:
                     predict_dense = getattr(
                         self._native_predictor_handle, "predict_dense", None
                     )
                     if callable(predict_dense):
-                        return list(predict_dense(flat_values, row_count, feature_count))
+                        return self._prediction_array(
+                            predict_dense(flat_values, row_count, feature_count)
+                        )
 
                 # Use Rust-side fused quantize+predict when native handle is available
                 if self.continuous_binning_strategy == "linear":
@@ -2469,7 +4327,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                             None,
                         )
                         if callable(predict_fn):
-                            return list(
+                            return self._prediction_array(
                                 predict_fn(
                                     flat_values,
                                     row_count,
@@ -2505,7 +4363,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                             None,
                         )
                         if callable(predict_fn):
-                            return list(
+                            return self._prediction_array(
                                 predict_fn(
                                     flat_values,
                                     row_count,
@@ -2559,9 +4417,11 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 flat_values, row_count, feature_count = dense_payload
                 predict_dense = getattr(self._native_predictor_handle, "predict_dense", None)
                 if callable(predict_dense):
-                    return list(predict_dense(flat_values, row_count, feature_count))
+                    return self._prediction_array(
+                        predict_dense(flat_values, row_count, feature_count)
+                    )
                 predictor_predict_batch_dense = _base._load_native_predictor_predict_batch_dense()
-                return list(
+                return self._prediction_array(
                     predictor_predict_batch_dense(
                         self._artifact_bytes, flat_values, row_count, feature_count
                     )
@@ -2569,37 +4429,21 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             if self._float_thresholds_converted:
                 # Float thresholds: send raw (unquantized) rows directly
                 validated_rows = self._validate_rows(X)
-                if len(validated_rows[0]) != self._n_features_in:
-                    raise ValueError(
-                        f"X feature count {len(validated_rows[0])} does not match fitted "
-                        f"feature count {self._n_features_in}"
-                    )
+                self._check_prediction_feature_count(len(validated_rows[0]))
                 rows = validated_rows
             else:
                 quantized_rows = self._quantize_rows_for_prediction(self._validate_rows(X))
-                if len(quantized_rows[0]) != self._n_features_in:
-                    raise ValueError(
-                        f"X feature count {len(quantized_rows[0])} does not match fitted "
-                        f"feature count {self._n_features_in}"
-                    )
+                self._check_prediction_feature_count(len(quantized_rows[0]))
                 rows = quantized_rows
         else:
             dense_payload = self._native_matrix_flat_payload(X)
             if dense_payload is not None:
                 _, _, feature_count = dense_payload
-                if feature_count != self._n_features_in:
-                    raise ValueError(
-                        f"X feature count {feature_count} does not match fitted feature count "
-                        f"{self._n_features_in}"
-                    )
+                self._check_prediction_feature_count(feature_count)
                 rows = dense_payload
             else:
                 validated_rows = self._validate_rows(X)
-                if len(validated_rows[0]) != self._n_features_in:
-                    raise ValueError(
-                        f"X feature count {len(validated_rows[0])} does not match fitted feature count "
-                        f"{self._n_features_in}"
-                    )
+                self._check_prediction_feature_count(len(validated_rows[0]))
                 rows = validated_rows
         if self._native_predictor_handle is not None:
             if isinstance(rows, tuple):
@@ -2607,13 +4451,15 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 if callable(predict_dense):
                     try:
                         flat_values, row_count, feature_count = rows
-                        return list(predict_dense(flat_values, row_count, feature_count))
+                        return self._prediction_array(
+                            predict_dense(flat_values, row_count, feature_count)
+                        )
                     except RuntimeError:
                         self._native_predictor_handle = None
             predict_batch = getattr(self._native_predictor_handle, "predict_batch", None)
             if callable(predict_batch) and not isinstance(rows, tuple):
                 try:
-                    return list(predict_batch(rows))
+                    return self._prediction_array(predict_batch(rows))
                 except RuntimeError:
                     self._native_predictor_handle = None
         if isinstance(rows, tuple):
@@ -2621,7 +4467,7 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
             predictor_predict_batch_canonical_dense = (
                 _base._load_native_predictor_predict_batch_canonical_dense()
             )
-            return list(
+            return self._prediction_array(
                 predictor_predict_batch_canonical_dense(
                     self._artifact_bytes,
                     flat_values,
@@ -2630,7 +4476,91 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
                 )
             )
         predictor_predict_batch_canonical = _base._load_native_predictor_predict_batch_canonical()
-        return list(predictor_predict_batch_canonical(self._artifact_bytes, rows))
+        return self._prediction_array(
+            predictor_predict_batch_canonical(self._artifact_bytes, rows)
+        )
+
+    def apply(self, X: object) -> np.ndarray:
+        """Return the leaf each row lands in, for every tree.
+
+        The result is an ``(n_samples, n_trees)`` int32 array. Leaf indices
+        are numbered ``0..n_leaves - 1`` within each tree, like LightGBM's
+        ``pred_leaf`` and scikit-learn's ``apply``. Single-output models only
+        (regression, binary classification and ranking).
+        """
+        leaf_indices, _ = self._leaf_assignments(X)
+        return leaf_indices.astype(np.int32, copy=False)
+
+    def _leaf_assignments(self, X: object) -> tuple[np.ndarray, np.ndarray]:
+        """Leaf indices and per-tree raw-score contributions, both ``(n, n_trees)``."""
+        if getattr(self, "n_classes_", 2) > 2:
+            raise NotImplementedError(
+                "apply() is not supported for multi-class models yet"
+            )
+        matrix = self._predictor_input_matrix(X)
+        predict_leaf = getattr(self._native_predictor_handle, "predict_leaf_numpy", None)
+        if not callable(predict_leaf):
+            raise RuntimeError("leaf indices require the native AlloyGBM predictor")
+        leaf_indices, leaf_outputs = predict_leaf(matrix)
+        return np.asarray(leaf_indices), np.asarray(leaf_outputs)
+
+    def _ensure_native_predictor_handle(self) -> object:
+        """Build (once) the native predictor handle used for leaf-level access."""
+        self._require_fitted()
+        if self._artifact_bytes is None:
+            raise RuntimeError(f"{type(self).__name__} native artifact is not available")
+        if self._native_predictor_handle is None:
+            self._predictor_needs_rebuild = False
+            self._native_predictor_handle = self._build_native_predictor_handle(
+                self._artifact_bytes, required=True
+            )
+            self._convert_predictor_thresholds_to_float()
+        return self._native_predictor_handle
+
+    def _tree_arrays(self) -> dict:
+        """Every tree's nodes as flat arrays (see ``alloygbm.refit``)."""
+        handle = self._ensure_native_predictor_handle()
+        tree_arrays = getattr(handle, "tree_arrays", None)
+        if not callable(tree_arrays):
+            raise RuntimeError("tree structure requires the native AlloyGBM predictor")
+        return tree_arrays()
+
+    def _predictor_input_matrix(self, X: object) -> np.ndarray:
+        """Rows of ``X`` in the space the native predictor's thresholds use.
+
+        Mirrors ``predict()``: categorical mappings are applied, then rows are
+        passed raw when thresholds are floats, or quantized into the trained
+        bin space otherwise. Returns a C-contiguous float32 matrix.
+        """
+        self._ensure_native_predictor_handle()
+        X = self._apply_native_cat_mappings_for_predict(X)
+        X = self._validate_numeric_features(X)
+        # Mirror predict(): float thresholds take raw values; otherwise rows
+        # are quantized into the bin space the trees were trained in.
+        if self._float_thresholds_converted:
+            candidate = self._native_matrix_fast_path_candidate(X)
+            rows = candidate if candidate is not None else self._validate_rows(X)
+        elif self._uses_continuous_binning:
+            payload = self._native_matrix_flat_payload(X)
+            if payload is not None:
+                flat_values, row_count, feature_count = payload
+                self._check_prediction_feature_count(feature_count)
+                rows = np.asarray(
+                    self._quantize_dense_values_for_prediction(
+                        flat_values, row_count, feature_count
+                    ),
+                    dtype=np.float32,
+                ).reshape(row_count, feature_count)
+            else:
+                rows = self._quantize_rows_for_prediction(self._validate_rows(X))
+        else:
+            candidate = self._native_matrix_fast_path_candidate(X)
+            rows = candidate if candidate is not None else self._validate_rows(X)
+        matrix = np.ascontiguousarray(rows, dtype=np.float32)
+        if matrix.ndim != 2:
+            raise ValueError("X must be a 2D matrix of feature rows")
+        self._check_prediction_feature_count(matrix.shape[1])
+        return matrix
 
     def score(self, X: object, y: object, sample_weight: object = None) -> float:
         """Return R² score for the given test data and labels."""
@@ -2639,6 +4569,12 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
         predictions = self.predict(X)
         targets = self._validate_targets(y)
         return float(r2_score(targets, predictions))
+
+    def __sklearn_is_fitted__(self) -> bool:
+        return bool(self._is_fitted and self._artifact_bytes is not None)
+
+    def _require_fitted(self) -> None:
+        _check_is_fitted(self)
 
     def __sklearn_tags__(self):
         if not hasattr(super(), "__sklearn_tags__"):
@@ -2658,6 +4594,24 @@ class GBMRegressor(_ValidationMixin, _QuantizationMixin, _ShapMixin, _Persistenc
 
     def _more_tags(self):
         return {"allow_nan": True, "requires_y": True}
+
+
+class GBMRegressor(_RegressorMixin, _GBMEstimatorCore):
+    """Gradient Boosted Decision Tree regressor with sklearn-compatible API.
+
+    All constructor parameters are keyword-only and validated when ``fit``
+    starts. The defaults choose the round count by early stopping
+    (``n_estimators="auto"``), the depth (``max_depth="auto"``: 4 for
+    regression-family objectives under the auto policy, otherwise 6) and leaf
+    and sampling regularization from the data (``training_policy="auto"``).
+
+    Objectives: ``"squared_error"`` (default), ``"poisson"``, ``"gamma"``,
+    ``"tweedie"``, ``"quantile"`` or a callable
+    ``objective(y_true, y_pred) -> (gradient, hessian)``.
+
+    See the user guide's *Parameter reference* for every parameter and
+    *Automatic defaults* for what the ``"auto"`` settings do.
+    """
 
 
 # Inject GBMRegressor into _validation's namespace so its static-method bodies

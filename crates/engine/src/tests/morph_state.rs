@@ -71,6 +71,27 @@ fn morph_state_lr_for_iter_clamps_to_last() {
 }
 
 #[test]
+fn morph_leaf_scale_matches_schedule_shrinkage_and_depth_penalty() {
+    let cfg = MorphConfig {
+        morph_warmup_iters: 5,
+        info_score_weight: 0.3,
+        depth_penalty_base: 0.729,
+        balance_penalty: false,
+        morph_rate: 0.4,
+        evolution_pressure: 0.2,
+        lr_schedule: LrSchedule::WarmupCosine { warmup_frac: 0.25 },
+    };
+    let state = MorphState::new(cfg, 1, 20, 0.2);
+    let scale = state.leaf_scale_for_depth(5, 20, 6);
+    let expected_lr = state.lr_for_iter(5);
+    let expected_shrinkage = 1.0 - cfg.morph_rate * (5.0_f32 / 20.0);
+    let expected_depth_penalty = cfg.depth_penalty_base.powf(6.0 / 3.0);
+
+    assert!((scale.total - expected_lr * expected_shrinkage * expected_depth_penalty).abs() < 1e-6);
+    assert!((scale.multiplier - expected_shrinkage * expected_depth_penalty).abs() < 1e-6);
+}
+
+#[test]
 fn morph_state_lr_threshold_scale_constant_lr() {
     let cfg = MorphConfig {
         morph_warmup_iters: 5,
@@ -207,6 +228,33 @@ fn morph_state_is_in_warmup_phase_handles_degenerate_schedules() {
     assert!(!state.is_in_warmup_phase(1));
 }
 
+#[test]
+#[ignore = "release-mode MorphBoost profiling"]
+fn benchmark_morph_ema_preparation() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let pairs: Vec<GradientPair> = (0..8_192)
+        .map(|index| GradientPair {
+            grad: ((index as f32) * 0.013).sin(),
+            hess: 1.0,
+        })
+        .collect();
+    let mut state = MorphState::new(MorphConfig::default(), 1, 100, 0.05);
+    for _ in 0..3 {
+        state.update_ema_from_gradient_pairs(black_box(&pairs), 0);
+    }
+    for _ in 0..7 {
+        let started = Instant::now();
+        for _ in 0..256 {
+            state.update_ema_from_gradient_pairs(black_box(&pairs), 0);
+        }
+        let ns_per_iter = started.elapsed().as_nanos() as f64 / 256.0;
+        println!("benchmark_morph_ema_preparation: ns_per_iter={ns_per_iter:.2}");
+    }
+    black_box(state.ema_stats[0]);
+}
+
 // ── IterationDiagnostics tests ──────────────────────────────────────────
 
 #[test]
@@ -268,6 +316,7 @@ fn iteration_diagnostics_aggregate_per_class_takes_max_effectiveness() {
         neutralization_effectiveness: Some(0.5),
         n_active_rows: 10,
         n_active_features: 2,
+        grn_lambda: None,
     };
     let b = IterationDiagnostics {
         gradient_l2_norm: 2.0,
@@ -278,6 +327,7 @@ fn iteration_diagnostics_aggregate_per_class_takes_max_effectiveness() {
         neutralization_effectiveness: Some(0.75),
         n_active_rows: 10,
         n_active_features: 2,
+        grn_lambda: None,
     };
     let c = IterationDiagnostics {
         gradient_l2_norm: 3.0,
@@ -296,7 +346,7 @@ fn iteration_diagnostics_aggregate_per_class_takes_max_effectiveness() {
 #[test]
 fn poisson_initial_prediction_is_log_of_weighted_mean() {
     let targets = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0];
-    let init = PoissonObjective
+    let init = PoissonObjective::default()
         .initial_prediction(&targets, None)
         .expect("init");
     let expected = ((1.0_f32 + 2.0 + 3.0 + 4.0 + 5.0) / 5.0).ln();
@@ -304,25 +354,115 @@ fn poisson_initial_prediction_is_log_of_weighted_mean() {
 }
 
 #[test]
-fn poisson_gradient_is_mu_minus_y_in_log_space() {
+fn glm_initial_prediction_accumulates_mean_in_f64() {
+    let mut targets = Vec::with_capacity(1_001);
+    targets.push(100_000_000.0_f32);
+    targets.extend(std::iter::repeat_n(1.0_f32, 1_000));
+    let expected_mean = (100_000_000.0_f64 + 1_000.0) / 1_001.0;
+
+    let poisson_init = PoissonObjective::default()
+        .initial_prediction(&targets, None)
+        .expect("poisson init");
+    let gamma_init = GammaObjective::default()
+        .initial_prediction(&targets, None)
+        .expect("gamma init");
+    let tweedie_init = TweedieObjective::new(1.5)
+        .expect("tweedie")
+        .initial_prediction(&targets, None)
+        .expect("tweedie init");
+
+    for init in [poisson_init, gamma_init, tweedie_init] {
+        let mean = f64::from(init).exp();
+        assert!(
+            (mean - expected_mean).abs() < 0.25,
+            "mean={mean} expected={expected_mean}"
+        );
+    }
+}
+
+#[test]
+fn poisson_gradient_uses_stabilized_hessian() {
     let predictions = vec![0.0_f32, 1.0, 2.0];
     let targets = vec![1.0_f32, 2.0, 3.0];
-    let gradients = PoissonObjective
+    let gradients = PoissonObjective::new(0.7)
         .compute_gradients(&predictions, &targets, None)
         .expect("grads");
     for (idx, gp) in gradients.iter().enumerate() {
         let mu = predictions[idx].exp();
         let want_grad = mu - targets[idx];
-        let want_hess = mu;
+        let want_hess = mu * 0.7_f32.exp();
         assert!((gp.grad - want_grad).abs() < 1e-5);
         assert!((gp.hess - want_hess).abs() < 1e-5);
     }
 }
 
 #[test]
+fn poisson_gradient_hessian_stabilizer_is_tunable() {
+    let predictions = vec![0.0_f32, 1.0, 2.0];
+    let targets = vec![1.0_f32, 2.0, 3.0];
+    let gradients = PoissonObjective::new(0.25)
+        .compute_gradients(&predictions, &targets, None)
+        .expect("grads");
+    for (idx, gp) in gradients.iter().enumerate() {
+        let mu = predictions[idx].exp();
+        let want_hess = mu * 0.25_f32.exp();
+        assert!((gp.hess - want_hess).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn glm_losses_accumulate_in_f64() {
+    let mut predictions = Vec::with_capacity(1_001);
+    predictions.push(100_000_000.0_f32.ln());
+    predictions.extend(std::iter::repeat_n(0.0_f32, 1_000));
+    let targets = vec![0.0_f32; predictions.len()];
+
+    let poisson_loss = PoissonObjective::default()
+        .loss(&predictions, &targets, None)
+        .expect("poisson loss");
+    let poisson_expected = (100_000_000.0_f64 + 1_000.0) / 1_001.0;
+    assert!(
+        (f64::from(poisson_loss) - poisson_expected).abs() < 0.05,
+        "poisson_loss={poisson_loss} expected={poisson_expected}"
+    );
+
+    let mut gamma_targets = Vec::with_capacity(1_001);
+    gamma_targets.push(100_000_000.0_f32);
+    gamma_targets.extend(std::iter::repeat_n(2.0_f32, 1_000));
+    let gamma_predictions = vec![0.0_f32; gamma_targets.len()];
+    let gamma_loss = GammaObjective::default()
+        .loss(&gamma_predictions, &gamma_targets, None)
+        .expect("gamma loss");
+    let gamma_big = 100_000_000.0_f64 - 100_000_000.0_f64.ln() - 1.0;
+    let gamma_small = 2.0_f64 - 2.0_f64.ln() - 1.0;
+    let gamma_expected = (gamma_big + 1_000.0 * gamma_small) / 1_001.0;
+    assert!(
+        (f64::from(gamma_loss) - gamma_expected).abs() < 0.05,
+        "gamma_loss={gamma_loss} expected={gamma_expected}"
+    );
+
+    let tweedie = TweedieObjective::new(1.5).expect("tweedie");
+    let tweedie_loss = tweedie
+        .loss(&gamma_predictions, &gamma_targets, None)
+        .expect("tweedie loss");
+    let tweedie_term = |y: f64| {
+        let p = 1.5_f64;
+        let term1 = y.powf(2.0 - p) / ((1.0 - p) * (2.0 - p));
+        let term2 = y / (1.0 - p);
+        let term3 = 1.0 / (2.0 - p);
+        2.0 * (term1 - term2 + term3)
+    };
+    let tweedie_expected = (tweedie_term(100_000_000.0) + 1_000.0 * tweedie_term(2.0)) / 1_001.0;
+    assert!(
+        (f64::from(tweedie_loss) - tweedie_expected).abs() < 0.1,
+        "tweedie_loss={tweedie_loss} expected={tweedie_expected}"
+    );
+}
+
+#[test]
 fn poisson_rejects_negative_targets() {
     let targets = vec![1.0_f32, -0.5, 2.0];
-    let err = PoissonObjective
+    let err = PoissonObjective::default()
         .initial_prediction(&targets, None)
         .unwrap_err();
     assert!(format!("{err:?}").to_lowercase().contains("non-negative"));
@@ -331,7 +471,7 @@ fn poisson_rejects_negative_targets() {
 #[test]
 fn gamma_initial_prediction_is_log_of_weighted_mean() {
     let targets = vec![1.0_f32, 2.0, 4.0, 8.0];
-    let init = GammaObjective
+    let init = GammaObjective::default()
         .initial_prediction(&targets, None)
         .expect("init");
     let expected = ((1.0_f32 + 2.0 + 4.0 + 8.0) / 4.0).ln();
@@ -342,7 +482,7 @@ fn gamma_initial_prediction_is_log_of_weighted_mean() {
 fn gamma_gradient_uses_one_minus_y_over_mu() {
     let predictions = vec![0.0_f32, 1.0];
     let targets = vec![1.0_f32, 4.0];
-    let gradients = GammaObjective
+    let gradients = GammaObjective::default()
         .compute_gradients(&predictions, &targets, None)
         .expect("grads");
     for (idx, gp) in gradients.iter().enumerate() {
@@ -356,7 +496,7 @@ fn gamma_gradient_uses_one_minus_y_over_mu() {
 
 #[test]
 fn gamma_rejects_zero_or_negative_targets() {
-    let err = GammaObjective
+    let err = GammaObjective::default()
         .initial_prediction(&[1.0_f32, 0.0, 3.0], None)
         .unwrap_err();
     let msg = format!("{err:?}").to_lowercase();

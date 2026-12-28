@@ -63,6 +63,116 @@ def test_goss_does_not_regress_significantly_vs_uniform_subsample(regression_dat
     )
 
 
+def test_uniform_row_subsample_updates_all_training_rows_after_commit():
+    rng = np.random.default_rng(20260702)
+    X = rng.normal(size=(1_200, 6)).astype("float32")
+    y = (
+        1.5 * X[:, 0]
+        - 0.8 * X[:, 1]
+        + 0.25 * np.sin(2.0 * X[:, 2])
+        + 0.05 * rng.normal(size=X.shape[0])
+    ).astype("float32")
+    baseline_rmse = float(rmse(y, np.full_like(y, float(np.mean(y)))))
+
+    model = GBMRegressor(
+        n_estimators=120,
+        max_depth=4,
+        learning_rate=0.08,
+        row_subsample=0.5,
+        continuous_binning_strategy="quantile",
+        training_policy="manual",
+        seed=17,
+    ).fit(X, y)
+
+    train_rmse = float(rmse(y, np.asarray(model.predict(X), dtype=np.float64)))
+    assert model.n_estimators_ == 120
+    assert train_rmse < baseline_rmse * 0.55, (
+        f"row_subsample fit should beat the mean predictor by a wide margin; "
+        f"train_rmse={train_rmse:.5f}, baseline_rmse={baseline_rmse:.5f}"
+    )
+
+
+def test_goss_regressor_predictions_do_not_overshoot_simple_target_range():
+    rng = np.random.default_rng(20260703)
+    X = rng.normal(size=(1_200, 6)).astype("float32")
+    y = (
+        1.5 * X[:, 0]
+        - 0.8 * X[:, 1]
+        + 0.25 * np.sin(2.0 * X[:, 2])
+        + 0.05 * rng.normal(size=X.shape[0])
+    ).astype("float32")
+    baseline_rmse = float(rmse(y, np.full_like(y, float(np.mean(y)))))
+
+    model = GBMRegressor(
+        n_estimators=120,
+        max_depth=4,
+        learning_rate=0.08,
+        boosting_mode="goss",
+        goss_top_rate=0.2,
+        goss_other_rate=0.2,
+        continuous_binning_strategy="quantile",
+        training_policy="manual",
+        seed=17,
+    ).fit(X, y)
+
+    preds = np.asarray(model.predict(X), dtype=np.float64)
+    train_rmse = float(rmse(y, preds))
+    target_span = float(np.max(y) - np.min(y))
+    allowed_low = float(np.min(y)) - 0.25 * target_span
+    allowed_high = float(np.max(y)) + 0.25 * target_span
+    assert model.n_estimators_ == 120
+    assert train_rmse < baseline_rmse * 0.65, (
+        f"GOSS should not diverge beyond a mean predictor; "
+        f"train_rmse={train_rmse:.5f}, baseline_rmse={baseline_rmse:.5f}"
+    )
+    assert float(np.min(preds)) >= allowed_low
+    assert float(np.max(preds)) <= allowed_high
+
+
+@pytest.mark.parametrize(
+    ("boosting_mode", "row_subsample", "goss_top_rate", "goss_other_rate"),
+    [
+        ("standard", 0.5, None, None),
+        ("goss", 1.0, 0.2, 0.2),
+    ],
+)
+def test_sampled_scalar_fits_are_bitwise_repeatable_and_complete(
+    boosting_mode, row_subsample, goss_top_rate, goss_other_rate
+):
+    rng = np.random.default_rng(20260801)
+    X = rng.normal(size=(640, 5)).astype("float32")
+    y = (
+        1.4 * X[:, 0]
+        - 0.7 * X[:, 1]
+        + 0.2 * np.sin(X[:, 2])
+        + 0.03 * rng.normal(size=X.shape[0])
+    ).astype("float32")
+    kwargs = dict(
+        n_estimators=40,
+        max_depth=3,
+        learning_rate=0.08,
+        boosting_mode=boosting_mode,
+        row_subsample=row_subsample,
+        continuous_binning_strategy="quantile",
+        training_policy="manual",
+        seed=29,
+    )
+    if goss_top_rate is not None:
+        kwargs.update(goss_top_rate=goss_top_rate, goss_other_rate=goss_other_rate)
+
+    first = GBMRegressor(**kwargs).fit(X, y)
+    second = GBMRegressor(**kwargs).fit(X, y)
+    first_predictions = np.asarray(first.predict(X), dtype=np.float32)
+    second_predictions = np.asarray(second.predict(X), dtype=np.float32)
+
+    assert first.n_estimators_ == kwargs["n_estimators"]
+    assert second.n_estimators_ == kwargs["n_estimators"]
+    assert first.artifact_bytes == second.artifact_bytes
+    np.testing.assert_array_equal(first_predictions, second_predictions)
+    assert np.all(np.isfinite(first_predictions))
+    assert float(rmse(y, first_predictions)) < float(rmse(y, np.full_like(y, np.mean(y)))) * 0.6
+
+
 def test_goss_classifier_binary_trains_and_predicts():
     rng = np.random.default_rng(20260518)
     X = rng.normal(size=(1_000, 6)).astype("float32")
@@ -113,13 +223,15 @@ def test_goss_now_supported_on_multiclass():
     assert model.predict_proba(X).shape == (300, 3)
 
 
-def test_goss_rejects_invalid_rate_ranges():
-    with pytest.raises(ValueError, match=r"goss_top_rate"):
-        GBMRegressor(boosting_mode="goss", goss_top_rate=0.0, goss_other_rate=0.1)
-    with pytest.raises(ValueError, match=r"goss_other_rate"):
-        GBMRegressor(boosting_mode="goss", goss_top_rate=0.2, goss_other_rate=1.5)
-    with pytest.raises(ValueError, match=r"<= 1.0"):
-        GBMRegressor(boosting_mode="goss", goss_top_rate=0.7, goss_other_rate=0.5)
+def test_goss_rejects_invalid_rate_ranges(regression_data):
+    X, y = regression_data
+    for kwargs, match in (
+        ({"goss_top_rate": 0.0, "goss_other_rate": 0.1}, r"goss_top_rate"),
+        ({"goss_top_rate": 0.2, "goss_other_rate": 1.5}, r"goss_other_rate"),
+        ({"goss_top_rate": 0.7, "goss_other_rate": 0.5}, r"<= 1.0"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            GBMRegressor(boosting_mode="goss", **kwargs).fit(X, y)
 
 
 def test_dart_basic_construction_works():
@@ -130,9 +242,10 @@ def test_dart_basic_construction_works():
     assert m.dart_max_drop == 5
 
 
-def test_unknown_boosting_mode_rejected():
+def test_unknown_boosting_mode_rejected(regression_data):
+    X, y = regression_data
     with pytest.raises(ValueError, match=r"boosting_mode"):
-        GBMRegressor(boosting_mode="not_a_mode")
+        GBMRegressor(boosting_mode="not_a_mode").fit(X, y)
 
 
 def test_default_boosting_mode_is_standard_and_bytewise_compatible():

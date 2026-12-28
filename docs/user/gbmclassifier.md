@@ -1,143 +1,112 @@
 # GBMClassifier
 
-`GBMClassifier` is the binary classification estimator in AlloyGBM.
+`GBMClassifier` handles binary and multiclass classification. It takes the same
+constructor parameters as `GBMRegressor` (see the
+[Parameter reference](parameters.md)); the objective is chosen from the
+labels:
 
-## Overview
-
-`GBMClassifier` extends `GBMRegressor` with a binary cross-entropy (log-loss)
-objective. Predictions are probabilities obtained via sigmoid transform. When
-sklearn is available, `GBMClassifier` inherits `ClassifierMixin` for full
-pipeline compatibility.
-
-## Quick Example
-
-```python
-from alloygbm import GBMClassifier, accuracy, log_loss
-
-model = GBMClassifier(
-    learning_rate=0.05,
-    max_depth=6,
-    n_estimators=500,
-    deterministic=True,
-    seed=7,
-)
-model.fit(X_train, y_train)
-
-labels = model.predict(X_test)
-probas = model.predict_proba(X_test)
-
-print("accuracy:", accuracy(y_test, labels))
-print("log_loss:", log_loss(y_test, probas[:, 1]))
-```
-
-## Parameters
-
-All parameters from `GBMRegressor` are accepted, including:
-- `leaf_solver="dro"` for robust scalar leaves (see
-  [GBMRegressor — DRO Leaf Solver](gbmregressor.md#dro-leaf-solver)). It works
-  for binary and multi-class classification and requires `leaf_model="constant"`.
-- `neutralization="per_round_gradient"` or `neutralization="split_penalty"` with
-  `fit(..., factor_exposures=F)` for training-time factor/gradient
-  neutralization. `neutralization="pre_target"` is rejected for classifiers
-  because target residualization is not well-defined for class labels. See
-  [GBMRegressor — Factor-Neutral Boosting](gbmregressor.md#factor-neutral-boosting).
-- `leaf_model="linear"` for piecewise-linear leaves (see
-  [GBMRegressor — Piecewise-Linear Leaves](gbmregressor.md#piecewise-linear-leaves)).
-  Multi-class softmax fits each per-class tree sequence with linear leaves
-  independently. Pair with `lambda_l2 >= 0.01` for weight stability.
-- `training_mode="morph"` and the rest of the MorphBoost / LR-schedule parameters
-  (`morph_rate`, `evolution_pressure`, `morph_warmup_iters`, `info_score_weight`,
-  `depth_penalty_base`, `balance_penalty`, `lr_schedule`, `lr_warmup_frac`).
-  `leaf_model="linear"` and `training_mode="morph"` can be combined.
-  See [MorphBoost](morphboost.md) for the full reference.
-- `interaction_constraints=[[...]]` for LightGBM-compatible interaction
-  constraints across both level-wise and leaf-wise tree builders (see
-  [GBMRegressor — Constraints](gbmregressor.md#constraints)).
-- `warm_start=True` / `init_model` for incremental training. Neutralized
-  warm-start is supported when the caller resupplies the same
-  `factor_exposures` matrix used for the initial fit.
-- `diagnostics_per_round_` is populated after `fit()` with per-round gradient
-  statistics, sampling counts, and (when factor neutralization is active)
-  the `neutralization_effectiveness` score.
-- `boosting_mode="goss"` with `goss_top_rate` / `goss_other_rate` for
-  LightGBM-style gradient-based one-side sampling or DART (Dropouts
-  meet MART) on **binary** targets (see
-  [GBMRegressor — Boosting Mode](gbmregressor.md#boosting-mode)).
-  Multi-class softmax rejects non-`"standard"` boosting modes with a
-  clear error (per-class gradient scoring is tracked as a v0.10.x
-  follow-up for both GOSS and DART).
-
-The objective is always binary cross-entropy and is not configurable.
+- **Two classes:** binary log loss, one tree per round, sigmoid
+  probabilities.
+- **Three or more classes:** softmax cross-entropy, with one tree per class per
+  round or vector-leaf trees ([below](#multiclass)).
 
 ```python
-# MorphBoost on binary classification
-model = GBMClassifier(
-    n_estimators=500,
-    learning_rate=0.05,
-    training_mode="morph",
-    seed=7,
-)
+from alloygbm import GBMClassifier
+
+clf = GBMClassifier(seed=7).fit(X_train, y_train)
+labels = clf.predict(X_test)
+proba = clf.predict_proba(X_test)
 ```
 
-## Target Requirements
+## Labels
 
-- `y` must contain only values in `{0, 1}` (or `{0.0, 1.0}`)
-- Both classes must be present in the training targets
+`y` can hold numbers, booleans or strings. `classes_` stores the distinct
+labels in sorted order, and `predict` returns labels in their original dtype.
+Every class needs at least one training row; the automatic-rounds holdout is
+stratified by class and falls back to fixed rounds when a class has a single
+row.
+
+There is no `scale_pos_weight`; use `sample_weight` for class imbalance.
 
 ## Methods
 
-### `fit(X, y, *, sample_weight=None, eval_set=None, factor_exposures=None, ...)`
+| Method | Returns |
+| --- | --- |
+| `predict(X)` | Labels as a NumPy array. Binary: the second class when its probability is at least 0.5; multiclass: the most probable class. |
+| `predict_proba(X)` | `(n_rows, n_classes)` probabilities, columns in `classes_` order. Multiclass rows are renormalized in float64. |
+| `predict_log_proba(X)` | Exactly `log(predict_proba(X))`. |
+| `score(X, y, sample_weight=None)` | Accuracy. |
+| `apply(X)` | Leaf indices; binary only (multiclass raises `NotImplementedError`). |
+| `shap_values`, `shap_interaction_values`, `feature_importances` | See [Explanations](explanations.md). Binary values are in log-odds; multiclass returns one set per class. |
 
-Trains the classifier. Accepts the same keyword arguments as
-`GBMRegressor.fit()`. Returns `self`.
+`fit` accepts the same keyword arguments as
+[`GBMRegressor.fit`](gbmregressor.md#fitting), including `eval_set`,
+`time_limit` and `callbacks`. Early stopping and `best_score_` use log loss on
+the validation set.
 
-### `predict(X) -> list[int]`
+Extra fitted attributes: `classes_`, `n_classes_`, and for multiclass fits
+`multiclass_strategy_`.
 
-Returns class labels (0 or 1) by thresholding probabilities at 0.5.
+## Objectives
 
-### `predict_proba(X) -> np.ndarray`
+`objective` accepts only `None` (automatic) or, for binary targets, a callable
+custom objective. String objectives such as `"poisson"` or `"quantile"` raise
+and point you to `GBMRegressor` or `GBMRanker`.
 
-Returns an array of shape `(n_samples, 2)` with columns `[P(y=0), P(y=1)]`.
-This is the standard sklearn classifier probability interface.
+## Automatic defaults
 
-### `predict_log_proba(X) -> np.ndarray`
+Under `training_policy="auto"`, binary classifiers use leaf `lambda_l2=3.0`,
+`min_child_hessian=0.1`, row subsampling 0.8 and two extra Newton steps per
+leaf; multiclass classifiers use leaf `lambda_l2=3.0`, row subsampling 0.8 and
+split-score noise 1.0. `max_depth="auto"` is 6. See
+[Automatic defaults](defaults.md).
 
-Returns log-probabilities of shape `(n_samples, 2)`.
+## Multiclass
 
-## Post-Fit Attributes
+`multiclass_strategy` chooses the tree layout:
 
-In addition to the standard `GBMRegressor` post-fit attributes:
+- `"per_class_trees"`: each round grows one tree per class.
+- `"vector_leaves"`: each round grows one tree whose splits are scored on the
+  sum of the per-class gains and whose leaves hold one Newton step per class
+  (like XGBoost's `multi_strategy="multi_output_tree"`). A vector-leaf round
+  costs about as much as one per-class round but usually needs about twice as
+  many rounds, so automatic rounds double their cap to 4,000.
+- `"auto"` (default): vector leaves with at least 10 classes and 1,000
+  training rows under the auto policy, per-class trees otherwise. In a sweep of
+  14 datasets, vector leaves won with 10 or more classes and mostly lost with
+  fewer classes or under 1,000 rows.
 
-- `classes_: list[int]` -- always `[0, 1]`
-- `n_classes_: int` -- always `2`
+Vector leaves are saved as per-class trees that share one structure, so
+prediction, SHAP and saved models work the same way. They are not available
+with MorphBoost, linear leaves, DRO leaves, `neutralization="split_penalty"`,
+interaction constraints or native categorical splits.
 
-## sklearn Compatibility
+Related settings:
 
-When sklearn is installed, `GBMClassifier`:
+- `multiclass_hessian`: `"diagonal"` (default, `p(1-p)`), `"full"` (the full
+  softmax Hessian in each vector leaf's solve; at most 16 classes, no factor
+  neutralization) or `"abs_residual"` (`|p - y|`, which bounds each step).
+  `"full"` makes `"auto"` choose vector leaves.
+- `multiclass_sketch` and `multiclass_sketch_dim` (SketchBoost; Iosipoi &
+  Vakhrushev, 2022): score vector-leaf splits on `multiclass_sketch_dim`
+  columns derived from the class gradients instead of all of them, so
+  histograms cost about `dim / n_classes` as much. Leaves still solve on every
+  class. `"random_projection"` uses a Gaussian projection, `"random_sampling"`
+  samples classes by gradient norm, and `"top_outputs"` keeps the classes with
+  the largest gradient norms. A sketch makes `"auto"` choose vector leaves and
+  raises with `"per_class_trees"`.
+- Categorical target encoding produces one encoded column per class; SHAP and
+  feature importances fold them back into the original feature.
 
-- inherits from `ClassifierMixin`
-- works with `cross_val_score`, `GridSearchCV`, `Pipeline`
-- implements `__sklearn_tags__` and `_more_tags`
-- `score(X, y)` returns accuracy (the sklearn classifier convention)
+## Not supported
 
-## Early Stopping
+- `colsample_bynode < 1.0`, monotone constraints, `apply` and GLM or quantile
+  objectives on multiclass fits.
+- `neutralization="pre_target"` on any classifier (target residualization is
+  not defined for labels). The other neutralization modes work.
 
-Early stopping monitors log-loss on the validation set when `eval_set` is
-provided:
+## scikit-learn
 
-```python
-model = GBMClassifier(
-    n_estimators=2000,
-    early_stopping_rounds=50,
-    deterministic=True,
-    seed=7,
-)
-model.fit(X_train, y_train, eval_set=(X_valid, y_valid))
-print(model.best_iteration_)
-print(model.best_score_)
-```
-
-## Current Scope
-
-- Binary cross-entropy and multi-class softmax objectives are supported.
-- No `scale_pos_weight` parameter (use `sample_weight` for class imbalance).
+With scikit-learn installed, `GBMClassifier` is a `ClassifierMixin` estimator:
+it works with `clone`, `Pipeline`, `cross_val_score` and the model-selection
+searches, and CI runs scikit-learn's estimator checks against it.

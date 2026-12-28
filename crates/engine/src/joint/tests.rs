@@ -1,6 +1,228 @@
-use super::helpers::effective_neutralization_config;
+use super::fit::compute_joint_gradients;
+use super::helpers::{
+    effective_neutralization_config, walk_tree_into_predictions,
+    walk_tree_into_predictions_and_accumulator,
+};
 use super::*;
-use alloygbm_core::{BinnedMatrix, GradientPair, TrainParams, TreeGrowth};
+use crate::TrainedStump;
+use alloygbm_core::{
+    BinnedMatrix, GradientPair, LeafValue, NodeStats, SplitCandidate, TrainParams, TreeGrowth,
+};
+
+fn assert_joint_close(actual: &[Vec<f32>], expected: &[Vec<f32>], tolerance: f32) {
+    assert_eq!(actual.len(), expected.len(), "output counts differ");
+    for (output, (actual_rows, expected_rows)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(
+            actual_rows.len(),
+            expected_rows.len(),
+            "row counts differ for output {output}"
+        );
+        for (row, (&actual_value, &expected_value)) in
+            actual_rows.iter().zip(expected_rows).enumerate()
+        {
+            assert!(
+                (actual_value - expected_value).abs() <= tolerance,
+                "output {output}, row {row}: expected {expected_value}, got {actual_value}"
+            );
+        }
+    }
+}
+
+fn joint_repeated_walk_predictions(
+    summary: &JointTrainingSummary,
+    binned_matrix: &BinnedMatrix,
+    feature_count: usize,
+) -> Vec<Vec<f32>> {
+    let n_rows = binned_matrix.row_count;
+    let mut predictions: Vec<Vec<f32>> = summary
+        .baselines
+        .iter()
+        .map(|&baseline| vec![baseline; n_rows])
+        .collect();
+    let mut start = 0_usize;
+    while start < summary.model.stumps.len() {
+        let tree_id = summary.model.stumps[start].split.node_id / TREE_NODE_STRIDE;
+        let mut end = start + 1;
+        while end < summary.model.stumps.len()
+            && summary.model.stumps[end].split.node_id / TREE_NODE_STRIDE == tree_id
+        {
+            end += 1;
+        }
+        let tree_weight = summary.model.stumps[start].tree_weight;
+        assert!(
+            summary.model.stumps[start..end]
+                .iter()
+                .all(|stump| (stump.tree_weight - tree_weight).abs() <= f32::EPSILON),
+            "tree {tree_id} has inconsistent DART weights"
+        );
+        walk_tree_into_predictions(
+            &summary.model.stumps[start..end],
+            binned_matrix,
+            feature_count,
+            n_rows,
+            summary.baselines.len(),
+            &mut predictions,
+            1.0,
+            tree_weight,
+        );
+        start = end;
+    }
+    predictions
+}
+
+fn joint_dart_aggregate_tree() -> Vec<TrainedStump> {
+    let stats = NodeStats {
+        grad_sum: 0.0,
+        hess_sum: 1.0,
+        grad_sq_sum: 0.0,
+        row_count: 4,
+    };
+    vec![
+        TrainedStump {
+            split: SplitCandidate {
+                node_id: 0,
+                feature_index: 0,
+                threshold_bin: 1,
+                gain: 1.0,
+                default_left: false,
+                is_categorical: false,
+                categorical_bitset: None,
+                left_stats: stats.clone(),
+                right_stats: stats.clone(),
+            },
+            left_leaf_value: LeafValue::Scalar(0.0),
+            right_leaf_value: LeafValue::Scalar(0.0),
+            tree_weight: 1.0,
+            multi_output_leaf_values: Some((vec![1.0, 2.0], vec![-1.0, -2.0])),
+        },
+        TrainedStump {
+            split: SplitCandidate {
+                node_id: 1,
+                feature_index: 0,
+                threshold_bin: 0,
+                gain: 1.0,
+                default_left: false,
+                is_categorical: false,
+                categorical_bitset: None,
+                left_stats: stats.clone(),
+                right_stats: stats,
+            },
+            left_leaf_value: LeafValue::Scalar(0.0),
+            right_leaf_value: LeafValue::Scalar(0.0),
+            tree_weight: 1.0,
+            multi_output_leaf_values: Some((vec![3.0, 4.0], vec![5.0, 6.0])),
+        },
+    ]
+}
+
+#[test]
+fn joint_dart_aggregate_walker_matches_repeated_walks() {
+    let binned = BinnedMatrix::new(4, 1, 3, vec![0, 1, 2, 3]).expect("binned");
+    let tree = joint_dart_aggregate_tree();
+    let old_weight = 0.25;
+    let initial = vec![vec![10.0; 4], vec![-10.0; 4]];
+
+    let mut optimized_predictions = initial.clone();
+    let mut aggregate = vec![vec![0.0; 4], vec![0.0; 4]];
+    walk_tree_into_predictions_and_accumulator(
+        &tree,
+        &binned,
+        1,
+        4,
+        2,
+        &mut optimized_predictions,
+        &mut aggregate,
+        -1.0,
+        old_weight,
+    )
+    .expect("aggregate walk");
+
+    let mut reference_predictions = initial;
+    walk_tree_into_predictions(
+        &tree,
+        &binned,
+        1,
+        4,
+        2,
+        &mut reference_predictions,
+        -1.0,
+        old_weight,
+    );
+    let mut reference_contribution = vec![vec![0.0; 4], vec![0.0; 4]];
+    walk_tree_into_predictions(
+        &tree,
+        &binned,
+        1,
+        4,
+        2,
+        &mut reference_contribution,
+        1.0,
+        old_weight,
+    );
+
+    assert_joint_close(&optimized_predictions, &reference_predictions, 1.0e-6);
+    assert_joint_close(&aggregate, &reference_contribution, 1.0e-6);
+}
+
+#[test]
+fn joint_dart_aggregate_walker_rejects_wrong_output_count_without_updates() {
+    let binned = BinnedMatrix::new(4, 1, 3, vec![0, 1, 2, 3]).expect("binned");
+    let tree = joint_dart_aggregate_tree();
+    let mut predictions = vec![vec![10.0; 4]];
+    let mut aggregate = vec![vec![0.0; 4], vec![0.0; 4]];
+    let prediction_before = predictions.clone();
+    let aggregate_before = aggregate.clone();
+
+    let error = walk_tree_into_predictions_and_accumulator(
+        &tree,
+        &binned,
+        1,
+        4,
+        2,
+        &mut predictions,
+        &mut aggregate,
+        -1.0,
+        0.25,
+    )
+    .expect_err("wrong output count must error");
+
+    assert!(
+        error.contains("prediction output count"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(predictions, prediction_before);
+    assert_eq!(aggregate, aggregate_before);
+}
+
+#[test]
+fn joint_dart_aggregate_walker_rejects_wrong_row_count_without_updates() {
+    let binned = BinnedMatrix::new(4, 1, 3, vec![0, 1, 2, 3]).expect("binned");
+    let tree = joint_dart_aggregate_tree();
+    let mut predictions = vec![vec![10.0; 4], vec![-10.0; 4]];
+    let mut aggregate = vec![vec![0.0; 4], vec![0.0; 3]];
+    let prediction_before = predictions.clone();
+    let aggregate_before = aggregate.clone();
+
+    let error = walk_tree_into_predictions_and_accumulator(
+        &tree,
+        &binned,
+        1,
+        4,
+        2,
+        &mut predictions,
+        &mut aggregate,
+        -1.0,
+        0.25,
+    )
+    .expect_err("wrong row count must error");
+
+    assert!(
+        error.contains("accumulator output 1 row count"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(predictions, prediction_before);
+    assert_eq!(aggregate, aggregate_before);
+}
 
 #[test]
 fn joint_pre_target_residualizes_targets() {
@@ -40,7 +262,7 @@ fn joint_pre_target_residualizes_targets() {
         let predictor =
             JointPredictor::from_artifact_bytes(&bytes, summary.baselines.clone()).expect("load");
         (0..row_count)
-            .map(|r| predictor.predict_row(&[binned.bins[r] as f32]))
+            .map(|r| predictor.predict_row(&[binned.row_bin(r) as f32]))
             .collect()
     };
 
@@ -320,7 +542,7 @@ fn joint_per_round_gradient_neutralization_changes_model() {
         let predictor =
             JointPredictor::from_artifact_bytes(&bytes, summary.baselines.clone()).expect("load");
         (0..row_count)
-            .map(|r| predictor.predict_row(&[binned.bins[r] as f32]))
+            .map(|r| predictor.predict_row(&[binned.row_bin(r) as f32]))
             .collect()
     };
 
@@ -438,12 +660,19 @@ fn joint_objective_parses_supported_names() {
         JointObjective::RankNdcg
     );
     assert_eq!(
+        JointObjective::parse_with_ranking_sigma("rank:pairwise", 2.0).unwrap(),
+        JointObjective::RankPairwiseWithSigma { sigma: 2.0 }
+    );
+    assert!(JointObjective::parse_with_ranking_sigma("rank:ndcg", 0.0).is_err());
+    assert_eq!(
         JointObjective::parse("queryrmse").unwrap(),
         JointObjective::QueryRmse
     );
     assert_eq!(
         JointObjective::parse("poisson").unwrap(),
-        JointObjective::Poisson
+        JointObjective::Poisson {
+            max_delta_step: 0.7,
+        }
     );
     assert_eq!(
         JointObjective::parse("gamma").unwrap(),
@@ -474,7 +703,10 @@ fn joint_objective_new_variants_initial_predictions_and_gradients() {
     let targets = [1.0_f32, 2.0, 3.0, 4.0];
 
     // Poisson initial prediction: ln(mean(y)) = ln(2.5)
-    let poisson_base = JointObjective::Poisson.initial_prediction(&targets);
+    let poisson_base = JointObjective::Poisson {
+        max_delta_step: 0.7,
+    }
+    .initial_prediction(&targets);
     assert!((poisson_base - 2.5_f32.ln()).abs() < 1e-6);
 
     // Gamma initial prediction: ln(mean(y)) = ln(2.5)
@@ -494,9 +726,11 @@ fn joint_objective_new_variants_initial_predictions_and_gradients() {
 
     // Gradients computation
     let predictions = [1.0_f32, 1.0, 1.0, 1.0];
-    let grad_pairs = JointObjective::Poisson
-        .compute_gradients(&predictions, &targets, None)
-        .unwrap();
+    let grad_pairs = JointObjective::Poisson {
+        max_delta_step: 0.7,
+    }
+    .compute_gradients(&predictions, &targets, None)
+    .unwrap();
     assert_eq!(grad_pairs.len(), 4);
 
     let grad_pairs_gamma = JointObjective::Gamma
@@ -515,6 +749,119 @@ fn joint_objective_new_variants_initial_predictions_and_gradients() {
         .compute_gradients(&predictions, &targets, None)
         .unwrap();
     assert_eq!(grad_pairs_quantile.len(), 4);
+}
+
+#[test]
+fn joint_compute_gradients_helper_preserves_output_order_and_errors() {
+    let predictions = vec![vec![0.0_f32, 0.5, 1.0], vec![1.0_f32, 1.5, 2.0]];
+    let targets = [vec![0.0_f32, 1.0, 2.0], vec![1.0_f32, 2.0, 3.0]];
+    let target_refs: Vec<&[f32]> = targets.iter().map(Vec::as_slice).collect();
+    let objectives = vec![JointObjective::SquaredError, JointObjective::SquaredError];
+
+    let gradients =
+        compute_joint_gradients(&predictions, &target_refs, &objectives, None).expect("gradients");
+    assert_eq!(gradients.len(), 2);
+    assert_eq!(gradients[0].len(), 3);
+    assert_eq!(gradients[1].len(), 3);
+    assert!((gradients[0][1].grad + 0.5).abs() < 1e-6);
+    assert!((gradients[1][1].grad + 0.5).abs() < 1e-6);
+
+    let err = compute_joint_gradients(
+        &predictions,
+        &target_refs,
+        &[JointObjective::SquaredError, JointObjective::RankNdcg],
+        None,
+    )
+    .expect_err("ranking objective should require groups");
+    assert!(
+        err.contains("rank:ndcg objective requires group identifiers"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn joint_ranking_sigma_scales_pairwise_and_ndcg_gradients() {
+    let predictions = vec![0.0_f32, 1.0, -0.5, 0.25];
+    let targets = vec![3.0_f32, 0.0, 2.0, 1.0];
+    let group_id = vec![0_u32, 0, 0, 0];
+
+    let default = JointObjective::RankPairwise
+        .compute_gradients(&predictions, &targets, Some(&group_id))
+        .expect("default sigma gradients");
+    let sharper = JointObjective::RankPairwiseWithSigma { sigma: 2.0 }
+        .compute_gradients(&predictions, &targets, Some(&group_id))
+        .expect("custom sigma gradients");
+
+    assert_ne!(default, sharper);
+    assert!(
+        sharper
+            .iter()
+            .zip(default.iter())
+            .any(|(a, b)| (a.grad - b.grad).abs() > 1e-6)
+    );
+
+    let default_ndcg = JointObjective::RankNdcg
+        .compute_gradients(&predictions, &targets, Some(&group_id))
+        .expect("default sigma ndcg gradients");
+    let sharper_ndcg = JointObjective::RankNdcgWithSigma { sigma: 2.0 }
+        .compute_gradients(&predictions, &targets, Some(&group_id))
+        .expect("custom sigma ndcg gradients");
+
+    assert_ne!(default_ndcg, sharper_ndcg);
+    assert!(
+        sharper_ndcg
+            .iter()
+            .zip(default_ndcg.iter())
+            .any(|(a, b)| (a.grad - b.grad).abs() > 1e-6)
+    );
+}
+
+#[test]
+fn joint_lambdarank_truncation_level_limits_ndcg_pairs() {
+    let predictions = vec![3.0_f32, 2.0, 1.0];
+    let targets = vec![0.0_f32, 2.0, 1.0];
+    let group_id = vec![0_u32, 0, 0];
+
+    let full = JointObjective::RankNdcg
+        .compute_gradients(&predictions, &targets, Some(&group_id))
+        .expect("full gradients");
+    let truncated = JointObjective::RankNdcgWithOptions {
+        sigma: 1.0,
+        truncation_level: Some(1),
+        normalize_lambdas: false,
+    }
+    .compute_gradients(&predictions, &targets, Some(&group_id))
+    .expect("truncated gradients");
+
+    assert_ne!(full, truncated);
+    assert!(
+        truncated[1].hess < full[1].hess,
+        "doc outside top-1 should lose the pair against doc 2"
+    );
+}
+
+#[test]
+fn joint_lambdarank_normalize_changes_ndcg_gradients() {
+    let predictions = vec![2.0_f32, 0.5, -1.0];
+    let targets = vec![2.0_f32, 0.0, 1.0];
+    let group_id = vec![0_u32, 0, 0];
+
+    let unnormalized = JointObjective::RankNdcg
+        .compute_gradients(&predictions, &targets, Some(&group_id))
+        .expect("unnormalized gradients");
+    let normalized = JointObjective::RankNdcgWithOptions {
+        sigma: 1.0,
+        truncation_level: None,
+        normalize_lambdas: true,
+    }
+    .compute_gradients(&predictions, &targets, Some(&group_id))
+    .expect("normalized gradients");
+
+    assert_ne!(unnormalized, normalized);
+    assert!(
+        normalized.iter().all(|pair| pair.hess > 0.0),
+        "normalization should preserve positive Hessians"
+    );
 }
 
 #[test]
@@ -723,8 +1070,12 @@ fn joint_round_trip_max_depth_two_matches_training_predictions() {
 
     // Build the dense f32 feature matrix that matches the binned layout
     // for prediction (raw bin values are passed as features).
-    let row_f =
-        |i: usize| -> Vec<f32> { vec![binned.bins[i * 2] as f32, binned.bins[i * 2 + 1] as f32] };
+    let row_f = |i: usize| -> Vec<f32> {
+        vec![
+            binned.row_bin(i * 2) as f32,
+            binned.row_bin(i * 2 + 1) as f32,
+        ]
+    };
     let p0 = predictor.predict_row(&row_f(0)); // (bin 0, bin 0)
     let p2 = predictor.predict_row(&row_f(2)); // (bin 0, bin 1)
     let p6 = predictor.predict_row(&row_f(6)); // (bin 3, bin 0)
@@ -949,6 +1300,111 @@ fn joint_row_subsample_changes_trees_deterministically_per_seed() {
         (leaf_a.0[0] - leaf_full.0[0]).abs() > 1e-6 || (leaf_a.1[0] - leaf_full.1[0]).abs() > 1e-6,
         "row_subsample=0.5 should produce different leaves from row_subsample=1.0"
     );
+}
+
+#[test]
+fn joint_row_subsample_full_walk_predictions_do_not_diverge() {
+    // Special-modes review 2026-07-02 requested the same row_subsample
+    // divergence A/B on the joint path that caught the scalar trainer bug.
+    // The joint trainer is expected to fit each sampled tree on the sampled
+    // root rows, then walk the accepted tree over every training row when
+    // updating subsequent-round predictions.
+    let n_rows = 1_200usize;
+    let feature_count = 6usize;
+    let mut bins: Vec<u8> = Vec::with_capacity(n_rows * feature_count);
+    for row in 0..n_rows {
+        for feature in 0..feature_count {
+            let value = ((row * 37 + feature * 19 + (row / 7) * 11) % 64) as u8;
+            bins.push(value);
+        }
+    }
+    let binned = BinnedMatrix::new(n_rows, feature_count, 63, bins).expect("binned");
+
+    let mut target_0 = Vec::with_capacity(n_rows);
+    let mut target_1 = Vec::with_capacity(n_rows);
+    for row in 0..n_rows {
+        let f0 = binned.row_bin(row * feature_count) as f32 / 63.0;
+        let f1 = binned.row_bin(row * feature_count + 1) as f32 / 63.0;
+        let f2 = binned.row_bin(row * feature_count + 2) as f32 / 63.0;
+        let f3 = binned.row_bin(row * feature_count + 3) as f32 / 63.0;
+        let noise = ((row as f32) * 0.173).sin() * 0.025;
+        target_0.push(1.5 * f0 - 0.8 * f1 + 0.25 * (4.0 * f2).sin() + noise);
+        target_1.push(-1.1 * f0 + 0.7 * f3 + 0.2 * (3.0 * f1).cos() - noise);
+    }
+    let targets_per_output = vec![target_0, target_1];
+
+    let params = TrainParams {
+        max_depth: 4,
+        min_data_in_leaf: 5,
+        lambda_l2: 1.0,
+        learning_rate: 0.08,
+        row_subsample: 0.5,
+        seed: 17,
+        ..TrainParams::default()
+    };
+    let summary = fit_joint_multi_output(
+        &params,
+        feature_count,
+        &binned,
+        &targets_per_output,
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        120,
+    )
+    .expect("fit");
+    assert_eq!(summary.rounds_completed, 120);
+
+    let bytes = summary.model.clone().to_artifact_bytes().expect("encode");
+    let predictor =
+        JointPredictor::from_artifact_bytes(&bytes, summary.baselines.clone()).expect("load");
+    let mut preds_per_output = [Vec::with_capacity(n_rows), Vec::with_capacity(n_rows)];
+    for row in 0..n_rows {
+        let features: Vec<f32> = (0..feature_count)
+            .map(|feature| binned.row_bin(row * feature_count + feature) as f32)
+            .collect();
+        let pred = predictor.predict_row(&features);
+        preds_per_output[0].push(pred[0]);
+        preds_per_output[1].push(pred[1]);
+    }
+
+    let rmse = |actual: &[f32], predicted: &[f32]| -> f32 {
+        (actual
+            .iter()
+            .zip(predicted.iter())
+            .map(|(a, p)| {
+                let err = a - p;
+                err * err
+            })
+            .sum::<f32>()
+            / actual.len() as f32)
+            .sqrt()
+    };
+    for output in 0..2 {
+        let actual = &targets_per_output[output];
+        let predicted = &preds_per_output[output];
+        let mean = actual.iter().sum::<f32>() / actual.len() as f32;
+        let baseline = vec![mean; actual.len()];
+        let baseline_rmse = rmse(actual, &baseline);
+        let train_rmse = rmse(actual, predicted);
+        assert!(
+            train_rmse < baseline_rmse * 0.55,
+            "joint row_subsample output {output} should beat the mean predictor; train_rmse={train_rmse:.5}, baseline_rmse={baseline_rmse:.5}"
+        );
+
+        let target_min = actual.iter().copied().fold(f32::INFINITY, f32::min);
+        let target_max = actual.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let pred_min = predicted.iter().copied().fold(f32::INFINITY, f32::min);
+        let pred_max = predicted.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let span = target_max - target_min;
+        assert!(
+            pred_min >= target_min - 0.25 * span,
+            "joint row_subsample output {output} undershot target range: pred_min={pred_min:.5}, target_min={target_min:.5}"
+        );
+        assert!(
+            pred_max <= target_max + 0.25 * span,
+            "joint row_subsample output {output} overshot target range: pred_max={pred_max:.5}, target_max={target_max:.5}"
+        );
+    }
 }
 
 #[test]
@@ -1829,6 +2285,7 @@ fn joint_dart_produces_non_uniform_tree_weights() {
             max_drop: 5,
             normalize_type: DartNormalize::Tree,
             sample_type: DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         ..TrainParams::default()
     };
@@ -1889,6 +2346,7 @@ fn joint_dart_round_trips_through_predictor() {
             max_drop: 3,
             normalize_type: DartNormalize::Tree,
             sample_type: DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         ..TrainParams::default()
     };
@@ -1908,18 +2366,116 @@ fn joint_dart_round_trips_through_predictor() {
     let bytes = summary.model.clone().to_artifact_bytes().expect("artifact");
     let predictor =
         JointPredictor::from_artifact_bytes(&bytes, summary.baselines.clone()).expect("load");
-    // Reconstruct a few rows' raw features from binned_matrix.bins
+    // Reconstruct a few rows' raw features through the row accessor
     // (the test fixture put bin == raw feature value modulo 8) and
     // verify finite predictions.
     for row in 0..5 {
         let feats: Vec<f32> = (0..feature_count)
-            .map(|f| binned_matrix.bins[row * feature_count + f] as f32)
+            .map(|f| binned_matrix.row_bin(row * feature_count + f) as f32)
             .collect();
         let p = predictor.predict_row(&feats);
         assert_eq!(p.len(), 2);
         assert!(p[0].is_finite(), "row {row} output 0 = {}", p[0]);
         assert!(p[1].is_finite(), "row {row} output 1 = {}", p[1]);
     }
+}
+
+#[test]
+fn joint_dart_aggregate_matches_repeated_walk_oracle_across_multiple_drops() {
+    use alloygbm_core::{BoostingMode, DartNormalize, DartSampleType};
+
+    let n_rows = 12;
+    let feature_count = 2;
+    let bins = vec![
+        0, 0, 1, 0, 2, 1, 3, 1, 0, 1, 1, 1, 2, 0, 3, 0, 0, 0, 1, 0, 2, 1, 3, 1,
+    ];
+    let binned_matrix = BinnedMatrix::new(n_rows, feature_count, 3, bins).expect("binned");
+    let targets_0 = vec![
+        2.0, 1.6, -1.2, -1.6, 1.8, 1.2, -1.0, -1.4, 2.1, 1.5, -1.1, -1.5,
+    ];
+    let targets_1 = vec![
+        -0.5, 0.8, 2.0, 2.4, -0.7, 0.6, 1.8, 2.2, -0.4, 0.9, 1.9, 2.5,
+    ];
+    let params = TrainParams {
+        seed: 41,
+        max_depth: 2,
+        min_data_in_leaf: 1,
+        lambda_l2: 0.0,
+        boosting_mode: BoostingMode::Dart {
+            drop_rate: 0.99,
+            max_drop: 2,
+            normalize_type: DartNormalize::Forest,
+            sample_type: DartSampleType::Uniform,
+            skip_drop: 0.0,
+        },
+        ..TrainParams::default()
+    };
+    let summary = fit_joint_multi_output(
+        &params,
+        feature_count,
+        &binned_matrix,
+        &[targets_0, targets_1],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        5,
+    )
+    .expect("joint DART fit");
+    assert_eq!(summary.rounds_completed, 5);
+
+    let mut drops_with_multiple_trees = 0_usize;
+    let mut replayed_weights = Vec::new();
+    for round in 0..summary.rounds_completed {
+        let drops = crate::select_dropouts(
+            replayed_weights.len(),
+            0.99,
+            2,
+            DartSampleType::Uniform,
+            &replayed_weights,
+            41,
+            round,
+            0.0,
+        );
+        drops_with_multiple_trees += usize::from(drops.len() >= 2);
+        crate::apply_normalization(&mut replayed_weights, &drops, DartNormalize::Forest, round);
+    }
+    assert!(
+        drops_with_multiple_trees >= 2,
+        "fixture must cover multiple dropped trees in more than one round"
+    );
+
+    let repeated_walk = joint_repeated_walk_predictions(&summary, &binned_matrix, feature_count);
+    let bytes = summary.model.clone().to_artifact_bytes().expect("artifact");
+    let predictor =
+        JointPredictor::from_artifact_bytes(&bytes, summary.baselines.clone()).expect("predictor");
+    let mut predictor_rows = (0..2)
+        .map(|_| Vec::with_capacity(n_rows))
+        .collect::<Vec<_>>();
+    for row in 0..n_rows {
+        let features = (0..feature_count)
+            .map(|feature| binned_matrix.row_bin(row * feature_count + feature) as f32)
+            .collect::<Vec<_>>();
+        let prediction = predictor.predict_row(&features);
+        assert_eq!(prediction.len(), predictor_rows.len());
+        for (output_rows, value) in predictor_rows.iter_mut().zip(prediction) {
+            output_rows.push(value);
+        }
+    }
+    assert_joint_close(&predictor_rows, &repeated_walk, 5.0e-6);
+    // Pinned raw scores from the explicit repeated-walk reference. This
+    // catches a stale contribution scratch buffer and a missing final
+    // forest-normalization drop factor even when model/predictor parity alone
+    // would still hold.
+    let expected_raw = vec![
+        vec![
+            0.3289012, 0.28998762, 0.10514818, 0.07596298, 0.3289012, 0.28998762, 0.10514818,
+            0.07596298, 0.3289012, 0.28998762, 0.10514818, 0.07596298,
+        ],
+        vec![
+            1.0040029, 1.0988548, 1.1815461, 1.2155957, 1.0040029, 1.0988548, 1.1815461, 1.2155957,
+            1.0040029, 1.0988548, 1.1815461, 1.2155957,
+        ],
+    ];
+    assert_joint_close(&repeated_walk, &expected_raw, 5.0e-6);
 }
 
 #[test]
@@ -2184,6 +2740,192 @@ fn joint_dro_radius_zero_matches_standard_byte_for_byte() {
 }
 
 #[test]
+fn joint_robust_split_flag_off_matches_leaf_only_byte_for_byte() {
+    // review 3.3: `joint_dro_robust_split_gain` (default false) must be
+    // byte-identical to the pre-existing DRO-leaf-only path. Same joint DRO
+    // fit (radius > 0), flag explicitly false vs the struct default.
+    use alloygbm_core::{DroConfig, DroMetric, LeafSolverKind};
+
+    let n_rows = 200;
+    let feature_count = 2;
+    let targets_0: Vec<f32> = (0..n_rows)
+        .map(|i| if i < n_rows / 2 { -1.0 } else { 1.0 })
+        .collect();
+    let targets_1: Vec<f32> = targets_0.iter().map(|&t| t * 2.0).collect();
+    let bins: Vec<u8> = (0..(n_rows * feature_count))
+        .map(|i| (i % 8) as u8)
+        .collect();
+    let binned_matrix = BinnedMatrix::new(n_rows, feature_count, /*max_bin=*/ 7, bins).expect("bm");
+
+    let params_dro = TrainParams {
+        seed: 7,
+        max_depth: 3,
+        min_data_in_leaf: 1,
+        lambda_l2: 0.0,
+        learning_rate: 0.3,
+        leaf_solver: LeafSolverKind::Dro,
+        dro_config: Some(DroConfig {
+            radius: 0.5,
+            metric: DroMetric::Wasserstein,
+        }),
+        ..TrainParams::default()
+    };
+
+    // Explicit flag-off (matches the struct default, but spelled out so this
+    // test still catches a future default flip).
+    let params_flag_off = TrainParams {
+        joint_dro_robust_split_gain: false,
+        ..params_dro.clone()
+    };
+    assert!(
+        !params_dro.joint_dro_robust_split_gain,
+        "TrainParams::default() must keep joint_dro_robust_split_gain off"
+    );
+
+    let baseline = fit_joint_multi_output(
+        &params_dro,
+        feature_count,
+        &binned_matrix,
+        &[targets_0.clone(), targets_1.clone()],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        4,
+    )
+    .expect("baseline (flag absent) fit");
+
+    let off = fit_joint_multi_output(
+        &params_flag_off,
+        feature_count,
+        &binned_matrix,
+        &[targets_0, targets_1],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        4,
+    )
+    .expect("flag-off fit");
+
+    let a = baseline.model.to_artifact_bytes().expect("ser baseline");
+    let b = off.model.to_artifact_bytes().expect("ser flag-off");
+    assert_eq!(
+        a, b,
+        "joint_dro_robust_split_gain=false must be byte-identical to the prior DRO-leaf-only path"
+    );
+    // Reachability of flag-on actually differing is covered by
+    // `joint_robust_split_flag_on_changes_trees_but_stays_finite` below, on a
+    // fixture designed to be discriminative for it (this fixture's regular,
+    // low-cardinality bin structure happens to leave split *selection*
+    // unchanged even with the flag on, which is a valid outcome here, not a
+    // wiring bug).
+}
+
+#[test]
+fn joint_robust_split_flag_on_changes_trees_but_stays_finite() {
+    // review 3.3: with the DRO leaf solver active and a wide-ish,
+    // heteroscedastic-leaning fixture, flipping `joint_dro_robust_split_gain`
+    // on must change predictions from the flag-off fit while keeping every
+    // prediction finite (no NaN/Inf from the grad_sq-driven effective
+    // gradient or the parent-baseline gain term).
+    use alloygbm_core::{DroConfig, DroMetric, LeafSolverKind};
+
+    let n_rows = 300;
+    let feature_count = 2;
+    // Heteroscedastic-leaning targets: low-index rows have small-magnitude,
+    // low-variance targets; high-index rows have large-magnitude,
+    // high-variance (alternating sign) targets.
+    let targets_0: Vec<f32> = (0..n_rows)
+        .map(|i| {
+            if i < n_rows / 2 {
+                0.1 * (i as f32 % 3.0 - 1.0)
+            } else if i % 2 == 0 {
+                20.0
+            } else {
+                -20.0
+            }
+        })
+        .collect();
+    let targets_1: Vec<f32> = targets_0.iter().map(|&t| t * 0.5 + 1.0).collect();
+    let bins: Vec<u8> = (0..(n_rows * feature_count))
+        .map(|i| (i % 8) as u8)
+        .collect();
+    let binned_matrix = BinnedMatrix::new(n_rows, feature_count, /*max_bin=*/ 7, bins).expect("bm");
+
+    let params_off = TrainParams {
+        seed: 11,
+        max_depth: 4,
+        min_data_in_leaf: 2,
+        lambda_l2: 0.1,
+        learning_rate: 0.2,
+        leaf_solver: LeafSolverKind::Dro,
+        dro_config: Some(DroConfig {
+            radius: 0.4,
+            metric: DroMetric::Wasserstein,
+        }),
+        joint_dro_robust_split_gain: false,
+        ..TrainParams::default()
+    };
+    let params_on = TrainParams {
+        joint_dro_robust_split_gain: true,
+        ..params_off.clone()
+    };
+
+    let off = fit_joint_multi_output(
+        &params_off,
+        feature_count,
+        &binned_matrix,
+        &[targets_0.clone(), targets_1.clone()],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        6,
+    )
+    .expect("flag-off fit");
+    let on = fit_joint_multi_output(
+        &params_on,
+        feature_count,
+        &binned_matrix,
+        &[targets_0, targets_1],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        6,
+    )
+    .expect("flag-on fit");
+
+    let a = off.model.to_artifact_bytes().expect("ser off");
+    let b = on.model.to_artifact_bytes().expect("ser on");
+    assert_ne!(
+        a, b,
+        "joint_dro_robust_split_gain=true must change the trained artifact vs flag-off"
+    );
+
+    // Predict on the training rows via each model's own stumps (walk them
+    // directly rather than standing up a full JointPredictor) to confirm
+    // finiteness of the leaf values that made it into the artifact.
+    for stump in &off.model.stumps {
+        if let Some((left_k, right_k)) = stump.multi_output_leaf_values.as_ref() {
+            assert!(
+                left_k.iter().all(|v| v.is_finite()),
+                "flag-off left leaf not finite"
+            );
+            assert!(
+                right_k.iter().all(|v| v.is_finite()),
+                "flag-off right leaf not finite"
+            );
+        }
+    }
+    for stump in &on.model.stumps {
+        if let Some((left_k, right_k)) = stump.multi_output_leaf_values.as_ref() {
+            assert!(
+                left_k.iter().all(|v| v.is_finite()),
+                "flag-on left leaf not finite"
+            );
+            assert!(
+                right_k.iter().all(|v| v.is_finite()),
+                "flag-on right leaf not finite"
+            );
+        }
+    }
+}
+
+#[test]
 fn joint_warm_start_continues_from_prior_state() {
     let n_rows = 80;
     let feature_count = 2;
@@ -2262,7 +3004,7 @@ fn joint_warm_start_continues_from_prior_state() {
         .expect("pred resume");
     for row in 0..5 {
         let feats: Vec<f32> = (0..feature_count)
-            .map(|f| binned_matrix.bins[row * feature_count + f] as f32)
+            .map(|f| binned_matrix.row_bin(row * feature_count + f) as f32)
             .collect();
         let pf = p_fresh.predict_row(&feats);
         let pr = p_resume.predict_row(&feats);
@@ -2439,5 +3181,477 @@ fn joint_dro_radius_zero_omits_dro_metadata() {
     assert!(
         result.model.dro_metadata.is_none(),
         "radius=0 must omit dro_metadata to preserve byte-equivalence with standard"
+    );
+}
+
+#[test]
+fn joint_mvs_diverges_from_standard_and_is_deterministic() {
+    use alloygbm_core::BoostingMode;
+
+    let n_rows = 200;
+    let feature_count = 1;
+    let targets_0: Vec<f32> = (0..n_rows)
+        .map(|i| {
+            if i < n_rows / 4 {
+                -10.0
+            } else {
+                0.05 * (i % 7) as f32
+            }
+        })
+        .collect();
+    let targets_1: Vec<f32> = targets_0.iter().map(|&t| t * 1.5).collect();
+    let bins: Vec<u8> = (0..n_rows).map(|i| (i % 8) as u8).collect();
+    let binned_matrix = BinnedMatrix::new(n_rows, feature_count, 7, bins).expect("bm");
+
+    let run = |mode: BoostingMode, row_subsample: f32| {
+        let params = TrainParams {
+            seed: 19,
+            deterministic: true,
+            max_depth: 2,
+            min_data_in_leaf: 1,
+            lambda_l2: 0.0,
+            row_subsample,
+            boosting_mode: mode,
+            ..TrainParams::default()
+        };
+        fit_joint_multi_output(
+            &params,
+            feature_count,
+            &binned_matrix,
+            &[targets_0.clone(), targets_1.clone()],
+            None,
+            &[JointObjective::SquaredError, JointObjective::SquaredError],
+            3,
+        )
+        .expect("joint fit")
+    };
+
+    let standard = run(BoostingMode::Standard, 0.3);
+    let mvs_a = run(BoostingMode::Mvs { reg: None }, 0.3);
+    let mvs_b = run(BoostingMode::Mvs { reg: None }, 0.3);
+
+    assert!(!mvs_a.model.stumps.is_empty());
+    assert_eq!(mvs_a.model.stumps, mvs_b.model.stumps);
+    let leaf_standard = standard.model.stumps[0]
+        .multi_output_leaf_values
+        .as_ref()
+        .expect("multi-output leaf");
+    let leaf_mvs = mvs_a.model.stumps[0]
+        .multi_output_leaf_values
+        .as_ref()
+        .expect("multi-output leaf");
+    assert_ne!(leaf_standard, leaf_mvs);
+}
+
+#[test]
+fn joint_mvs_validates_reg_and_supports_full_subsample_and_explicit_reg() {
+    use alloygbm_core::BoostingMode;
+
+    let n_rows = 120;
+    let feature_count = 1;
+    let targets_0: Vec<f32> = (0..n_rows)
+        .map(|i| {
+            if i < n_rows / 3 {
+                -5.0
+            } else {
+                0.1 * (i % 5) as f32
+            }
+        })
+        .collect();
+    let targets_1: Vec<f32> = targets_0.iter().map(|&t| -t).collect();
+    let bins: Vec<u8> = (0..n_rows).map(|i| (i % 6) as u8).collect();
+    let binned_matrix = BinnedMatrix::new(n_rows, feature_count, 5, bins).expect("bm");
+
+    for bad_reg in [-1.0_f32, f32::NAN, f32::INFINITY] {
+        let params = TrainParams {
+            boosting_mode: BoostingMode::Mvs { reg: Some(bad_reg) },
+            ..TrainParams::default()
+        };
+        let err = fit_joint_multi_output(
+            &params,
+            feature_count,
+            &binned_matrix,
+            &[targets_0.clone(), targets_1.clone()],
+            None,
+            &[JointObjective::SquaredError, JointObjective::SquaredError],
+            2,
+        )
+        .expect_err("invalid mvs_reg must fail on direct joint call");
+        assert!(err.contains("mvs_reg"), "unexpected error: {err}");
+    }
+
+    let full_std = fit_joint_multi_output(
+        &TrainParams {
+            seed: 5,
+            row_subsample: 1.0,
+            max_depth: 2,
+            min_data_in_leaf: 1,
+            boosting_mode: BoostingMode::Standard,
+            ..TrainParams::default()
+        },
+        feature_count,
+        &binned_matrix,
+        &[targets_0.clone(), targets_1.clone()],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        2,
+    )
+    .expect("standard full fit");
+    let full_mvs = fit_joint_multi_output(
+        &TrainParams {
+            seed: 5,
+            row_subsample: 1.0,
+            max_depth: 2,
+            min_data_in_leaf: 1,
+            boosting_mode: BoostingMode::Mvs { reg: None },
+            ..TrainParams::default()
+        },
+        feature_count,
+        &binned_matrix,
+        &[targets_0.clone(), targets_1.clone()],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        2,
+    )
+    .expect("mvs full fit");
+    assert_eq!(full_std.model.stumps, full_mvs.model.stumps);
+
+    let explicit_reg = fit_joint_multi_output(
+        &TrainParams {
+            seed: 5,
+            row_subsample: 0.4,
+            max_depth: 2,
+            min_data_in_leaf: 1,
+            boosting_mode: BoostingMode::Mvs { reg: Some(1.0) },
+            ..TrainParams::default()
+        },
+        feature_count,
+        &binned_matrix,
+        &[targets_0, targets_1],
+        None,
+        &[JointObjective::SquaredError, JointObjective::SquaredError],
+        2,
+    )
+    .expect("mvs explicit reg fit");
+    assert!(!explicit_reg.model.stumps.is_empty());
+}
+
+#[test]
+fn joint_exposure_penalty_records_metadata_and_zero_matches_none() {
+    use alloygbm_core::{
+        FactorNeutralizationConfig, ModelSectionKind, NeutralizationKind,
+        NeutralizationMetadataPayload, deserialize_model_artifact_v1,
+    };
+
+    let n_rows = 64;
+    let feature_count = 2;
+    let mut raw = Vec::with_capacity(n_rows * feature_count);
+    let mut bins = Vec::with_capacity(n_rows * feature_count);
+    let mut t0 = Vec::with_capacity(n_rows);
+    let mut t1 = Vec::with_capacity(n_rows);
+    for i in 0..n_rows {
+        let f0 = -1.0_f32 + 2.0 * (i as f32 / (n_rows - 1) as f32);
+        let x1 = ((i * 7) % 16) as f32 / 15.0 * 2.0 - 1.0;
+        raw.push(f0);
+        raw.push(x1);
+        bins.push(((i * 15) / (n_rows - 1)) as u8);
+        bins.push(((i * 7) % 16) as u8);
+        t0.push(2.0 * f0 + (3.0 * x1).sin());
+        t1.push(-1.5 * f0 + (3.0 * x1).cos());
+    }
+    let binned = BinnedMatrix::new(n_rows, feature_count, 15, bins).expect("binned");
+    let targets = vec![t0, t1];
+    let objectives = vec![JointObjective::SquaredError, JointObjective::SquaredError];
+
+    let base_params = TrainParams {
+        seed: 13,
+        max_depth: 3,
+        min_data_in_leaf: 2,
+        lambda_l2: 1.0,
+        learning_rate: 0.1,
+        ..TrainParams::default()
+    };
+    let none_bytes = fit_joint_multi_output_with_context(
+        &base_params,
+        feature_count,
+        &binned,
+        &targets,
+        None,
+        &objectives,
+        8,
+        &[],
+        None,
+        None,
+        Some(&raw),
+        None,
+    )
+    .expect("none fit")
+    .model
+    .to_artifact_bytes()
+    .expect("none bytes");
+
+    let zero_params = TrainParams {
+        neutralization_config: Some(FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda: 1e-6,
+            split_penalty: 0.0,
+        }),
+        ..base_params.clone()
+    };
+    assert!(effective_neutralization_config(&zero_params).is_none());
+    let zero_bytes = fit_joint_multi_output_with_context(
+        &zero_params,
+        feature_count,
+        &binned,
+        &targets,
+        None,
+        &objectives,
+        8,
+        &[],
+        None,
+        None,
+        Some(&raw),
+        None,
+    )
+    .expect("zero fit")
+    .model
+    .to_artifact_bytes()
+    .expect("zero bytes");
+    assert_eq!(none_bytes, zero_bytes);
+
+    let active_params = TrainParams {
+        neutralization_config: Some(FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda: 1e-6,
+            split_penalty: 20.0,
+        }),
+        ..base_params
+    };
+    let active_model = fit_joint_multi_output_with_context(
+        &active_params,
+        feature_count,
+        &binned,
+        &targets,
+        None,
+        &objectives,
+        8,
+        &[],
+        None,
+        None,
+        Some(&raw),
+        None,
+    )
+    .expect("active fit")
+    .model;
+    let expected = NeutralizationMetadataPayload {
+        config: active_params.neutralization_config.expect("config"),
+        per_era: false,
+        feature_only: true,
+    };
+    assert_eq!(active_model.neutralization_metadata, Some(expected));
+    let active_bytes = active_model.to_artifact_bytes().expect("active bytes");
+    assert_ne!(none_bytes, active_bytes);
+    let parsed = deserialize_model_artifact_v1(&active_bytes).expect("parse");
+    assert!(
+        parsed
+            .sections
+            .iter()
+            .all(|s| s.descriptor.kind != ModelSectionKind::NeutralizationMetadata)
+    );
+    assert!(
+        parsed
+            .sections
+            .iter()
+            .any(|s| s.descriptor.kind == ModelSectionKind::ExposurePenaltyMetadata)
+    );
+    let reloaded = crate::TrainedModel::from_artifact_bytes(&active_bytes).expect("reload");
+    assert_eq!(reloaded.neutralization_metadata, Some(expected));
+}
+
+#[test]
+fn joint_exposure_penalty_validation_rejects_invalid_configs() {
+    use alloygbm_core::{FactorNeutralizationConfig, NeutralizationKind};
+
+    let binned = BinnedMatrix::new(4, 1, 3, vec![0, 1, 2, 3]).expect("binned");
+    let targets = vec![vec![0.0_f32, 1.0, 2.0, 3.0]];
+    let objectives = vec![JointObjective::SquaredError];
+    let raw = vec![0.0_f32, 1.0, 2.0, 3.0];
+
+    for bad_penalty in [-1.0_f32, f32::NAN, f32::INFINITY] {
+        let params = TrainParams {
+            neutralization_config: Some(FactorNeutralizationConfig {
+                kind: NeutralizationKind::ExposurePenalty,
+                ridge_lambda: 1e-6,
+                split_penalty: bad_penalty,
+            }),
+            ..TrainParams::default()
+        };
+        assert!(
+            fit_joint_multi_output_with_context(
+                &params,
+                1,
+                &binned,
+                &targets,
+                None,
+                &objectives,
+                1,
+                &[],
+                None,
+                None,
+                Some(&raw),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    let missing_time_params = TrainParams {
+        neutralization_config: Some(FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda: 1e-6,
+            split_penalty: 1.0,
+        }),
+        neutralization_per_era: true,
+        ..TrainParams::default()
+    };
+    let err = fit_joint_multi_output_with_context(
+        &missing_time_params,
+        1,
+        &binned,
+        &targets,
+        None,
+        &objectives,
+        1,
+        &[],
+        None,
+        None,
+        Some(&raw),
+        None,
+    )
+    .expect_err("missing time_index must fail");
+    assert!(err.contains("time_index"), "{err}");
+
+    let wrong_mode_params = TrainParams {
+        neutralization_per_era: true,
+        ..TrainParams::default()
+    };
+    assert!(
+        fit_joint_multi_output_with_context(
+            &wrong_mode_params,
+            1,
+            &binned,
+            &targets,
+            None,
+            &objectives,
+            1,
+            &[],
+            None,
+            None,
+            Some(&raw),
+            Some(&[0, 0, 1, 1]),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn joint_exposure_penalty_shrinks_factor_exposure_smoothly() {
+    use alloygbm_core::{FactorExposureMatrix, FactorNeutralizationConfig, NeutralizationKind};
+
+    let n_rows = 240;
+    let feature_count = 2;
+    let mut raw = Vec::with_capacity(n_rows * feature_count);
+    let mut f0_col = Vec::with_capacity(n_rows);
+    let mut bins = Vec::with_capacity(n_rows * feature_count);
+    let mut t0 = Vec::with_capacity(n_rows);
+    let mut t1 = Vec::with_capacity(n_rows);
+
+    for i in 0..n_rows {
+        let u = (i as f32 / (n_rows - 1) as f32) * 2.0 - 1.0;
+        // Decouple f0 and x1 via coprime stride.
+        let v_idx = (i * 73) % n_rows;
+        let v = (v_idx as f32 / (n_rows - 1) as f32) * 2.0 - 1.0;
+        raw.push(u);
+        raw.push(v);
+        f0_col.push(u);
+        bins.push(((i * 31) / (n_rows - 1)).min(31) as u8);
+        bins.push(((v_idx * 31) / (n_rows - 1)).min(31) as u8);
+        let nl = (3.0 * v).sin();
+        t0.push(2.0 * u + nl);
+        t1.push(-2.0 * u + nl);
+    }
+    let exposures = FactorExposureMatrix::new(n_rows, 1, f0_col.clone()).expect("exposures");
+    let binned = BinnedMatrix::new(n_rows, feature_count, 31, bins).expect("binned");
+    let targets = vec![t0, t1];
+    let objectives = vec![JointObjective::SquaredError, JointObjective::SquaredError];
+
+    let corr_with_f0 = |preds: &[f32]| -> f64 {
+        let n = preds.len() as f64;
+        let mp = preds.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+        let mf = f0_col.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+        let mut cov = 0.0;
+        let mut vp = 0.0;
+        let mut vf = 0.0;
+        for (&p, &f) in preds.iter().zip(f0_col.iter()) {
+            let dp = f64::from(p) - mp;
+            let df = f64::from(f) - mf;
+            cov += dp * df;
+            vp += dp * dp;
+            vf += df * df;
+        }
+        (cov / (vp * vf).sqrt()).abs()
+    };
+
+    let eval_penalty = |penalty: f32| -> f64 {
+        let params = TrainParams {
+            seed: 5,
+            max_depth: 3,
+            min_data_in_leaf: 4,
+            lambda_l2: 1.0,
+            learning_rate: 0.05,
+            neutralization_config: if penalty > 0.0 {
+                Some(FactorNeutralizationConfig {
+                    kind: NeutralizationKind::ExposurePenalty,
+                    ridge_lambda: 1e-6,
+                    split_penalty: penalty,
+                })
+            } else {
+                None
+            },
+            ..TrainParams::default()
+        };
+        let summary = fit_joint_multi_output_with_context(
+            &params,
+            feature_count,
+            &binned,
+            &targets,
+            None,
+            &objectives,
+            30,
+            &[],
+            None,
+            Some(&exposures),
+            Some(&raw),
+            None,
+        )
+        .expect("fit");
+        let bytes = summary.model.to_artifact_bytes().expect("bytes");
+        let predictor =
+            JointPredictor::from_artifact_bytes(&bytes, summary.baselines).expect("predictor");
+        let mut preds_0 = Vec::with_capacity(n_rows);
+        for row in 0..n_rows {
+            let b0 = f32::from(binned.row_bin(row * 2));
+            let b1 = f32::from(binned.row_bin(row * 2 + 1));
+            preds_0.push(predictor.predict_row(&[b0, b1])[0]);
+        }
+        corr_with_f0(&preds_0)
+    };
+
+    let c0 = eval_penalty(0.0);
+    let c2 = eval_penalty(2.0);
+    let c20 = eval_penalty(20.0);
+    assert!(
+        c2 < c0 && c20 < c2,
+        "expected |corr(pred, f0)| to shrink monotonically: c0={c0:.4}, c2={c2:.4}, c20={c20:.4}"
     );
 }

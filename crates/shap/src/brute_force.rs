@@ -1,16 +1,21 @@
 use std::collections::HashMap;
 
+use alloygbm_core::checked_dense_element_count;
 use alloygbm_engine::{TrainedModel, TrainedStump};
 
 use crate::binning::{
     ADDITIVITY_ATOL, ADDITIVITY_RTOL, BinningContext, TREE_NODE_STRIDE, additivity_tolerance,
 };
 use crate::error::{ShapError, ShapResult};
-use crate::linear_leaf::{
-    distribute_linear_terms_for_row, leaf_constant_part, model_has_linear_leaves,
-};
+use crate::linear_leaf::model_has_linear_leaves;
+// The brute-force Shapley implementation is retained only as a parity oracle
+// for the TreeSHAP tests; every production path routes through TreeSHAP.
+#[cfg(test)]
+use crate::linear_leaf::{distribute_linear_terms_for_row, leaf_constant_part};
+#[cfg(test)]
 use crate::types::{ModelStructure, ShapExplanationBatch, build_model_structure};
 
+#[cfg(test)]
 pub(crate) fn explain_rows_brute_force(
     model: &TrainedModel,
     rows: &[Vec<f32>],
@@ -44,11 +49,12 @@ pub(crate) fn explain_rows_brute_force(
 
         // Linear-leaf interventional decomposition: the brute-force path
         // attribution above is computed on the "constant part" of each leaf
-        // (`intercept + Σ wj * μj`).  Adding `wj * (xj - μj)` per regressor
-        // at *every visited node along the row's path* restores `predict(x)`
+        // (`intercept + Σ wj * z_j(baseline_raw_j)`). Adding
+        // `wj * (z_j(row_raw_j) - z_j(baseline_raw_j))` per regressor at
+        // *every visited node along the row's path* restores `predict(x)`
         // exactly (matching how `predict` accumulates `leaf.eval_row(row)`
         // at each visited node) while attributing the row's deviation
-        // directly to the relevant features.  See
+        // directly to the relevant features. See
         // `distribute_linear_terms_for_row` for the full path walk.
         if model_has_linear_leaves(model) {
             distribute_linear_terms_for_row(model, row, baseline, binning, &mut contributions_f64);
@@ -72,6 +78,7 @@ pub(crate) fn explain_rows_brute_force(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn compute_subset_expectations(
     model: &TrainedModel,
     row: &[f32],
@@ -138,6 +145,7 @@ pub(crate) fn stump_goes_left(
     }
 }
 
+#[cfg(test)]
 fn expected_prediction_for_subset(
     model: &TrainedModel,
     row: &[f32],
@@ -161,6 +169,7 @@ fn expected_prediction_for_subset(
     Ok(prediction)
 }
 
+#[cfg(test)]
 fn expected_subtree(
     tree_id: u32,
     local_node_id: u32,
@@ -187,10 +196,12 @@ fn expected_subtree(
     let left_child_local = left_child_local_id(local_node_id)?;
     let right_child_local = right_child_local_id(local_node_id)?;
 
-    // Use the leaf "constant part" — `intercept + Σ wj * μj` for linear
-    // leaves — so the path-based attribution acts on a scalar-valued tree.
-    // Linear deviations `wj * (xj - μj)` are added back to phi after the
-    // Shapley computation by `distribute_linear_terms_for_row`.
+    // Use the leaf "constant part" —
+    // `intercept + Σ wj * z_j(baseline_raw_j)` for linear leaves — so the
+    // path-based attribution acts on a scalar-valued tree. Linear
+    // deviations `wj * (z_j(row_raw_j) - z_j(baseline_raw_j))` are added
+    // back to phi after the Shapley computation by
+    // `distribute_linear_terms_for_row`.
     let left_const = leaf_constant_part(&stump.left_leaf_value, baseline) as f32;
     let right_const = leaf_constant_part(&stump.right_leaf_value, baseline) as f32;
 
@@ -257,6 +268,7 @@ fn expected_subtree(
     Ok(left_probability * left_expected + right_probability * right_expected)
 }
 
+#[cfg(test)]
 pub(crate) fn shapley_values_for_row_f64(
     model: &TrainedModel,
     _row: &[f32],
@@ -326,10 +338,11 @@ pub(crate) fn verify_additivity(
     // satisfy strict additivity end-to-end when called with a
     // `BinningContext` (the predictor-aligned path).  The fix combines
     // v0.7.3's float-threshold path walker with crediting
-    // `Σⱼ wⱼ·(xⱼ − μⱼ)` at every visited node along the row's path —
-    // matching how `predict` accumulates `leaf.eval_row(row)` at each
-    // visited node.  See `distribute_linear_terms_for_row` for the path
-    // walk and `leaf_constant_part` for the constant-part flow through
+    // `Σⱼ wⱼ·(z_j(row_raw_j) − z_j(baseline_raw_j))` at every visited node
+    // along the row's path — matching how `predict` accumulates
+    // `leaf.eval_row(row)` at each visited node. See
+    // `distribute_linear_terms_for_row` for the path walk and
+    // `leaf_constant_part` for the constant-part flow through
     // `expected_subtree` / `build_std_tree`.
     //
     // **v0.8.0:** the `BinningContext::LinearRank` variant joins
@@ -446,6 +459,7 @@ pub(crate) fn local_path_predict(
     prediction
 }
 
+#[cfg(test)]
 pub(crate) fn factorial_table(max_value: usize) -> Vec<f64> {
     let mut factorials = vec![1.0_f64; max_value + 1];
     for value in 1..=max_value {
@@ -458,6 +472,7 @@ pub(crate) fn tree_local_key(tree_id: u32, local_node_id: u32) -> u64 {
     ((tree_id as u64) << 32) | local_node_id as u64
 }
 
+#[cfg(test)]
 fn left_child_local_id(local_node_id: u32) -> ShapResult<u32> {
     local_node_id
         .checked_mul(2)
@@ -465,6 +480,7 @@ fn left_child_local_id(local_node_id: u32) -> ShapResult<u32> {
         .ok_or_else(|| ShapError::ContractViolation("left child node id overflow".to_string()))
 }
 
+#[cfg(test)]
 fn right_child_local_id(local_node_id: u32) -> ShapResult<u32> {
     local_node_id
         .checked_mul(2)
@@ -481,6 +497,8 @@ pub(crate) fn validate_rows(rows: &[Vec<f32>], feature_count: usize) -> ShapResu
     if rows.is_empty() {
         return Err(ShapError::InvalidInput("rows cannot be empty".to_string()));
     }
+    checked_dense_element_count(rows.len(), feature_count)
+        .map_err(|error| ShapError::InvalidInput(error.to_string()))?;
 
     for (row_index, row) in rows.iter().enumerate() {
         if row.len() != feature_count {

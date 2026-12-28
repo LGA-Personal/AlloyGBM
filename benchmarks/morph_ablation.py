@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Morph ablation harness.
 
-Toggles each morph component independently on 3 representative datasets and
+Toggles each morph component independently on 4 representative datasets and
 prints a markdown summary table.
 
 Usage::
-    python benchmarks/morph_ablation.py [--quick]
+    python benchmarks/morph_ablation.py [--quick] [--gate]
 """
 
 from __future__ import annotations
@@ -37,18 +37,32 @@ def _binary_dataset(n=2000, n_features=20, seed=1):
     return X[:split], y[:split], X[split:], y[split:]
 
 
+def _multiclass_dataset(n=2000, n_features=20, n_classes=4, seed=3):
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal((n, n_features)).astype(np.float32)
+    weights = rng.standard_normal((n_features, n_classes)).astype(np.float32)
+    logits = X @ weights + 0.5 * rng.standard_normal((n, n_classes)).astype(np.float32)
+    y = np.argmax(logits, axis=1).astype(np.int32)
+    split = int(0.8 * n)
+    return X[:split], y[:split], X[split:], y[split:]
+
+
 def _ranking_dataset(n=2000, n_features=20, n_groups=50, seed=2):
     rng = np.random.default_rng(seed)
     X = rng.standard_normal((n, n_features)).astype(np.float32)
     y = rng.integers(0, 5, size=n).astype(np.float32)
     sizes = [n // n_groups] * n_groups
     sizes[-1] += n - sum(sizes)
-    group = np.repeat(np.arange(n_groups), sizes).astype(np.int32)
-    order = np.argsort(group)
-    X, y, group = X[order], y[order], group[order]
     split_g = n_groups * 4 // 5
     split_n = sum(sizes[:split_g])
-    return X[:split_n], y[:split_n], group[:split_g], X[split_n:], y[split_n:], group[split_g:]
+    return (
+        X[:split_n],
+        y[:split_n],
+        sizes[:split_g],
+        X[split_n:],
+        y[split_n:],
+        sizes[split_g:],
+    )
 
 
 # --- Ablation configs ---
@@ -61,9 +75,6 @@ ABLATION_CONFIGS = {
     "morph_no_warmup": {"training_mode": "morph", "morph_warmup_iters": 0},
 }
 
-# balance_penalty is not yet a top-level Python param (it's in MorphConfig internals) — skip that variant
-
-
 # --- Metrics ---
 
 def _rmse(y_true, y_pred):
@@ -72,6 +83,12 @@ def _rmse(y_true, y_pred):
 
 def _accuracy(y_true, y_pred):
     return float(np.mean(y_true == y_pred))
+
+
+def _log_loss(y_true, y_prob):
+    y_prob = np.asarray(y_prob, dtype=np.float64)
+    selected = y_prob[np.arange(len(y_true)), np.asarray(y_true, dtype=np.int64)]
+    return float(-np.mean(np.log(np.clip(selected, 1e-15, 1.0))))
 
 
 # --- Run ---
@@ -85,6 +102,53 @@ class Result:
     train_sec: float
 
 
+@dataclass(frozen=True)
+class GateResult:
+    dataset: str
+    passed: bool
+    detail: str
+
+
+def evaluate_calibration_gates(results: list[Result]) -> list[GateResult]:
+    """Compare calibrated MorphBoost with the auto-mode control.
+
+    The deterministic synthetic fixtures are a regression guard, not a claim
+    that MorphBoost must win every task. Gates reject non-finite output and a
+    large quality regression against the matching auto-mode run.
+    """
+    by_dataset = {r.dataset: {} for r in results}
+    for result in results:
+        by_dataset[result.dataset][result.config] = result
+
+    gates = []
+    for dataset, configs in sorted(by_dataset.items()):
+        baseline = configs.get("baseline_auto")
+        calibrated = configs.get("morph_full")
+        if baseline is None or calibrated is None:
+            gates.append(GateResult(dataset, False, "missing auto or calibrated MorphBoost result"))
+            continue
+        if not np.isfinite(baseline.metric) or not np.isfinite(calibrated.metric):
+            gates.append(GateResult(dataset, False, "non-finite A/B metric"))
+            continue
+
+        if calibrated.metric_name == "Accuracy":
+            passed = calibrated.metric >= baseline.metric - 0.03
+            detail = (
+                f"accuracy delta={calibrated.metric - baseline.metric:+.4f} "
+                "(limit -0.0300)"
+            )
+        elif calibrated.metric_name == "NDCG@10":
+            ratio = calibrated.metric / max(abs(baseline.metric), 1e-12)
+            passed = ratio >= 0.97
+            detail = f"NDCG ratio={ratio:.3f} (limit 0.970)"
+        else:
+            ratio = calibrated.metric / max(abs(baseline.metric), 1e-12)
+            passed = ratio <= 1.10
+            detail = f"error ratio={ratio:.3f} (limit 1.100)"
+        gates.append(GateResult(dataset, passed, detail))
+    return gates
+
+
 def run_ablation(quick: bool = False) -> list[Result]:
     from alloygbm import GBMClassifier, GBMRanker, GBMRegressor
 
@@ -95,8 +159,6 @@ def run_ablation(quick: bool = False) -> list[Result]:
     # Regression
     X_tr, y_tr, X_te, y_te = _regression_dataset(n=n)
     for name, kwargs in ABLATION_CONFIGS.items():
-        if "balance_penalty" in kwargs:
-            continue
         tm = kwargs.get("training_mode", "auto")
         extra = {k: v for k, v in kwargs.items() if k != "training_mode"}
         try:
@@ -113,8 +175,6 @@ def run_ablation(quick: bool = False) -> list[Result]:
     # Binary classification
     X_tr, y_tr, X_te, y_te = _binary_dataset(n=n)
     for name, kwargs in ABLATION_CONFIGS.items():
-        if "balance_penalty" in kwargs:
-            continue
         tm = kwargs.get("training_mode", "auto")
         extra = {k: v for k, v in kwargs.items() if k != "training_mode"}
         try:
@@ -128,12 +188,26 @@ def run_ablation(quick: bool = False) -> list[Result]:
         except Exception as exc:
             results.append(Result(name, "binary_classification", float("nan"), f"ERROR: {exc}", 0.0))
 
+    # Multiclass classification
+    X_tr, y_tr, X_te, y_te = _multiclass_dataset(n=n)
+    for name, kwargs in ABLATION_CONFIGS.items():
+        tm = kwargs.get("training_mode", "auto")
+        extra = {k: v for k, v in kwargs.items() if k != "training_mode"}
+        try:
+            m = GBMClassifier(n_estimators=n_est, max_depth=5, training_mode=tm,
+                              seed=0, **extra)
+            t0 = time.perf_counter()
+            m.fit(X_tr, y_tr)
+            elapsed = time.perf_counter() - t0
+            loss = _log_loss(y_te, np.asarray(m.predict_proba(X_te)))
+            results.append(Result(name, "multiclass_classification", loss, "LogLoss", elapsed))
+        except Exception as exc:
+            results.append(Result(name, "multiclass_classification", float("nan"), f"ERROR: {exc}", 0.0))
+
     # Ranking (simplified — skip in quick mode)
     if not quick:
         X_tr, y_tr, g_tr, X_te, y_te, g_te = _ranking_dataset(n=n)
         for name, kwargs in ABLATION_CONFIGS.items():
-            if "balance_penalty" in kwargs:
-                continue
             tm = kwargs.get("training_mode", "auto")
             extra = {k: v for k, v in kwargs.items() if k != "training_mode"}
             try:
@@ -142,9 +216,10 @@ def run_ablation(quick: bool = False) -> list[Result]:
                 t0 = time.perf_counter()
                 m.fit(X_tr, y_tr, group=g_tr)
                 elapsed = time.perf_counter() - t0
-                # Use RMSE as proxy for ranking score (NDCG would need group info)
-                rmse = _rmse(y_te, np.asarray(m.predict(X_te)))
-                results.append(Result(name, "ranking", rmse, "RMSE(proxy)", elapsed))
+                from alloygbm.evaluation import ndcg
+                group_ids = np.repeat(np.arange(len(g_te)), g_te)
+                score = ndcg(y_te, np.asarray(m.predict(X_te)), group=group_ids, k=10)
+                results.append(Result(name, "ranking", score, "NDCG@10", elapsed))
             except Exception as exc:
                 results.append(Result(name, "ranking", float("nan"), f"ERROR: {exc}", 0.0))
 
@@ -169,12 +244,31 @@ def print_markdown_table(results: list[Result]) -> None:
                 print(f"| {cfg} | {r.metric:.4f} | {r.train_sec:.2f} |")
 
 
+def print_gate_summary(gates: list[GateResult]) -> None:
+    print("\n### Calibrated MorphBoost A/B gates\n")
+    print("| Dataset | Result | Detail |")
+    print("|---|---|---|")
+    for gate in gates:
+        result = "pass" if gate.passed else "FAIL"
+        print(f"| {gate.dataset} | {result} | {gate.detail} |")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true", help="Use smaller datasets")
+    parser.add_argument(
+        "--gate",
+        action="store_true",
+        help="Fail when calibrated MorphBoost is non-finite or materially regresses versus auto",
+    )
     args = parser.parse_args()
     results = run_ablation(quick=args.quick)
     print_markdown_table(results)
+    if args.gate:
+        gates = evaluate_calibration_gates(results)
+        print_gate_summary(gates)
+        if not all(gate.passed for gate in gates):
+            raise SystemExit("calibrated MorphBoost A/B gate failed")
 
 
 if __name__ == "__main__":

@@ -145,6 +145,138 @@ pub fn compute_multi_output_split_gain(
     total
 }
 
+/// Accumulate per-(feature, bin, output) `grad * grad` into a flat buffer
+/// parallel to [`MultiOutputHistogram`], for one feature column in one sweep.
+///
+/// `joint_dro_robust_split_gain` (opt-in, default off) needs `grad_sq` sums
+/// alongside the existing `grad`/`hess` sums so numeric split *selection* can
+/// route through the same DRO effective-gradient formula the leaf step
+/// already uses (`alloygbm_core::leaf_gain_term`). This mirrors
+/// [`build_multi_output_histogram_inplace`]'s sweep (same bin iteration, same
+/// feature/bin/output ordering) but writes into a buffer with NO `*2`
+/// component axis — one `f32` per (feature, bin, output) slot, indexed as
+/// `(feature * n_bins + bin) * n_outputs + output`.
+///
+/// `grads` is row-major with output as the inner axis (same layout as
+/// `build_multi_output_histogram_inplace`'s `grads` parameter): length must
+/// equal `bins.len() * n_outputs`.
+pub fn accumulate_multi_output_grad_sq_inplace(
+    buf: &mut [f32],
+    n_bins: usize,
+    n_outputs: usize,
+    feature: usize,
+    bins: &[u8],
+    grads: &[f32],
+) {
+    debug_assert_eq!(grads.len(), bins.len() * n_outputs);
+    let stride = n_outputs;
+    let feature_offset = feature * n_bins * stride;
+
+    for (row, &bin) in bins.iter().enumerate() {
+        let bin = bin as usize;
+        debug_assert!(bin < n_bins);
+        let bin_offset = feature_offset + bin * stride;
+        for k in 0..n_outputs {
+            let g = grads[row * n_outputs + k];
+            buf[bin_offset + k] += g * g;
+        }
+    }
+}
+
+/// Compute the right-child `grad_sq` buffer as `parent - left`, element-wise.
+/// Mirrors [`subtract_multi_output_histogram`]'s parent-minus-left
+/// subtraction trick, but for the flat `grad_sq` buffer produced by
+/// [`accumulate_multi_output_grad_sq_inplace`] (no component axis, so this is
+/// a plain element-wise subtraction rather than a strided one).
+///
+/// **Not currently wired into a call site**: as of this writing, both joint
+/// round builders (`build_joint_round_inner` / `build_joint_round_leafwise`
+/// in `crate::joint::build_round`) rebuild every node's histogram from
+/// scratch via `node.row_indices` rather than using the parent-minus-child
+/// subtraction trick — so `subtract_multi_output_histogram` itself has no
+/// runtime call site either (only its own unit test exercises it). This
+/// helper is provided for API parity with the grad/hess pair and to support
+/// hooking up the subtraction trick later without extending the contract.
+pub fn subtract_multi_output_grad_sq(parent: &mut [f32], child: &[f32]) {
+    debug_assert_eq!(parent.len(), child.len());
+    for (p, &c) in parent.iter_mut().zip(child.iter()) {
+        *p -= c;
+    }
+}
+
+/// DRO-robust multi-output split gain for a numeric threshold candidate.
+///
+/// Identical structure to [`compute_multi_output_split_gain`] (same
+/// left/right bin partition, same per-output summation) but routes each
+/// side's — and the parent's — gain term through
+/// `alloygbm_core::leaf_gain_term`, which applies the DRO effective-gradient
+/// shrinkage (`leaf_effective_gradient`) using the side's `grad_sq` sum and an
+/// approximate row count (`morph_count_proxy(hess_sum)`, the same per-bin
+/// count proxy the joint MorphBoost gain already uses — see its doc-comment
+/// for why an exact count isn't available on this histogram).
+///
+/// The **parent term is computed from the node's own totals** (`g_total`,
+/// `h_total`, `gsq_total` summed over all bins), never as the sum of the two
+/// child terms — this is the "parent-baseline invariant" that makes DRO
+/// shrinkage change split *selection* (a sum-of-children parent would cancel
+/// out and collapse back to the additive gain decomposition).
+///
+/// `grad_sq` must have length `histogram.n_features * histogram.n_bins *
+/// histogram.n_outputs`, indexed identically to
+/// [`accumulate_multi_output_grad_sq_inplace`]'s output buffer.
+///
+/// Numeric threshold splits only — the caller is responsible for not using
+/// this for native-categorical or MorphBoost split gain (both keep their
+/// existing gain even when `joint_dro_robust_split_gain` is on; see
+/// `crates/engine/src/joint/build_round.rs`).
+pub fn compute_multi_output_split_gain_dro(
+    histogram: &MultiOutputHistogram,
+    grad_sq: &[f32],
+    feature: usize,
+    threshold_bin: usize,
+    lambda_l1: f32,
+    lambda_l2: f32,
+    dro_config: Option<&alloygbm_core::DroConfig>,
+) -> f32 {
+    let n_outputs = histogram.n_outputs;
+    let n_bins = histogram.n_bins;
+    let gsq_stride = n_outputs;
+    let mut total = 0.0_f32;
+    for k in 0..n_outputs {
+        let (mut g_l, mut h_l, mut gsq_l) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let (mut g_r, mut h_r, mut gsq_r) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for b in 0..n_bins {
+            let g = histogram.data[histogram.idx(feature, b, k, HistComponent::Grad)];
+            let h = histogram.data[histogram.idx(feature, b, k, HistComponent::Hess)];
+            let gsq = grad_sq[(feature * n_bins + b) * gsq_stride + k];
+            if b <= threshold_bin {
+                g_l += g;
+                h_l += h;
+                gsq_l += gsq;
+            } else {
+                g_r += g;
+                h_r += h;
+                gsq_r += gsq;
+            }
+        }
+        let g_total = g_l + g_r;
+        let h_total = h_l + h_r;
+        let gsq_total = gsq_l + gsq_r;
+        let cnt_l = morph_count_proxy(h_l);
+        let cnt_r = morph_count_proxy(h_r);
+        let cnt_total = cnt_l.saturating_add(cnt_r);
+        let lgt = |g: f32, h: f32, gsq: f32, cnt: u32| {
+            alloygbm_core::leaf_gain_term(g, h, gsq, cnt, lambda_l1, lambda_l2, dro_config)
+        };
+        // Parent-baseline invariant: the subtracted term uses the node's own
+        // totals (g_total/h_total/gsq_total/cnt_total), NOT
+        // lgt(left) + lgt(right).
+        total += lgt(g_l, h_l, gsq_l, cnt_l) + lgt(g_r, h_r, gsq_r, cnt_r)
+            - lgt(g_total, h_total, gsq_total, cnt_total);
+    }
+    total
+}
+
 /// MorphBoost-augmented multi-output split gain.
 ///
 /// Sums per-output morph gain across K outputs. Each output uses its own
@@ -214,6 +346,9 @@ pub fn compute_multi_output_split_gain_morph(
             }
         }
         total += morph_gain_per_output(
+            g_l + g_r,
+            h_l + h_r,
+            c_l.saturating_add(c_r),
             g_l,
             h_l,
             c_l,
@@ -256,6 +391,37 @@ pub fn find_best_multi_output_categorical_split_morph(
     grad_means: &[f32],
     grad_stds: &[f32],
 ) -> Option<MultiOutputCategoricalSplit> {
+    find_best_multi_output_categorical_split_morph_with_factor_penalty(
+        hist,
+        feature,
+        num_categories,
+        lambda_l2,
+        eps,
+        config,
+        precomputed,
+        iteration,
+        total_iterations,
+        grad_means,
+        grad_stds,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn find_best_multi_output_categorical_split_morph_with_factor_penalty(
+    hist: &MultiOutputHistogram,
+    feature: usize,
+    num_categories: usize,
+    lambda_l2: f32,
+    eps: f32,
+    config: &alloygbm_core::MorphConfig,
+    precomputed: &alloygbm_core::MorphPrecomputed,
+    iteration: u32,
+    total_iterations: u32,
+    grad_means: &[f32],
+    grad_stds: &[f32],
+    factor_penalty: Option<MultiOutputCategoricalFactorPenaltyContext<'_>>,
+) -> Option<MultiOutputCategoricalSplit> {
     if !(2..=64).contains(&num_categories) {
         return None;
     }
@@ -287,6 +453,10 @@ pub fn find_best_multi_output_categorical_split_morph(
         sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    let mut factor_prefix = factor_penalty
+        .as_ref()
+        .map(|ctx| MultiOutputCategoricalFactorPrefix::new(ctx, feature, &order, num_categories));
+
     let mut left_g = vec![0.0_f32; k];
     let mut left_h = vec![0.0_f32; k];
     let mut left_c = vec![0u32; k];
@@ -300,6 +470,9 @@ pub fn find_best_multi_output_categorical_split_morph(
             left_h[ko] += h;
             left_c[ko] = left_c[ko].saturating_add(morph_count_proxy(h));
         }
+        if let Some(prefix) = factor_prefix.as_mut() {
+            prefix.add_category_order_index(prefix_len);
+        }
         let mut gain = 0.0_f32;
         for ko in 0..k {
             let gl = left_g[ko];
@@ -309,6 +482,9 @@ pub fn find_best_multi_output_categorical_split_morph(
             let cl = left_c[ko];
             let cr = total_c[ko].saturating_sub(cl);
             gain += morph_gain_per_output(
+                total_g[ko],
+                total_h[ko],
+                total_c[ko],
                 gl,
                 hl,
                 cl,
@@ -323,6 +499,24 @@ pub fn find_best_multi_output_categorical_split_morph(
                 total_iterations,
                 grad_means[ko],
                 grad_stds[ko],
+            );
+        }
+        if let (Some(ctx), Some(prefix)) = (factor_penalty.as_ref(), factor_prefix.as_ref()) {
+            let (leaf_left, leaf_right) = derive_kvec_leaves_from_side_sums(
+                &left_g,
+                &left_h,
+                &total_g,
+                &total_h,
+                lambda_l2,
+                eps,
+                ctx.lambda_l1,
+                ctx.dro_config,
+            );
+            gain -= prefix.penalty(
+                &leaf_left,
+                &leaf_right,
+                ctx.factor_penalty,
+                ctx.row_indices.len(),
             );
         }
         if gain > best_gain {
@@ -370,6 +564,9 @@ fn morph_count_proxy(h: f32) -> u32 {
 /// depend on backend-cpu; the formula is small and self-contained).
 #[allow(clippy::too_many_arguments)]
 fn morph_gain_per_output(
+    g_parent: f32,
+    h_parent: f32,
+    c_parent: u32,
     g_l: f32,
     h_l: f32,
     c_l: u32,
@@ -392,11 +589,9 @@ fn morph_gain_per_output(
 
     // Gradient gain (standard XGBoost-style; same formula as the standard
     // variant's per-output term, modulo `GAIN_EPSILON` matching).
-    let p_g = g_l + g_r;
-    let p_h = h_l + h_r;
     let gradient_score = (g_l * g_l) / (h_l + lambda_l2 + GAIN_EPSILON)
         + (g_r * g_r) / (h_r + lambda_l2 + GAIN_EPSILON)
-        - (p_g * p_g) / (p_h + lambda_l2 + GAIN_EPSILON);
+        - (g_parent * g_parent) / (h_parent + lambda_l2 + GAIN_EPSILON);
 
     let mut gain = if pre.in_warmup || pre.info_score_negligible {
         gradient_score
@@ -410,18 +605,22 @@ fn morph_gain_per_output(
             }
             let g_mean = g_sum / count as f32;
             let g_norm = (g_mean - grad_mean) / (grad_std + INFO_EPS);
-            g_norm.abs() * (1.0 + g_mean.abs()).ln() / smoothing
+            g_norm.abs() * (1.0 + g_norm.abs()).ln() / smoothing
         };
         let info_l = info_side(g_l, c_l);
         let info_r = info_side(g_r, c_r);
-        let info_p = info_side(g_l + g_r, c_l.saturating_add(c_r));
+        let info_p = info_side(g_parent, c_parent);
         let info_score = info_l + info_r - info_p;
-        pre.gradient_score_coeff * gradient_score + pre.info_score_coeff * info_score
+        let curvature = (h_parent + lambda_l2).max(GAIN_EPSILON);
+        let gradient_scale = grad_std.abs().max(INFO_EPS);
+        let normalized_gradient_score =
+            gradient_score / (curvature * gradient_scale * gradient_scale).max(INFO_EPS);
+        pre.gradient_score_coeff * normalized_gradient_score + pre.info_score_coeff * info_score
     };
 
     // Balance penalty for very-unbalanced splits.
-    if pre.balance_penalty {
-        let total = c_l.saturating_add(c_r);
+    if !pre.in_warmup && pre.balance_penalty {
+        let total = c_parent;
         if total > 0 {
             let min_side = c_l.min(c_r);
             let ratio = min_side as f32 / total as f32;
@@ -444,6 +643,15 @@ pub struct MultiOutputCategoricalSplit {
     pub gain: f32,
     pub left_bitset: u64,
     pub n_categories: u32,
+}
+
+pub struct MultiOutputCategoricalFactorPenaltyContext<'a> {
+    pub binned_matrix: &'a alloygbm_core::BinnedMatrix,
+    pub exposures: &'a alloygbm_core::FactorExposureMatrix,
+    pub row_indices: &'a [u32],
+    pub factor_penalty: f32,
+    pub lambda_l1: f32,
+    pub dro_config: Option<&'a alloygbm_core::DroConfig>,
 }
 
 /// Find the best binary partition of categories for a single feature on the
@@ -470,6 +678,25 @@ pub fn find_best_multi_output_categorical_split(
     lambda_l2: f32,
     eps: f32,
 ) -> Option<MultiOutputCategoricalSplit> {
+    find_best_multi_output_categorical_split_with_factor_penalty(
+        hist,
+        feature,
+        num_categories,
+        lambda_l2,
+        eps,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn find_best_multi_output_categorical_split_with_factor_penalty(
+    hist: &MultiOutputHistogram,
+    feature: usize,
+    num_categories: usize,
+    lambda_l2: f32,
+    eps: f32,
+    factor_penalty: Option<MultiOutputCategoricalFactorPenaltyContext<'_>>,
+) -> Option<MultiOutputCategoricalSplit> {
     if !(2..=64).contains(&num_categories) {
         return None;
     }
@@ -495,6 +722,10 @@ pub fn find_best_multi_output_categorical_split(
         sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    let mut factor_prefix = factor_penalty
+        .as_ref()
+        .map(|ctx| MultiOutputCategoricalFactorPrefix::new(ctx, feature, &order, num_categories));
+
     // Prefix scan over sorted order. At each split position, evaluate the
     // K-output gain for "categories[0..=prefix_len] go left, rest go right".
     let mut left_g = vec![0.0_f32; k];
@@ -506,6 +737,9 @@ pub fn find_best_multi_output_categorical_split(
             left_g[ko] += hist.data()[hist.idx(feature, cat, ko, HistComponent::Grad)];
             left_h[ko] += hist.data()[hist.idx(feature, cat, ko, HistComponent::Hess)];
         }
+        if let Some(prefix) = factor_prefix.as_mut() {
+            prefix.add_category_order_index(prefix_len);
+        }
         let term = |g: f32, h: f32| (g * g) / (h + lambda_l2 + eps);
         let mut gain = 0.0_f32;
         for ko in 0..k {
@@ -514,6 +748,24 @@ pub fn find_best_multi_output_categorical_split(
             let hl = left_h[ko];
             let hr = total_h[ko] - hl;
             gain += term(gl, hl) + term(gr, hr) - term(total_g[ko], total_h[ko]);
+        }
+        if let (Some(ctx), Some(prefix)) = (factor_penalty.as_ref(), factor_prefix.as_ref()) {
+            let (leaf_left, leaf_right) = derive_kvec_leaves_from_side_sums(
+                &left_g,
+                &left_h,
+                &total_g,
+                &total_h,
+                lambda_l2,
+                eps,
+                ctx.lambda_l1,
+                ctx.dro_config,
+            );
+            gain -= prefix.penalty(
+                &leaf_left,
+                &leaf_right,
+                ctx.factor_penalty,
+                ctx.row_indices.len(),
+            );
         }
         if gain > best_gain {
             best_gain = gain;
@@ -535,6 +787,119 @@ pub fn find_best_multi_output_categorical_split(
         left_bitset,
         n_categories: num_categories as u32,
     })
+}
+
+struct MultiOutputCategoricalFactorPrefix {
+    factor_count: usize,
+    category_factor_sums: Vec<f32>,
+    total_factor_sums: Vec<f32>,
+    left_factor_sums: Vec<f32>,
+}
+
+impl MultiOutputCategoricalFactorPrefix {
+    fn new(
+        ctx: &MultiOutputCategoricalFactorPenaltyContext<'_>,
+        feature: usize,
+        order: &[usize],
+        num_categories: usize,
+    ) -> Self {
+        let factor_count = ctx.exposures.factor_count;
+        let mut category_order = vec![usize::MAX; num_categories.min(64)];
+        for (order_index, &category) in order.iter().enumerate() {
+            if category < category_order.len() {
+                category_order[category] = order_index;
+            }
+        }
+        let mut category_factor_sums = vec![0.0_f32; order.len().saturating_mul(factor_count)];
+        let mut total_factor_sums = vec![0.0_f32; factor_count];
+        let feature_count = ctx.binned_matrix.feature_count;
+        let missing_bin = ctx.binned_matrix.missing_bin();
+        for &row_u32 in ctx.row_indices {
+            let row = row_u32 as usize;
+            let bin = ctx.binned_matrix.row_bin(row * feature_count + feature) as usize;
+            if bin as u16 == missing_bin || bin >= category_order.len() {
+                continue;
+            }
+            let order_index = category_order[bin];
+            if order_index == usize::MAX {
+                continue;
+            }
+            let exposure_start = row * factor_count;
+            let exposure_row = &ctx.exposures.values[exposure_start..exposure_start + factor_count];
+            let category_base = order_index * factor_count;
+            for factor_index in 0..factor_count {
+                let exposure = exposure_row[factor_index];
+                category_factor_sums[category_base + factor_index] += exposure;
+                total_factor_sums[factor_index] += exposure;
+            }
+        }
+        Self {
+            factor_count,
+            category_factor_sums,
+            total_factor_sums,
+            left_factor_sums: vec![0.0; factor_count],
+        }
+    }
+
+    fn add_category_order_index(&mut self, order_index: usize) {
+        let base = order_index * self.factor_count;
+        for factor_index in 0..self.factor_count {
+            self.left_factor_sums[factor_index] += self.category_factor_sums[base + factor_index];
+        }
+    }
+
+    fn penalty(
+        &self,
+        leaf_left: &[f32],
+        leaf_right: &[f32],
+        factor_penalty: f32,
+        row_count: usize,
+    ) -> f32 {
+        if factor_penalty == 0.0 || row_count == 0 {
+            return 0.0;
+        }
+        let mut penalty_sum = 0.0_f32;
+        for output_index in 0..leaf_left.len() {
+            let left_leaf = leaf_left[output_index];
+            let right_leaf = leaf_right[output_index];
+            let mut norm_sq = 0.0_f32;
+            for factor_index in 0..self.factor_count {
+                let left_sum = self.left_factor_sums[factor_index];
+                let right_sum = self.total_factor_sums[factor_index] - left_sum;
+                let load = left_sum * left_leaf + right_sum * right_leaf;
+                norm_sq += load * load;
+            }
+            penalty_sum += norm_sq;
+        }
+        factor_penalty * penalty_sum / row_count as f32
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_kvec_leaves_from_side_sums(
+    left_g: &[f32],
+    left_h: &[f32],
+    total_g: &[f32],
+    total_h: &[f32],
+    lambda_l2: f32,
+    eps: f32,
+    lambda_l1: f32,
+    dro_config: Option<&alloygbm_core::DroConfig>,
+) -> (Vec<f32>, Vec<f32>) {
+    let n_outputs = left_g.len();
+    let mut left = vec![0.0_f32; n_outputs];
+    let mut right = vec![0.0_f32; n_outputs];
+    for k in 0..n_outputs {
+        let gl = left_g[k];
+        let hl = left_h[k];
+        let gr = total_g[k] - gl;
+        let hr = total_h[k] - hl;
+        let g_eff_l = alloygbm_core::leaf_effective_gradient(gl, 0.0, 1, lambda_l1, dro_config);
+        let g_eff_r = alloygbm_core::leaf_effective_gradient(gr, 0.0, 1, lambda_l1, dro_config);
+        left[k] = -g_eff_l / (hl + lambda_l2 + eps);
+        right[k] = -g_eff_r / (hr + lambda_l2 + eps);
+    }
+    (left, right)
 }
 
 /// v0.10.6: derive the K-output Newton-Raphson left/right leaf K-vectors for
@@ -804,6 +1169,106 @@ mod tests {
     }
 
     #[test]
+    fn grad_sq_accumulate_and_subtract_round_trip() {
+        // 3 rows, 1 feature, 4 bins (incl. missing=3), 2 outputs. Mirrors
+        // `build_kernel_accumulates_per_output_grad_hess` but for the
+        // parallel grad_sq buffer (no *2 component axis).
+        let bins: Vec<u8> = vec![0, 1, 0];
+        let grads = [1.0_f32, 10.0, 2.0, 20.0, 3.0, 30.0];
+        let n_bins = 4;
+        let n_outputs = 2;
+        let feature = 0_usize;
+        let gsq_idx = |bin: usize, output: usize| (feature * n_bins + bin) * n_outputs + output;
+        let mut parent = vec![0.0_f32; n_bins * n_outputs];
+        accumulate_multi_output_grad_sq_inplace(
+            &mut parent,
+            n_bins,
+            n_outputs,
+            feature,
+            &bins,
+            &grads,
+        );
+        // Output 0, bin 0 aggregates rows 0+2 -> 1^2 + 3^2 = 10.
+        assert!((parent[gsq_idx(0, 0)] - 10.0).abs() < 1e-6);
+        // Output 1, bin 1 aggregates row 1 only -> 20^2 = 400.
+        assert!((parent[gsq_idx(1, 1)] - 400.0).abs() < 1e-6);
+
+        // Subtract a "left child" that only saw row 2 (bin 0).
+        let mut left = vec![0.0_f32; n_bins * n_outputs];
+        accumulate_multi_output_grad_sq_inplace(
+            &mut left,
+            n_bins,
+            n_outputs,
+            feature,
+            &[0_u8],
+            &[3.0_f32, 30.0],
+        );
+        let mut right = parent.clone();
+        subtract_multi_output_grad_sq(&mut right, &left);
+        // Output 0, bin 0: parent(10.0) - left(9.0) = 1.0 (row 0's 1^2).
+        assert!((right[gsq_idx(0, 0)] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn joint_dro_robust_split_gain_uses_parent_totals_not_sum_of_children() {
+        // v0.10.5 follow-up (review 3.3): pin the parent-baseline invariant
+        // for `compute_multi_output_split_gain_dro` against an INDEPENDENT
+        // reference computed directly from `core::leaf_gain_term`, and prove
+        // the fixture is strong enough to distinguish "parent from totals"
+        // from the (buggy) "parent = sum of children" alternative.
+        //
+        // 1 output, 2 bins. Asymmetric per-side grad/grad_sq so all three
+        // effective gradients are nonzero and eff(parent) != eff(l) + eff(r).
+        use alloygbm_core::{DroConfig, DroMetric};
+
+        let mut hist = MultiOutputHistogram::new(1, 2, 1);
+        set(&mut hist, 0, 0, 0, HistComponent::Grad, 8.0);
+        set(&mut hist, 0, 0, 0, HistComponent::Hess, 4.0);
+        set(&mut hist, 0, 1, 0, HistComponent::Grad, 1.0);
+        set(&mut hist, 0, 1, 0, HistComponent::Hess, 4.0);
+        let grad_sq = vec![21.6_f32, 4.025_f32]; // [(f=0,b=0,k=0), (f=0,b=1,k=0)]
+
+        let dro = DroConfig {
+            radius: 0.1,
+            metric: DroMetric::Wasserstein,
+        };
+        let lambda_l1 = 0.0_f32;
+        let lambda_l2 = 0.7_f32;
+
+        let gain = compute_multi_output_split_gain_dro(
+            &hist,
+            &grad_sq,
+            /*feature=*/ 0,
+            /*threshold_bin=*/ 0,
+            lambda_l1,
+            lambda_l2,
+            Some(&dro),
+        );
+
+        // Independent reference: lgt(bin0) + lgt(bin1) - lgt(totals), where
+        // `cnt` mirrors this module's own `morph_count_proxy(hess_sum)`.
+        let lgt = |g: f32, h: f32, gsq: f32, cnt: u32| {
+            alloygbm_core::leaf_gain_term(g, h, gsq, cnt, lambda_l1, lambda_l2, Some(&dro))
+        };
+        let cnt = morph_count_proxy;
+        let expected = lgt(8.0, 4.0, 21.6, cnt(4.0)) + lgt(1.0, 4.0, 4.025, cnt(4.0))
+            - lgt(9.0, 8.0, 25.625, cnt(8.0));
+        assert!(
+            (gain - expected).abs() < 1e-5,
+            "gain {gain} != reference {expected}"
+        );
+
+        // The fixture must actually distinguish the correct parent-from-totals
+        // baseline from the buggy "parent = sum of children" alternative
+        // (which would cancel out to exactly the sum of the two child terms).
+        let sum_of_children = lgt(8.0, 4.0, 21.6, cnt(4.0)) + lgt(1.0, 4.0, 4.025, cnt(4.0));
+        assert!(
+            (expected - sum_of_children).abs() > 1e-4,
+            "fixture too weak to distinguish parent-baseline from sum-of-children"
+        );
+    }
+
+    #[test]
     fn multi_output_fisher_sort_finds_optimal_binary_partition() {
         // 3 categories, 2 outputs. Categories 0 and 2 share the same
         // output-0 score (-2 / 1 = -2.0); category 1 has a different
@@ -867,7 +1332,7 @@ mod tests {
             }
         }
         let cfg = MorphConfig::default(); // morph_warmup_iters = 5
-        let pre = MorphPrecomputed::for_iteration(0, &cfg);
+        let pre = MorphPrecomputed::for_iteration(0, 100, &cfg);
         let grad_means = vec![0.0_f32; 2];
         let grad_stds = vec![1.0_f32; 2];
         let morph_gain = compute_multi_output_split_gain_morph(
@@ -908,7 +1373,7 @@ mod tests {
             info_score_weight: 0.5,
             ..MorphConfig::default()
         };
-        let pre = MorphPrecomputed::for_iteration(10, &cfg);
+        let pre = MorphPrecomputed::for_iteration(10, 100, &cfg);
         let grad_means = vec![0.5_f32; 2];
         let grad_stds = vec![1.0_f32; 2];
         let morph_gain = compute_multi_output_split_gain_morph(
@@ -932,6 +1397,61 @@ mod tests {
     }
 
     #[test]
+    fn multi_output_morph_gain_is_invariant_to_gradient_scale() {
+        use alloygbm_core::{MorphConfig, MorphPrecomputed};
+        let mut histogram = MultiOutputHistogram::new(1, 3, 1);
+        for (bin, gradient) in [3.0_f32, -1.0, 0.5].into_iter().enumerate() {
+            let grad_idx = histogram.idx(0, bin, 0, HistComponent::Grad);
+            let hess_idx = histogram.idx(0, bin, 0, HistComponent::Hess);
+            histogram.data_mut()[grad_idx] = gradient;
+            histogram.data_mut()[hess_idx] = 1.0;
+        }
+        let cfg = MorphConfig {
+            morph_warmup_iters: 0,
+            balance_penalty: false,
+            ..MorphConfig::default()
+        };
+        let pre = MorphPrecomputed::for_iteration(30, 100, &cfg);
+        let base = compute_multi_output_split_gain_morph(
+            &histogram,
+            0,
+            0,
+            0.0,
+            1e-6,
+            &cfg,
+            &pre,
+            30,
+            100,
+            &[0.1],
+            &[0.5],
+        );
+
+        let mut scaled_histogram = histogram.clone();
+        for bin in 0..scaled_histogram.n_bins {
+            let grad_idx = scaled_histogram.idx(0, bin, 0, HistComponent::Grad);
+            scaled_histogram.data_mut()[grad_idx] *= 10.0;
+        }
+        let scaled = compute_multi_output_split_gain_morph(
+            &scaled_histogram,
+            0,
+            0,
+            0.0,
+            1e-6,
+            &cfg,
+            &pre,
+            30,
+            100,
+            &[1.0],
+            &[5.0],
+        );
+
+        assert!(
+            (base - scaled).abs() < 1e-6,
+            "joint MorphBoost gain must be independent of gradient units: base={base}, scaled={scaled}"
+        );
+    }
+
+    #[test]
     fn multi_output_morph_categorical_in_warmup_matches_standard() {
         // Warmup byte-equivalence for the categorical Fisher-sort variant.
         use alloygbm_core::{MorphConfig, MorphPrecomputed};
@@ -951,7 +1471,7 @@ mod tests {
             h.data_mut()[hi] = hess;
         }
         let cfg = MorphConfig::default();
-        let pre = MorphPrecomputed::for_iteration(0, &cfg);
+        let pre = MorphPrecomputed::for_iteration(0, 100, &cfg);
         let grad_means = vec![0.0_f32; 2];
         let grad_stds = vec![1.0_f32; 2];
         let std_result = find_best_multi_output_categorical_split(&h, 0, 3, 0.0, 1e-6)
@@ -1002,6 +1522,43 @@ mod tests {
     }
 
     #[test]
+    fn multi_output_categorical_split_penalty_scores_each_prefix() {
+        let bins = vec![0_u8, 1, 2];
+        let grads = vec![-3.0_f32, -1.0, 3.0];
+        let hess = vec![1.0_f32, 1.0, 1.0];
+        let mut hist = MultiOutputHistogram::new(1, 4, 1);
+        build_multi_output_histogram_inplace(&mut hist, 0, &bins, &grads, &hess, 1);
+
+        let raw =
+            find_best_multi_output_categorical_split(&hist, 0, 3, 0.0, 1e-6).expect("raw split");
+        assert_eq!(raw.left_bitset, 0b011);
+
+        let binned = alloygbm_core::BinnedMatrix::new(3, 1, 2, bins).expect("binned matrix");
+        let exposures =
+            alloygbm_core::FactorExposureMatrix::new(3, 1, vec![1.0, 3.0, 0.0]).unwrap();
+        let rows = vec![0_u32, 1, 2];
+        let penalized = find_best_multi_output_categorical_split_with_factor_penalty(
+            &hist,
+            0,
+            3,
+            0.0,
+            1e-6,
+            Some(MultiOutputCategoricalFactorPenaltyContext {
+                binned_matrix: &binned,
+                exposures: &exposures,
+                row_indices: &rows,
+                factor_penalty: 1.0,
+                lambda_l1: 0.0,
+                dro_config: None,
+            }),
+        )
+        .expect("penalized split");
+
+        assert_eq!(penalized.left_bitset, 0b001);
+        assert!(penalized.gain < raw.gain);
+    }
+
+    #[test]
     fn factor_split_penalty_zero_when_penalty_zero() {
         let p = compute_multi_output_factor_split_penalty(
             &[1.0, 2.0],
@@ -1045,5 +1602,118 @@ mod tests {
             4,
         );
         assert!((p - 0.1125_f32).abs() < 1e-6, "got {p}");
+    }
+
+    #[test]
+    #[ignore = "release-mode MorphBoost profiling"]
+    fn benchmark_joint_morph_counts() {
+        use alloygbm_core::{MorphConfig, MorphPrecomputed};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn best_threshold(
+            gradients: &[f32],
+            hessians: &[f32],
+            counts: &[u32],
+            config: &MorphConfig,
+            precomputed: &MorphPrecomputed,
+        ) -> usize {
+            let parent_gradient: f32 = gradients.iter().sum();
+            let parent_hessian: f32 = hessians.iter().sum();
+            let parent_count: u32 = counts.iter().sum();
+            let mut left_gradient = 0.0;
+            let mut left_hessian = 0.0;
+            let mut left_count = 0_u32;
+            let mut best_gain = f32::NEG_INFINITY;
+            let mut best_threshold = 0;
+            for threshold in 0..gradients.len() - 1 {
+                left_gradient += gradients[threshold];
+                left_hessian += hessians[threshold];
+                left_count += counts[threshold];
+                let gain = morph_gain_per_output(
+                    parent_gradient,
+                    parent_hessian,
+                    parent_count,
+                    left_gradient,
+                    left_hessian,
+                    left_count,
+                    parent_gradient - left_gradient,
+                    parent_hessian - left_hessian,
+                    parent_count - left_count,
+                    0.1,
+                    1e-6,
+                    config,
+                    precomputed,
+                    50,
+                    100,
+                    0.0,
+                    1.0,
+                );
+                if gain > best_gain {
+                    best_gain = gain;
+                    best_threshold = threshold;
+                }
+            }
+            black_box(best_gain);
+            best_threshold
+        }
+
+        let config = MorphConfig {
+            morph_warmup_iters: 0,
+            ..MorphConfig::default()
+        };
+        let precomputed = MorphPrecomputed::for_iteration(50, 100, &config);
+        let mut fixtures = Vec::new();
+        let mut ordering_matches = 0;
+        for seed in 0..5_u32 {
+            let mut state = 0x9E37_79B9_u32 ^ seed;
+            let mut gradients = Vec::with_capacity(64);
+            let mut hessians = Vec::with_capacity(64);
+            let mut exact_counts = Vec::with_capacity(64);
+            for _ in 0..64 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                gradients.push(((state >> 8) as i16 as f32) / 8192.0);
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                hessians.push(0.05 + (state % 850) as f32 / 1_000.0);
+                exact_counts.push(2 + state % 19);
+            }
+            let proxy_counts: Vec<u32> = hessians
+                .iter()
+                .map(|&hessian| morph_count_proxy(hessian))
+                .collect();
+            let proxy = best_threshold(&gradients, &hessians, &proxy_counts, &config, &precomputed);
+            let exact = best_threshold(&gradients, &hessians, &exact_counts, &config, &precomputed);
+            ordering_matches += usize::from(proxy == exact);
+            fixtures.push((gradients, hessians, proxy_counts));
+        }
+        println!("benchmark_joint_morph_counts: ordering_matches={ordering_matches}/5");
+
+        for _ in 0..3 {
+            for (gradients, hessians, counts) in &fixtures {
+                black_box(best_threshold(
+                    gradients,
+                    hessians,
+                    counts,
+                    &config,
+                    &precomputed,
+                ));
+            }
+        }
+        for _ in 0..7 {
+            let started = Instant::now();
+            for _ in 0..1_024 {
+                for (gradients, hessians, counts) in &fixtures {
+                    black_box(best_threshold(
+                        gradients,
+                        hessians,
+                        counts,
+                        &config,
+                        &precomputed,
+                    ));
+                }
+            }
+            let ns_per_iter = started.elapsed().as_nanos() as f64 / (1_024.0 * 5.0);
+            println!("benchmark_joint_morph_counts: ns_per_iter={ns_per_iter:.2}");
+        }
     }
 }
