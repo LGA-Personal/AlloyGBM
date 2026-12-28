@@ -33,7 +33,7 @@ pandas>=2.0
 optuna>=4.0
 
 # Benchmarks (cross-library comparison)
-lightgbm>=4.0
+lightgbm>=4.6.0
 xgboost>=2.0
 catboost>=1.2.10
 
