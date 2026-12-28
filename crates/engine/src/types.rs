@@ -120,6 +120,12 @@ pub struct IterationControls {
     /// built (binary log loss only; see `refine_binary_newton_leaf_values`).
     /// `0` keeps the builder's single step.
     pub auto_leaf_newton_steps: usize,
+    /// Strength of the random split-score noise (see [`crate::SplitNoise`]);
+    /// set by the auto policy for multiclass softmax. `0.0` disables it.
+    pub split_noise_strength: f32,
+    /// Seed for the split-score noise. The trainer derives it from the fit's
+    /// sampling seed (and, for multiclass, the class).
+    pub split_noise_seed: u64,
     /// Relative validation tolerance for early stopping; see
     /// `TrainParams::early_stopping_relative_tolerance`. `0.0` disables it.
     pub relative_validation_improvement: f64,
@@ -138,6 +144,30 @@ pub enum IterationStopReason {
     MaxLeavesReached,
     ValidationLossPlateau,
     CustomMetricPlateau,
+    TimeBudgetReached,
+    /// A [`crate::RoundObserver`] asked training to stop after a round.
+    CallbackRequested,
+}
+
+/// What a [`crate::RoundObserver`] sees after each accepted boosting round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundEvent {
+    /// Number of rounds completed in this fit so far (1-based, counts
+    /// skipped warmup rounds the same way `rounds_completed` does).
+    pub round: usize,
+    /// Training loss after this round.
+    pub training_loss: f32,
+    /// Validation loss after this round, when a validation set is present.
+    pub validation_loss: Option<f32>,
+    /// Custom validation metric after this round, when one is configured.
+    pub custom_metric: Option<f32>,
+}
+
+/// Whether training continues after a [`crate::RoundObserver`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundControl {
+    Continue,
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -214,6 +244,9 @@ pub struct IterationDiagnostics {
     /// reported the internal split-feature *tile* count, which changed
     /// with the thread count.)
     pub n_active_features: usize,
+    /// The gradient-regularized Newton term added to this round's leaf
+    /// solve. `None` when `grn_strength == 0` or on the joint trainer.
+    pub grn_lambda: Option<f32>,
 }
 
 impl IterationDiagnostics {
@@ -245,6 +278,7 @@ impl IterationDiagnostics {
             neutralization_effectiveness: effectiveness,
             n_active_rows,
             n_active_features,
+            grn_lambda: None,
         }
     }
 
@@ -274,6 +308,7 @@ impl IterationDiagnostics {
             neutralization_effectiveness: max_opt(|d| d.neutralization_effectiveness),
             n_active_rows: class_entries[0].n_active_rows,
             n_active_features: class_entries[0].n_active_features,
+            grn_lambda: class_entries[0].grn_lambda,
         }
     }
 }
@@ -368,6 +403,8 @@ pub struct ResolvedTrainingPolicy {
     pub col_subsample: f32,
     pub auto_split_l2_applied: bool,
     pub effective_split_l2: f32,
+    /// Split-score noise strength the fit used (0 when off).
+    pub split_noise_strength: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,6 +514,8 @@ impl IterationControls {
             auto_lambda_l2: 0.0,
             auto_min_child_hessian: 0.0,
             auto_leaf_newton_steps: 0,
+            split_noise_strength: 0.0,
+            split_noise_seed: 0,
             relative_validation_improvement: 0.0,
         })
     }

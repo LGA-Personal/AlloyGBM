@@ -4,9 +4,10 @@ use alloygbm_core::{
 };
 
 use crate::error::{EngineError, EngineResult};
+use crate::quantized_grad::QuantizedGradients;
 use crate::split_options::{
-    CategoricalFeatureInfo, FactorSplitContext, LinearContext, MorphContext, PreparedLinearSplit,
-    SplitSelectionOptions, SplitShortlist,
+    CategoricalFeatureInfo, EraSplitContext, FactorSplitContext, LinearContext, MorphContext,
+    PreparedLinearSplit, SplitNoise, SplitSelectionOptions, SplitShortlist,
 };
 use crate::types::ObjectiveFamily;
 
@@ -49,6 +50,28 @@ pub trait BackendOps: Sync {
             node,
             feature_tiles,
             include_grad_sq,
+        )
+    }
+    /// Histograms over a round's quantized gradients. Bins hold the integer
+    /// sums scaled back to floats, so the split scanners read them like any
+    /// other bundle. The default dequantizes every row and builds float
+    /// histograms; backends with integer kernels override it.
+    fn build_histograms_quantized(
+        &self,
+        binned_matrix: &BinnedMatrix,
+        quantized: &QuantizedGradients,
+        node: &NodeSlice,
+        feature_tiles: &[FeatureTile],
+        execution: HistogramExecution,
+    ) -> EngineResult<HistogramBundle> {
+        let gradients = quantized.dequantize_all();
+        self.build_histograms_with_execution(
+            binned_matrix,
+            &gradients,
+            node,
+            feature_tiles,
+            false,
+            execution,
         )
     }
     fn best_split(&self, histograms: &HistogramBundle) -> EngineResult<Option<SplitCandidate>>;
@@ -94,6 +117,26 @@ pub trait BackendOps: Sync {
         }
         self.best_split_with_options(histograms, options, feature_weights, categorical_features)
     }
+    /// [`Self::best_split_with_factor_context`] with random split-score
+    /// noise across features (see [`SplitNoise`]). The default
+    /// implementation ignores the noise.
+    fn best_split_with_noise(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        factor_context: Option<&FactorSplitContext<'_>>,
+        _noise: Option<SplitNoise>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        self.best_split_with_factor_context(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            factor_context,
+        )
+    }
     /// Morph-mode split selection. Default implementation delegates to
     /// `best_split_with_options` (i.e. ignores morph context), so backends that
     /// don't implement morph fall back gracefully.
@@ -128,6 +171,21 @@ pub trait BackendOps: Sync {
             categorical_features,
             morph,
         )
+    }
+    /// Era-aware split selection (DeLise, arXiv:2309.14496).
+    #[allow(clippy::too_many_arguments)]
+    fn best_split_era(
+        &self,
+        _histograms: &HistogramBundle,
+        _options: SplitSelectionOptions,
+        _feature_weights: &[f32],
+        _categorical_features: &[CategoricalFeatureInfo],
+        _era_context: &EraSplitContext<'_>,
+        _noise: Option<SplitNoise>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        Err(EngineError::NotImplemented(
+            "best_split_era not implemented for this backend".to_string(),
+        ))
     }
     fn apply_split(
         &self,
@@ -310,6 +368,17 @@ pub trait PerRoundMetricCallback {
 
     /// The name of this metric (e.g. `"custom_rmse"`).
     fn metric_name(&self) -> &str;
+}
+
+/// Observer invoked after every accepted boosting round.
+///
+/// It sees the round's training loss, validation loss and custom metric, and
+/// can stop training (`RoundControl::Stop`) or abort the fit by returning an
+/// error, which the trainer propagates unchanged. It never changes what a
+/// round computes, so a fit whose observer always continues is identical to a
+/// fit without one.
+pub trait RoundObserver: Send + Sync {
+    fn on_round(&self, event: &crate::RoundEvent) -> EngineResult<crate::RoundControl>;
 }
 
 pub trait ObjectiveOps {

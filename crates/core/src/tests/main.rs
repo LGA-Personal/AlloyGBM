@@ -17,6 +17,71 @@ fn validates_default_train_params() {
 }
 
 #[test]
+fn split_noise_strength_accepts_none_and_non_negative_finite_values() {
+    for strength in [None, Some(0.0), Some(1.0), Some(5.0)] {
+        let params = TrainParams {
+            split_noise_strength: strength,
+            ..TrainParams::default()
+        };
+        assert!(validate_train_params(&params).is_ok(), "{strength:?}");
+    }
+    for strength in [-0.5, f32::NAN, f32::INFINITY] {
+        let params = TrainParams {
+            split_noise_strength: Some(strength),
+            ..TrainParams::default()
+        };
+        let error = validate_train_params(&params).expect_err("invalid strength must fail");
+        assert!(error.to_string().contains("split_noise_strength"));
+    }
+}
+
+#[test]
+fn quantized_grad_bits_accepts_two_to_eight_and_rejects_unsupported_modes() {
+    for bits in [None, Some(2), Some(4), Some(8)] {
+        let params = TrainParams {
+            quantized_grad_bits: bits,
+            ..TrainParams::default()
+        };
+        assert!(validate_train_params(&params).is_ok(), "{bits:?}");
+    }
+    for bits in [0, 1, 9] {
+        let params = TrainParams {
+            quantized_grad_bits: Some(bits),
+            ..TrainParams::default()
+        };
+        let error = validate_train_params(&params).expect_err("bad width must fail");
+        assert!(error.to_string().contains("quantized_grad_bits"));
+    }
+    let unsupported = [
+        TrainParams {
+            leaf_solver: LeafSolverKind::Dro,
+            dro_config: Some(DroConfig {
+                radius: 0.1,
+                metric: DroMetric::Wasserstein,
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            leaf_model: LeafModelKind::Linear,
+            ..TrainParams::default()
+        },
+        TrainParams {
+            morph_config: Some(MorphConfig::default()),
+            ..TrainParams::default()
+        },
+    ];
+    for params in unsupported {
+        assert!(validate_train_params(&params).is_ok());
+        let params = TrainParams {
+            quantized_grad_bits: Some(4),
+            ..params
+        };
+        let error = validate_train_params(&params).expect_err("unsupported mode must fail");
+        assert!(error.to_string().contains("quantized gradients"), "{error}");
+    }
+}
+
+#[test]
 fn pl_split_candidates_defaults_to_compatibility_mode() {
     assert_eq!(TrainParams::default().pl_split_candidates, 0);
 }
@@ -1722,6 +1787,8 @@ fn neutralization_metadata_roundtrips_all_kinds() {
                 ridge_lambda: 1.5e-3,
                 split_penalty: 0.25,
             },
+            per_era: false,
+            feature_only: false,
         };
         let bytes = encode_neutralization_metadata_payload(&payload);
         let decoded = decode_neutralization_metadata_payload(&bytes).unwrap();
@@ -1737,6 +1804,8 @@ fn neutralization_metadata_rejects_bad_version() {
             ridge_lambda: 1e-6,
             split_penalty: 0.0,
         },
+        per_era: false,
+        feature_only: false,
     });
     bytes[0] = 2; // bump version byte
     assert!(decode_neutralization_metadata_payload(&bytes).is_err());
@@ -1744,15 +1813,22 @@ fn neutralization_metadata_rejects_bad_version() {
 
 #[test]
 fn neutralization_metadata_rejects_bad_kind() {
-    let mut bytes = encode_neutralization_metadata_payload(&NeutralizationMetadataPayload {
-        config: FactorNeutralizationConfig {
-            kind: NeutralizationKind::PerRoundGradient,
-            ridge_lambda: 1e-6,
-            split_penalty: 0.0,
-        },
-    });
-    bytes[2] = 99; // bogus kind byte
-    assert!(decode_neutralization_metadata_payload(&bytes).is_err());
+    for bad_kind in [4_u8, 99_u8] {
+        let mut bytes = encode_neutralization_metadata_payload(&NeutralizationMetadataPayload {
+            config: FactorNeutralizationConfig {
+                kind: NeutralizationKind::PerRoundGradient,
+                ridge_lambda: 1e-6,
+                split_penalty: 0.0,
+            },
+            per_era: false,
+            feature_only: false,
+        });
+        bytes[2] = bad_kind;
+        assert!(
+            decode_neutralization_metadata_payload(&bytes).is_err(),
+            "kind byte {bad_kind} must be rejected"
+        );
+    }
 }
 
 #[test]
@@ -1763,6 +1839,8 @@ fn neutralization_metadata_rejects_trailing_bytes() {
             ridge_lambda: 1e-6,
             split_penalty: 0.1,
         },
+        per_era: false,
+        feature_only: false,
     });
     bytes.push(0);
 
@@ -2251,4 +2329,168 @@ fn append_parts_matches_append() {
             .is_err(),
         "two features need three offsets"
     );
+}
+
+#[test]
+fn exposure_penalty_metadata_round_trips_every_flag_combination() {
+    for (per_era, feature_only) in [(false, false), (true, false), (false, true), (true, true)] {
+        let payload = NeutralizationMetadataPayload {
+            config: FactorNeutralizationConfig {
+                kind: NeutralizationKind::ExposurePenalty,
+                ridge_lambda: 1e-6,
+                split_penalty: 7.5,
+            },
+            per_era,
+            feature_only,
+        };
+        let (kind, bytes) = encode_any_neutralization_metadata_section(&payload);
+        assert_eq!(kind, ModelSectionKind::ExposurePenaltyMetadata);
+        assert_eq!(kind.to_u32(), 15);
+        assert_eq!(ModelSectionKind::from_u32(15), kind);
+        assert_eq!(bytes, encode_exposure_penalty_metadata_payload(&payload));
+        assert_eq!(
+            decode_exposure_penalty_metadata_payload(&bytes).unwrap(),
+            payload
+        );
+    }
+}
+
+#[test]
+fn non_exposure_neutralization_still_uses_kind_14() {
+    let payload = NeutralizationMetadataPayload::from_config(FactorNeutralizationConfig {
+        kind: NeutralizationKind::PerRoundGradient,
+        ridge_lambda: 1e-3,
+        split_penalty: 0.0,
+    });
+    let (kind, bytes) = encode_any_neutralization_metadata_section(&payload);
+    assert_eq!(kind, ModelSectionKind::NeutralizationMetadata);
+    assert_eq!(bytes, encode_neutralization_metadata_payload(&payload));
+}
+
+#[test]
+fn exposure_penalty_metadata_rejects_malformed_payloads() {
+    let good = encode_exposure_penalty_metadata_payload(&NeutralizationMetadataPayload {
+        config: FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda: 1e-6,
+            split_penalty: 2.0,
+        },
+        per_era: true,
+        feature_only: false,
+    });
+    let mut bad_version = good.clone();
+    bad_version[0] = 2;
+    assert!(decode_exposure_penalty_metadata_payload(&bad_version).is_err());
+    let mut bad_flags = good.clone();
+    bad_flags[2] = 0b100;
+    assert!(decode_exposure_penalty_metadata_payload(&bad_flags).is_err());
+    let mut negative_penalty = good.clone();
+    negative_penalty[3..7].copy_from_slice(&(-1.0_f32).to_le_bytes());
+    assert!(decode_exposure_penalty_metadata_payload(&negative_penalty).is_err());
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert!(decode_exposure_penalty_metadata_payload(&trailing).is_err());
+    assert!(decode_exposure_penalty_metadata_payload(&good[..10]).is_err());
+}
+
+#[test]
+fn feature_binning_section_attaches_replaces_and_decodes() {
+    let metadata = sample_metadata();
+    let sections = vec![
+        (ModelSectionKind::Trees, vec![1_u8, 2, 3, 4]),
+        (ModelSectionKind::PredictorLayout, vec![9_u8, 8, 7]),
+    ];
+    let bytes = serialize_model_artifact_v1(&metadata, &sections).expect("artifact encodes");
+    let parsed = deserialize_model_artifact_v1(&bytes).expect("artifact decodes");
+    assert_eq!(
+        decode_optional_feature_binning_section(&parsed.sections).expect("decodes"),
+        None
+    );
+
+    let quantile = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1,
+        strategy: "quantile".to_string(),
+        max_data_bin: None,
+        cuts: Some(vec![vec![0.5, 1.5], vec![]]),
+        mins: None,
+        maxs: None,
+        categorical_features: Vec::new(),
+        unsupported_reason: None,
+    };
+    let with_binning =
+        artifact_with_feature_binning_section(&bytes, &quantile).expect("section attaches");
+    let parsed = deserialize_model_artifact_v1(&with_binning).expect("artifact decodes");
+    assert_eq!(parsed.contract.metadata, metadata);
+    assert_eq!(parsed.sections.len(), 3);
+    assert_eq!(parsed.sections[0].payload, vec![1_u8, 2, 3, 4]);
+    assert_eq!(
+        decode_optional_feature_binning_section(&parsed.sections).expect("decodes"),
+        Some(quantile)
+    );
+
+    // Attaching again replaces the section instead of adding a second one.
+    let linear = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1,
+        strategy: "linear".to_string(),
+        max_data_bin: Some(254),
+        cuts: None,
+        mins: Some(vec![0.0, -1.0]),
+        maxs: Some(vec![1.0, 1.0]),
+        categorical_features: vec![1],
+        unsupported_reason: None,
+    };
+    let replaced =
+        artifact_with_feature_binning_section(&with_binning, &linear).expect("section replaces");
+    let parsed = deserialize_model_artifact_v1(&replaced).expect("artifact decodes");
+    assert_eq!(parsed.sections.len(), 3);
+    assert_eq!(
+        decode_optional_feature_binning_section(&parsed.sections).expect("decodes"),
+        Some(linear)
+    );
+    assert_eq!(
+        ModelSectionKind::from_u32(16),
+        ModelSectionKind::FeatureBinning
+    );
+    assert_eq!(ModelSectionKind::FeatureBinning.to_u32(), 16);
+}
+
+#[test]
+fn feature_binning_payload_rejects_unknown_format_version() {
+    let payload = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1 + 1,
+        strategy: "prebinned".to_string(),
+        max_data_bin: None,
+        cuts: None,
+        mins: None,
+        maxs: None,
+        categorical_features: Vec::new(),
+        unsupported_reason: None,
+    };
+    let encoded = encode_feature_binning_payload(&payload);
+    assert!(decode_feature_binning_payload(&encoded).is_err());
+}
+
+#[test]
+fn feature_binning_section_rejects_non_finite_values() {
+    let metadata = sample_metadata();
+    let bytes = serialize_model_artifact_v1(
+        &metadata,
+        &[
+            (ModelSectionKind::Trees, vec![1_u8, 2, 3, 4]),
+            (ModelSectionKind::PredictorLayout, vec![9_u8, 8, 7]),
+        ],
+    )
+    .expect("artifact encodes");
+    let payload = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1,
+        strategy: "linear".to_string(),
+        max_data_bin: Some(254),
+        cuts: None,
+        mins: Some(vec![0.0, f32::INFINITY]),
+        maxs: Some(vec![1.0, f32::NEG_INFINITY]),
+        categorical_features: Vec::new(),
+        unsupported_reason: None,
+    };
+    assert!(validate_feature_binning_payload(&payload).is_err());
+    assert!(artifact_with_feature_binning_section(&bytes, &payload).is_err());
 }

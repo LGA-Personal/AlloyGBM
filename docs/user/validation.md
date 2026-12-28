@@ -1,127 +1,101 @@
-# Time-Aware Validation
+# Time-aware validation
 
-AlloyGBM includes leakage-aware split helpers for time series and panel data.
+When rows are ordered in time, a random train/test split lets the model learn
+from periods next to (or after) the ones it is tested on, and scores look
+better than they will be in production. AlloyGBM has three tools for this:
+purged cross-validation splits, `eval_set` validation, and `time_index` in
+`fit`.
 
-## Why Use Them
-
-Random train/test splits are often wrong for:
-
-- forecasting
-- panel regression
-- finance datasets with ordered timestamps
-
-If the same time bucket appears in both training and test data, benchmark scores
-can be misleading.
-
-## Time Series Splits
-
-Use `purged_time_series_splits(...)` when you have a single time axis:
+## Purged cross-validation splits
 
 ```python
-from alloygbm import purged_time_series_splits
+from alloygbm import purged_time_series_splits, purged_panel_splits
 
-time_index = [0, 0, 1, 1, 2, 2, 3, 3]
-splits = purged_time_series_splits(
-    time_index,
-    n_splits=4,
-    purge_gap=0,
-    embargo=0,
-)
+splits = purged_time_series_splits(time_index, n_splits=5, purge_gap=1, embargo=1)
+for train_idx, test_idx in splits:
+    ...
 ```
 
-Parameters:
+`purged_time_series_splits(time_index, *, n_splits=5, purge_gap=0, embargo=0)`
+returns a list of `(train_indices, test_indices)` pairs, each a plain list of
+row positions.
 
-- `n_splits`
-  - Number of contiguous folds.
-- `purge_gap`
-  - Number of periods removed immediately before each test window.
-- `embargo`
-  - Number of periods removed immediately after each test window.
+How the folds are built:
 
-## Panel Splits
+- The distinct values of `time_index` (periods) are sorted and cut into
+  `n_splits` contiguous blocks. Each block is the test set of one fold.
+- **Training rows come from every other period, before and after the test
+  block.** This is purged K-fold cross-validation (in the style of López de
+  Prado), not walk-forward validation: fold 0 trains only on later periods.
+- `purge_gap` removes that many periods immediately **before** each test block
+  from training; `embargo` removes that many periods immediately **after** it.
+  Both count periods, not rows.
+- `n_splits` must be at least 2 and at most the number of distinct periods. A
+  configuration that leaves a fold with no training rows raises.
 
-Use `purged_panel_splits(...)` when you have both a time index and a group id:
+Only the last fold trains purely on earlier periods. For walk-forward
+evaluation (always training on the past only), build the splits yourself or
+use scikit-learn's `TimeSeriesSplit` on the sorted periods.
 
-```python
-from alloygbm import purged_panel_splits
+`purged_panel_splits(time_index, group_index, *, n_splits=5, purge_gap=0,
+embargo=0)` gives the same folds for panel data. `group_index` (for example
+the asset or entity of each row) is only checked for length; folds are cut on
+time across all groups, which is the right default when leakage is mainly
+temporal.
 
-time_index = [0, 0, 1, 1, 2, 2]
-group_index = ["A", "B", "A", "B", "A", "B"]
-
-splits = purged_panel_splits(
-    time_index,
-    group_index,
-    n_splits=3,
-    purge_gap=0,
-    embargo=0,
-)
-```
-
-Panel behavior is still time-bucketed across all groups, which is usually the
-right default when leakage is primarily temporal.
-
-## Using Splits With AlloyGBM
+Both functions work with any estimator:
 
 ```python
+import numpy as np
 from alloygbm import GBMRegressor, purged_time_series_splits, rmse
 
-rows = [[float(i), float(i % 2)] for i in range(20)]
-targets = [float(i) * 0.1 for i in range(20)]
-time_index = [i // 2 for i in range(20)]
+rng = np.random.default_rng(0)
+X = rng.normal(size=(400, 4))
+y = X[:, 0] + 0.1 * rng.normal(size=400)
+time_index = np.repeat(np.arange(40), 10)
 
 scores = []
-for train_idx, test_idx in purged_time_series_splits(time_index, n_splits=5):
-    model = GBMRegressor(deterministic=True, seed=7)
-    model.fit([rows[i] for i in train_idx], [targets[i] for i in train_idx])
-    preds = model.predict([rows[i] for i in test_idx])
-    scores.append(rmse([targets[i] for i in test_idx], preds))
+for train_idx, test_idx in purged_time_series_splits(time_index, n_splits=5, purge_gap=1):
+    model = GBMRegressor(seed=7).fit(X[train_idx], y[train_idx], time_index=time_index[train_idx])
+    scores.append(rmse(y[test_idx], model.predict(X[test_idx])))
+print(np.mean(scores))
 ```
 
-## Explicit Validation With `fit(...)`
+## Validation sets in `fit`
 
-Use `eval_set` when you want AlloyGBM to track validation metrics during
-training or to enable early stopping:
+Pass `eval_set=(X_valid, y_valid)` to record validation curves in
+`evals_result_` and to stop early:
 
 ```python
-from alloygbm import GBMRegressor
-
-model = GBMRegressor(
-    n_estimators=1200,
-    early_stopping_rounds=50,
-    min_validation_improvement=1e-4,
-    deterministic=True,
-    seed=7,
-)
-
-model.fit(
-    X_train,
-    y_train,
-    eval_set=(X_valid, y_valid),
-)
-
-print(model.best_iteration_)
-print(model.best_score_)
-print(model.n_estimators_)
+model = GBMRegressor(n_estimators=2000, early_stopping_rounds=50, seed=7)
+model.fit(X_train, y_train, eval_set=(X_valid, y_valid))
+print(model.best_iteration_, model.best_score_, model.n_estimators_)
 ```
 
-Rules:
+- With the default `n_estimators="auto"`, the `eval_set` chooses the round
+  count directly (no internal holdout, no refit).
+- With an integer `n_estimators`, `early_stopping_rounds` requires `eval_set`.
+- Early stopping monitors the objective's own loss: mean squared error for
+  squared-error regression, log loss for classifiers, the matching loss for
+  GLM and quantile objectives, and for rankers the losses listed in
+  [GBMRanker](gbmranker.md#objectives). `best_score_` and
+  `min_validation_improvement` use the same units. Pass `eval_metric` to stop
+  on your own metric instead.
+- For a time-ordered problem, make the validation set the latest periods.
 
-- `early_stopping_rounds` requires `eval_set`, unless `n_estimators="auto"`
-  holds out its own validation rows.
-- `eval_time_index` requires `eval_set`.
-- Validation early stopping monitors the objective-appropriate metric:
-  - RMSE for `GBMRegressor`
-  - Log-loss for `GBMClassifier`
-  - NDCG for `GBMRanker`
+## `time_index` in `fit`
 
-## When To Pass `time_index` Into `fit(...)`
+Pass `fit(..., time_index=periods)` whenever rows are ordered in time and you
+will predict later periods:
 
-Pass `time_index=` to `fit(...)` when you are using:
+- With `n_estimators="auto"` and no `eval_set`, the round count is chosen on a
+  holdout of the newest periods instead of random rows
+  (`auto_rounds_["holdout_split"] == "latest_periods"`).
+- With `categorical_time_aware=True`, categorical target encoding uses only
+  earlier periods. This mode trains a fixed 100 rounds without an `eval_set`,
+  and needs `eval_time_index` for the `eval_set` rows when you pass one.
+- It supplies the eras for era splitting when `eras` is not given, and the
+  periods for `neutralization_per_era`.
 
-- `categorical_feature_index` or `categorical_feature_indices`
-- `categorical_time_aware=True`
-
-That combination enables time-aware categorical handling during training.
-
-If you also pass `eval_set` with `categorical_time_aware=True`, you must pass
-`eval_time_index=` for the validation rows as well.
+`time_index` and `eras` must hold integers, such as period numbers or dates
+converted to integers.

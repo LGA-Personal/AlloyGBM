@@ -5,6 +5,7 @@ mod brute_force;
 mod error;
 mod importance;
 mod linear_leaf;
+mod quadrature;
 mod tree_shap;
 mod types;
 
@@ -62,9 +63,11 @@ pub fn explain_rows_from_artifact_bytes_with_binning(
 
 /// Compute pairwise SHAP interaction values for the given rows.
 ///
-/// Implements Lundberg et al. (2020) Algorithm 2, "Polynomial-time consistent
-/// individualized feature attributions" — extended to pairwise interactions.
-/// Cost: `O(T · L · D² · M)` where `M` is the feature count.
+/// Uses stack-allocated Gauss-Legendre Quadrature TreeSHAP (exact to machine
+/// precision for paths with `<= 64` distinct features), with automatic fallback
+/// to Lundberg et al. (2020) Algorithm 2 for trees with `max_depth > 64`.
+/// Cost: `O(T · L · D · N_q)` where `N_q ∈ {4, 8, 16, 32}` is chosen from each
+/// tree's `max_depth` (no `O(M)` conditioning pass over features).
 ///
 /// For piecewise-linear leaves (`leaf_model="linear"`), the row-dependent linear
 /// deviation is distributed strictly to the diagonal of the interaction matrix
@@ -148,7 +151,8 @@ pub fn explain_rows_from_artifact_bytes_with_binning_per_output(
 /// docs for the output-index mapping across multiclass and multi-output
 /// artifact types.
 ///
-/// Cost: `O(K · T · L · D² · M)` where `K` is the number of outputs.
+/// Cost: `O(K · T · L · D · N_q)` where `K` is the number of outputs and
+/// `N_q ∈ {4, 8, 16, 32}` is chosen from each tree's `max_depth`.
 pub fn explain_interactions_from_artifact_bytes_per_output(
     artifact_bytes: &[u8],
     rows: &[Vec<f32>],
@@ -228,11 +232,11 @@ pub(crate) fn explain_rows_from_model(
         return explain_rows_from_model(model, &quantized, Some(&BinningContext::PreBinned));
     }
 
-    // TreeSHAP (Lundberg et al. 2020) is exact for tree models in
-    // O(T·L·D²) — the same values the legacy brute-force O(2^N) path
-    // produces, at a fraction of the cost (measured 180× on a 12-feature
-    // model). The brute-force implementation is retained solely as a
-    // parity oracle for the cargo tests.
+    // Gauss-Legendre Quadrature TreeSHAP is exact to machine precision for
+    // tree models (paths with <= 64 distinct features) in O(T·L·D·N_q), with
+    // automatic fallback to Lundberg et al. (2020) recursive TreeSHAP for
+    // trees with max_depth > 64. The legacy recursive implementation and
+    // brute-force O(2^N) path are retained as parity oracles for cargo tests.
     explain_rows_tree_shap(model, rows, binning)
 }
 

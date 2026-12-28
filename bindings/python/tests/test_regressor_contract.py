@@ -166,7 +166,7 @@ class GBMRegressorContractTests(unittest.TestCase):
         params = model.get_params()
         self.assertEqual(params["dart_max_drop"], 5)
         self.assertEqual(params["learning_rate"], "auto")
-        self.assertEqual(params["max_depth"], 6)
+        self.assertEqual(params["max_depth"], "auto")
         self.assertEqual(params["n_estimators"], "auto")
         self.assertEqual(params["row_subsample"], 1.0)
         self.assertEqual(params["col_subsample"], 1.0)
@@ -372,10 +372,12 @@ class GBMRegressorContractTests(unittest.TestCase):
                         "categorical_smoothing": 20.0,
                         "categorical_min_samples_leaf": 1,
                         "categorical_time_aware": False,
+                        "categorical_encoding_folds": 5,
                         "time_index": None,
                         "continuous_binning_strategy": "quantile",
                         "continuous_binning_max_bins": 256,
                         "quantile_sketch_max_rows": None,
+                        "tail_bin_fraction": 0.0,
                         "objective": "squared_error",
                         "leaf_model": "constant",
                         "pl_split_candidates": 0,
@@ -385,6 +387,7 @@ class GBMRegressorContractTests(unittest.TestCase):
                         "neutralization": "none",
                         "factor_neutralization_lambda": 1e-6,
                         "factor_penalty": 0.0,
+                        "neutralization_per_era": False,
                         "factor_exposure_values": None,
                         "factor_exposure_row_count": None,
                         "factor_exposure_factor_count": None,
@@ -396,6 +399,7 @@ class GBMRegressorContractTests(unittest.TestCase):
                         "dart_normalize_type": None,
                         "dart_sample_type": None,
                         "dart_skip_drop": None,
+                        "mvs_reg": None,
                         "tweedie_variance_power": None,
                         "poisson_max_delta_step": None,
                         "quantile_alpha": None,

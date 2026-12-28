@@ -40,11 +40,39 @@ pub(crate) const AUTO_ROW_SUBSAMPLE_BINARY: f32 = 0.8;
 /// predictions undershoots a log-loss leaf's regularized optimum; most of
 /// the gain comes from the first extra steps.
 pub(crate) const AUTO_LEAF_NEWTON_STEPS_BINARY: usize = 2;
-/// Auto-policy L2 for multiclass softmax. Per-class Hessians are smaller
-/// than binary ones, so a Hessian floor blocks too many splits there; leaf
-/// L2 gives the same protection and measurably helps every multiclass
-/// fixture in the default-quality suite.
-pub(crate) const AUTO_LAMBDA_L2_MULTICLASS: f32 = 1.0;
+/// Auto-policy L2 for multiclass softmax (CatBoost's `l2_leaf_reg`
+/// default). Per-class Hessians are smaller than binary ones, so a Hessian
+/// floor blocks too many splits there; leaf L2 gives the same protection.
+/// On the multiclass dev suite (`benchmarks/multiclass_dev_suite.py`) 3
+/// beat the earlier 1.0. See docs/benchmarks/multiclass_gap_v1.md.
+pub(crate) const AUTO_LAMBDA_L2_MULTICLASS: f32 = 3.0;
+/// Auto-policy row subsample for multiclass softmax at every size (the
+/// generic auto rule only subsamples from 2,048 rows up).
+pub(crate) const AUTO_ROW_SUBSAMPLE_MULTICLASS: f32 = 0.8;
+/// Auto-policy split-score noise for multiclass softmax (CatBoost's
+/// `random_strength`; see `SplitNoise`). Turning CatBoost's noise off was
+/// the largest single loss in an ablation of its multiclass defaults, and
+/// adding it to Alloy closed most of the remaining gap on the dev suite.
+pub(crate) const AUTO_SPLIT_NOISE_MULTICLASS: f32 = 1.0;
+
+/// Auto-policy minimum rows per leaf for the regression family, reached
+/// from 400 rows up (LightGBM's `min_data_in_leaf` default is also 20).
+/// Single-row leaves let a regression tree chase noise in the target; on
+/// the generated regression suite (`benchmarks/regression_defaults.py`)
+/// 20 beat the earlier 2-16 ramp on 23 of 24 tune datasets.
+pub(crate) const AUTO_MIN_ROWS_PER_LEAF_REGRESSION: usize = 20;
+/// Below `20 * AUTO_MIN_ROWS_PER_LEAF_REGRESSION` rows the floor shrinks to
+/// one row per this many, so small datasets can still split.
+pub(crate) const AUTO_ROWS_PER_LEAF_ROW_RATIO_REGRESSION: usize = 20;
+/// Auto-policy row subsample for the regression family at every size (it
+/// used to start at 2,048 rows, at 0.9).
+pub(crate) const AUTO_ROW_SUBSAMPLE_REGRESSION: f32 = 0.8;
+
+/// Minimum rows per leaf the auto policy proposes for regression.
+pub(crate) fn auto_min_rows_per_leaf_regression(row_count: usize) -> usize {
+    (row_count / AUTO_ROWS_PER_LEAF_ROW_RATIO_REGRESSION)
+        .clamp(1, AUTO_MIN_ROWS_PER_LEAF_REGRESSION)
+}
 
 /// `(lambda_l2, min_child_hessian)` the auto policy proposes for `family`.
 ///
@@ -171,6 +199,7 @@ pub(crate) fn resolve_training_policy(
         col_subsample: controls.col_subsample,
         auto_split_l2_applied: split_resolution.auto_split_l2_applied,
         effective_split_l2: split_resolution.options.l2_lambda,
+        split_noise_strength: controls.split_noise_strength,
     }
 }
 

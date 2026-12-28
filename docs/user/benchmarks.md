@@ -23,7 +23,7 @@ OpenMP/BLAS environment variables (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
 to the same value so no library's runtime quietly takes more. `--threads 0`
 means all logical CPUs.
 
-> Before v1.0.0 this was wrong in AlloyGBM's favour: the peer libraries were
+> Before the 1.0 readiness review this was wrong in AlloyGBM's favour: the peer libraries were
 > hard-coded to a single thread while AlloyGBM was left unconstrained and used
 > every core. Any speed comparison published from a pre-1.0 run is inflated by
 > roughly AlloyGBM's parallel speedup and should not be trusted.
@@ -81,21 +81,21 @@ results are reported in `docs/benchmarks/pl_trees_v1.md`.
 The experimental PL split-shortlist harness lives at
 `benchmarks/pl_topk_performance.py`; its five-seed compatibility, quality,
 memory, and runtime evidence is recorded in
-[pl_topk_pr136.md](../benchmarks/pl_topk_pr136.md).
+[pl_topk_pr136.md](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/pl_topk_pr136.md).
 The exhaustive SIMD scanner, nine-shape quality matrix, rejected calibration
 trials, and secondary-cost decisions for PR #132 are recorded in
-[morphboost_pr132.md](../benchmarks/morphboost_pr132.md).
+[morphboost_pr132.md](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/morphboost_pr132.md).
 A dedicated PR #135 report records the exhaustive numeric DRO scanner, its
 scalar fallbacks, seven-run 16/64/255-bin timings, the nine-case paired fit
 matrix, exact quality-equivalence checks, and rejected optimization trials in
-[dro_simd_pr135.md](../benchmarks/dro_simd_pr135.md). The report preserves the
+[dro_simd_pr135.md](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/dro_simd_pr135.md). The report preserves the
 64-bin scanner miss and the accepted fit-time fallback rather than treating the
 same-host result as a universal performance claim.
 A deterministic large-query LambdaMART and skewed-count GLM harness lives at
 `benchmarks/objective_benchmark.py`; its current results are recorded in
 `docs/benchmarks/objective_benchmark_v1.md`.
 A deterministic July-review harness lives at `benchmarks/review_guardrails.py`;
-its committed evidence is [review_guardrails_v1.md](../benchmarks/review_guardrails_v1.md).
+its committed evidence is [review_guardrails_v1.md](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/review_guardrails_v1.md).
 It records smoothed-pinball split-selection, GOSS rate-sweep, and DART dropout
 profile evidence. DART timing is descriptive; the 1.50x RMSE gate applies only
 to explicit default-like profiles with `drop_rate <= 0.10`, while the aggressive
@@ -103,7 +103,7 @@ stress profile remains reported and contract-checked.
 
 The PR #137 DART policy harness at `benchmarks/dart_policy_calibration.py`
 evaluates explicit caps `2`, `5`, `10`, `20`, and `50` across ten fixed
-fixtures and five seeds. Its [calibration report](../benchmarks/dart_policy_calibration_pr137.md)
+fixtures and five seeds. Its [calibration report](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/dart_policy_calibration_pr137.md)
 records the selected default, all gate results, compatibility hashes, and
 rejected candidates. The machine comparator owns the fixed matrix/capture
 contract and hash parity; warm-start and `n_jobs` are separate passing
@@ -112,13 +112,13 @@ same-host policy-selection gate rather than a universal performance claim.
 
 A deterministic scalar monotone-constraint harness lives at
 `benchmarks/monotone_constraints_benchmark.py`; its committed evidence is
-[monotone_constraints_v1.md](../benchmarks/monotone_constraints_v1.md). It
+[monotone_constraints_v1.md](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/monotone_constraints_v1.md). It
 checks finite numeric sweeps and held-out quality for regression and binary
 models; fit timing is descriptive only.
 
 A deterministic fit-thread and multiclass class-tree scaling harness lives at
 `benchmarks/multiclass_parallelism_benchmark.py`; its committed evidence is
-[multiclass_parallelism_v1.md](../benchmarks/multiclass_parallelism_v1.md).
+[multiclass_parallelism_v1.md](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/multiclass_parallelism_v1.md).
 Serial and parallel arms must produce exact artifact and prediction hashes,
 complete the same rounds, emit finite probabilities, and beat the class-prior
 log-loss baseline across tall/narrow, medium/wide, and small workloads.
@@ -126,7 +126,7 @@ log-loss baseline across tall/narrow, medium/wide, and small workloads.
 The allocation-reuse harness at `benchmarks/allocation_reuse_benchmark.py`
 compares separately built, manifest-attested native runtimes across tall/deep,
 wide/deep, short/wide, and shallow/tall matrices under both growth strategies.
-Its [committed evidence](../benchmarks/allocation_reuse_v1.md) requires exact
+Its [committed evidence](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/allocation_reuse_v1.md) requires exact
 artifact and prediction digests and gates aggregate native fit time and
 incremental RSS.
 
@@ -157,11 +157,16 @@ Benchmarks span three task types:
 Profiles are evaluated across shallow, mid, and deep configurations to show how
 each library behaves under different learning-rate / depth / round budgets.
 
-## Current Results
+## Results from the 1.0 readiness review
 
-Full v1.0.0 tables, including the large-scale multi-threaded runs, are in
-[docs/benchmarks/v1.0.0_comparison.md](../benchmarks/v1.0.0_comparison.md).
-Across the 15 curated scenarios AlloyGBM wins 5 and places top-two on 11.
+These results were measured in September 2026 for the planned 1.0.0 release,
+with the same fixed hyperparameters for every library. They predate automatic
+rounds and depth, the objective-aware auto policy and the linear-leaf solve
+fix, and have not been re-run since, so treat them as a snapshot rather than
+the behaviour of today's defaults. Full tables, including the large-scale
+multi-threaded runs, are in
+[v1.0.0_comparison.md](https://github.com/LGA-Personal/AlloyGBM/blob/main/docs/benchmarks/v1.0.0_comparison.md).
+Across the 15 curated scenarios AlloyGBM won 5 and placed top-two on 11.
 
 ### Regression
 
@@ -195,7 +200,7 @@ Across the 15 curated scenarios AlloyGBM wins 5 and places top-two on 11.
 - AlloyGBM leads `synthetic_ranking` (NDCG@10 1.0000) and is second on
   `california_ranking` (0.7674), ahead of CatBoost (0.7461) and LightGBM
   (0.7430), behind XGBoost (0.7727).
-- The `lambdarank_normalize=True` default introduced in v1.0.0 is what moved
+- The `lambdarank_normalize=True` default introduced during the 1.0 readiness review is what moved
   `california_ranking` from 0.6547 to 0.7674. On that dataset (median 120,
   max 3,307 documents per query) raising `lambdarank_truncation_level` above
   the default 30 gains a further ~0.04 NDCG@10 at ~1.5x the fit time.
@@ -212,12 +217,11 @@ Across the 15 curated scenarios AlloyGBM wins 5 and places top-two on 11.
 
 ### Piecewise-Linear Leaf Variants
 
-- `leaf_model="linear"` shows ~10× faster convergence on linearly-structured
-  data (fewer rounds to reach the same RMSE).
-- +3.5% RMSE improvement on California Housing and +1.75pp accuracy on
-  Breast Cancer vs constant-leaf baselines.
-- 2–8× per-round training overhead from the closed-form Cholesky solve.
-- See `docs/benchmarks/pl_trees_v1.md` for the full report.
+- The original measurements (`docs/benchmarks/pl_trees_v1.md`) predate the
+  joint intercept-and-slope solve. After that fix, linear leaves averaged
+  about even with constant leaves on a 67-task development suite (loss ratio
+  0.999, slightly better on regression), at several times the per-round fit
+  cost. They help most where the target varies smoothly within regions.
 
 ### DRO Leaf Variant
 
@@ -307,7 +311,7 @@ python3 benchmarks/monotone_constraints_benchmark.py \
   --output docs/benchmarks/monotone_constraints_v1.md
 ```
 
-See the full runner guide in [benchmarks/README.md](../../benchmarks/README.md).
+See the full runner guide in [benchmarks/README.md](https://github.com/LGA-Personal/AlloyGBM/blob/main/benchmarks/README.md).
 
 ## How To Interpret The Results
 

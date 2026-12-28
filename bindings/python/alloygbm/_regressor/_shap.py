@@ -432,8 +432,14 @@ class _ShapMixin:
         result = [(str(name), float(value)) for name, value in importance]
         feature_names = getattr(self, "feature_names_in_", None)
         if feature_names is not None and len(result) == len(feature_names):
-            result = [
-                (feature_names[i], score)
-                for i, (_name, score) in enumerate(result)
-            ]
+            # Native results are sorted by score and named ``f{index}``; map
+            # each name back through its index, not its position in the list.
+            def input_name(name: str) -> str:
+                if name.startswith("f") and name[1:].isdigit():
+                    index = int(name[1:])
+                    if index < len(feature_names):
+                        return str(feature_names[index])
+                return name
+
+            result = [(input_name(name), score) for name, score in result]
         return result

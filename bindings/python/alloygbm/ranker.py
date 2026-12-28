@@ -18,6 +18,7 @@ _RANKING_OBJECTIVES = frozenset({
     "rank:ndcg",
     "rank:xendcg",
     "queryrmse",
+    "rank:ndcg_smoothed",
     "yetirank",
     "poisson",
     "gamma",
@@ -30,6 +31,7 @@ _OBJECTIVE_NAME_MAP = {
     "rank:ndcg": "rank_ndcg",
     "rank:xendcg": "rank_xendcg",
     "queryrmse": "queryrmse",
+    "rank:ndcg_smoothed": "rank_ndcg_smoothed",
     "yetirank": "yetirank",
     "poisson": "poisson",
     "gamma": "gamma",
@@ -64,7 +66,11 @@ class GBMRanker(_GBMEstimatorCore):
         * ``"rank:ndcg"`` -- LambdaMART with NDCG weighting
         * ``"rank:xendcg"`` -- Cross-entropy approximation to NDCG
         * ``"queryrmse"`` -- Query-grouped RMSE
-        * ``"yetirank"`` -- YetiRank (stochastic NDCG-weighted pairwise)
+        * ``"yetirank"`` -- YetiRank (Gulin et al., as in CatBoost): pairwise
+          logistic loss on neighbouring documents of Logistic-noise-perturbed
+          rankings, weighted by label gap and a 0.85 position decay
+        * ``"rank:ndcg_smoothed"`` -- LambdaMART NDCG on uniform-noise-smoothed
+          scores; this was ``"yetirank"`` before 1.0
         * ``"poisson"`` -- Poisson deviance (count regression)
         * ``"gamma"`` -- Gamma deviance (strictly positive regression)
         * ``"tweedie"`` -- Tweedie deviance (compound Poisson-Gamma regression)
@@ -72,7 +78,8 @@ class GBMRanker(_GBMEstimatorCore):
 
     ranking_sigma : float, default ``1.0``
         Sigmoid sharpness for pairwise ranking-family objectives
-        (``"rank:pairwise"``, ``"rank:ndcg"``, and ``"yetirank"``).
+        (``"rank:pairwise"``, ``"rank:ndcg"``, ``"rank:ndcg_smoothed"``, and
+        ``"yetirank"``).
         Higher values make pairwise score margins steeper.
     lambdarank_truncation_level : int | None, default ``30``
         For ``"rank:ndcg"``, restrict pairwise LambdaMART gradients to pairs
@@ -191,9 +198,11 @@ class GBMRanker(_GBMEstimatorCore):
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
+        callbacks: object | None = None,
     ) -> "GBMRanker":
         """Fit the ranker.
 
@@ -215,6 +224,9 @@ class GBMRanker(_GBMEstimatorCore):
             ``eval_set`` is provided.
         eval_metric : callable or None, optional
             Custom evaluation metric. See :meth:`GBMRegressor.fit` for details.
+        callbacks : callable, list of callables or None, optional
+            Per-round callbacks. See :meth:`GBMRegressor.fit` and
+            :mod:`alloygbm.callbacks`.
         """
         self._validate_hyperparameters()
         if group is None:
@@ -261,6 +273,12 @@ class GBMRanker(_GBMEstimatorCore):
         if time_index is not None:
             ti_arr = np.asarray(time_index).ravel()
             sorted_time_index = ti_arr[sort_idx]
+
+        # Validate and sort eras to match if present.
+        sorted_eras = None
+        if eras is not None:
+            validated_eras = self._validate_eras(eras, len(y))
+            sorted_eras = np.asarray(validated_eras, dtype=np.int64)[sort_idx]
 
         # Sort categorical_feature_values to match if present.
         sorted_categorical_feature_values = categorical_feature_values
@@ -322,9 +340,11 @@ class GBMRanker(_GBMEstimatorCore):
             categorical_feature_values=sorted_categorical_feature_values,
             categorical_feature_values_list=sorted_categorical_feature_values_list,
             time_index=sorted_time_index,
+            eras=sorted_eras,
             init_model=init_model,
             eval_metric=eval_metric,
             factor_exposures=sorted_factor_exposures,
+            callbacks=callbacks,
         )
         return self
 
@@ -333,8 +353,10 @@ class GBMRanker(_GBMEstimatorCore):
     def predict(self, X: object) -> np.ndarray:
         """Predict relevance scores for samples in X.
 
-        Returns raw model scores (higher = more relevant). No post-transform
-        is applied for ranking objectives.
+        Returns raw model scores (higher = more relevant); only their order
+        within a query matters. For the ``"poisson"``, ``"gamma"`` and
+        ``"tweedie"`` objectives the scores are ``exp(raw)``, the expected
+        value.
         """
         return np.asarray(super().predict(X), dtype=np.float32).reshape(-1)
 
@@ -348,7 +370,7 @@ class GBMRanker(_GBMEstimatorCore):
             f"lambdarank_truncation_level={self.lambdarank_truncation_level}, "
             f"lambdarank_normalize={self.lambdarank_normalize}, "
             f"learning_rate={self.learning_rate!r}, "
-            f"max_depth={self.max_depth}, "
+            f"max_depth={self.max_depth!r}, "
             f"n_estimators={self.n_estimators!r}, "
             f"row_subsample={self.row_subsample}, "
             f"col_subsample={self.col_subsample}, "
@@ -365,6 +387,7 @@ class GBMRanker(_GBMEstimatorCore):
             f"continuous_binning_strategy='{self.continuous_binning_strategy}', "
             f"continuous_binning_max_bins={self.continuous_binning_max_bins}, "
             f"quantile_sketch_max_rows={self.quantile_sketch_max_rows}, "
+            f"tail_bin_fraction={self.tail_bin_fraction}, "
             f"feature_bundling='{self.feature_bundling}', "
             f"categorical_feature_index={self.categorical_feature_index}, "
             f"categorical_feature_indices={self.categorical_feature_indices}, "
@@ -395,6 +418,7 @@ class GBMRanker(_GBMEstimatorCore):
             f"neutralization='{self.neutralization}', "
             f"factor_neutralization_lambda={self.factor_neutralization_lambda}, "
             f"factor_penalty={self.factor_penalty}, "
+            f"neutralization_per_era={self.neutralization_per_era}, "
             f"factor_exposure_transform='{self.factor_exposure_transform}', "
             f"boosting_mode='{self.boosting_mode}', "
             f"goss_top_rate={self.goss_top_rate}, "
@@ -403,7 +427,24 @@ class GBMRanker(_GBMEstimatorCore):
             f"dart_max_drop={self.dart_max_drop}, "
             f"dart_normalize_type='{self.dart_normalize_type}', "
             f"dart_sample_type='{self.dart_sample_type}', "
-            f"n_jobs={self.n_jobs}"
+            f"mvs_reg={self.mvs_reg}, "
+            f"n_jobs={self.n_jobs}, "
+            f"random_strength={self.random_strength}, "
+            f"multiclass_strategy='{self.multiclass_strategy}', "
+            f"multiclass_hessian='{self.multiclass_hessian}', "
+            f"glm_hessian='{self.glm_hessian}', "
+            f"grn_strength={self.grn_strength}, "
+            f"grn_form='{self.grn_form}', "
+            f"quantized_grad={self.quantized_grad}, "
+            f"quantized_grad_bits={self.quantized_grad_bits}, "
+            f"multiclass_sketch='{self.multiclass_sketch}', "
+            f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
+            f"era_split_mode='{self.era_split_mode}', "
+            f"era_split_buckets={self.era_split_buckets}, "
+            f"era_split_min_eras={self.era_split_min_eras}, "
+            f"era_split_beta={self.era_split_beta}, "
+            f"era_split_directional_power={self.era_split_directional_power}, "
+            f"categorical_encoding_folds={self.categorical_encoding_folds}"
             ")"
         )
 

@@ -28,6 +28,7 @@ def _resolved_training_policy_to_dict(summary: object) -> dict[str, object] | No
         "col_subsample": float(native.col_subsample),
         "auto_split_l2_applied": bool(native.auto_split_l2_applied),
         "effective_split_l2": float(native.effective_split_l2),
+        "split_noise_strength": float(native.split_noise_strength),
     }
 
 
@@ -44,17 +45,35 @@ _RESOLVED_TRAINING_POLICY_METADATA_KEYS = frozenset(
         "effective_split_l2",
     }
 )
+# Added after the contract above shipped; metadata written before it lacks the
+# key and loads with ``split_noise_strength=None`` (not recorded).
+_OPTIONAL_RESOLVED_TRAINING_POLICY_METADATA_KEYS = frozenset({"split_noise_strength"})
 
 
 def _resolved_training_policy_from_metadata(
     value: object,
 ) -> dict[str, object] | None:
     """Return a normalized policy only for the exact JSON metadata contract."""
-    if (
-        type(value) is not dict
-        or set(value) != _RESOLVED_TRAINING_POLICY_METADATA_KEYS
+    if type(value) is not dict:
+        return None
+    keys = set(value)
+    if not (
+        _RESOLVED_TRAINING_POLICY_METADATA_KEYS
+        <= keys
+        <= _RESOLVED_TRAINING_POLICY_METADATA_KEYS
+        | _OPTIONAL_RESOLVED_TRAINING_POLICY_METADATA_KEYS
     ):
         return None
+    split_noise_strength = value.get("split_noise_strength")
+    if split_noise_strength is not None:
+        if type(split_noise_strength) not in {int, float}:
+            return None
+        try:
+            split_noise_strength = float(split_noise_strength)
+        except OverflowError:
+            return None
+        if not math.isfinite(split_noise_strength) or split_noise_strength < 0.0:
+            return None
     requested_mode = value["requested_mode"]
     requested_rounds = value["requested_rounds"]
     effective_round_cap = value["effective_round_cap"]
@@ -122,6 +141,7 @@ def _resolved_training_policy_from_metadata(
         "col_subsample": col_subsample,
         "auto_split_l2_applied": auto_split_l2_applied,
         "effective_split_l2": effective_split_l2,
+        "split_noise_strength": split_noise_strength,
     }
 
 
@@ -175,6 +195,9 @@ class _ValidationMixin:
                 raise ValueError("factor_exposures were provided but neutralization='none'")
             return None, 0, 0, None
         if factor_exposures is None:
+            if self.neutralization == "exposure_penalty":
+                self.factor_exposure_diagnostics_ = None
+                return None, 0, 0, None
             raise ValueError("factor_exposures are required when neutralization is active")
         import numpy as np
 
@@ -322,7 +345,13 @@ class _ValidationMixin:
         """Map an objective name to its natural loss metric name."""
         if objective == "binary_crossentropy":
             return "logloss"
-        if objective in ("rank_pairwise", "rank_ndcg", "rank_xendcg", "yetirank"):
+        if objective in (
+            "rank_pairwise",
+            "rank_ndcg",
+            "rank_xendcg",
+            "rank_ndcg_smoothed",
+            "yetirank",
+        ):
             return "ndcg"
         if objective == "queryrmse":
             return "queryrmse"
@@ -346,6 +375,7 @@ class _ValidationMixin:
         self._fit_neutralization = self.neutralization
         self._fit_factor_neutralization_lambda = self.factor_neutralization_lambda
         self._fit_factor_penalty = self.factor_penalty
+        self._fit_neutralization_per_era = self.neutralization_per_era
 
     def _fitted_neutralization_contract(self) -> tuple[str, float, float]:
         fit_neutralization = getattr(self, "_fit_neutralization", None)
@@ -358,6 +388,12 @@ class _ValidationMixin:
         if fit_penalty is None:
             fit_penalty = getattr(self, "factor_penalty", 0.0)
         return str(fit_neutralization), float(fit_lambda), float(fit_penalty)
+
+    def _fitted_neutralization_per_era(self) -> bool:
+        fit_per_era = getattr(self, "_fit_neutralization_per_era", None)
+        if fit_per_era is None:
+            return bool(getattr(self, "neutralization_per_era", False))
+        return bool(fit_per_era)
 
     @staticmethod
     def _raise_if_neutralized_warm_start_contract(
@@ -373,8 +409,10 @@ class _ValidationMixin:
         the model size and surface a sensitive dataset), so the contract is
         positional — passing a different matrix changes which directions are
         projected away and breaks numerical equivalence to fresh training.
+        ``exposure_penalty`` permits ``factor_exposures=None`` because it can
+        neutralize directly against the training numerical features.
         """
-        if fit_neutralization == "none":
+        if fit_neutralization in ("none", "exposure_penalty"):
             return
         if factor_exposures is None:
             raise ValueError(
@@ -390,18 +428,18 @@ class _ValidationMixin:
         init_penalty: float | None,
         *,
         origin: str,
+        init_per_era: bool | None = None,
     ) -> None:
         """Reject warm-start when the init model's neutralization mode (or
-        its ``factor_neutralization_lambda`` / ``factor_penalty``) does not
-        match the current estimator.
+        its ``factor_neutralization_lambda`` / ``factor_penalty`` /
+        ``neutralization_per_era``) does not match the current estimator.
 
         Resuming training under a different mode silently changes the
         boosting path (e.g. ``per_round_gradient`` projects gradients each
         round while ``pre_target`` residualizes the targets once), so the
         resumed model is not equivalent to a fresh ``N+M``-round fit under
         either configuration.  We therefore require an exact match for
-        ``neutralization``, ``factor_neutralization_lambda``, and
-        ``factor_penalty``.
+        ``neutralization`` and the hyperparameters consumed by that mode.
 
         ``origin`` is ``"init_model"`` or ``"warm_start"`` and is used to
         produce a user-facing error message that names the offending
@@ -416,22 +454,32 @@ class _ValidationMixin:
             )
         if init_neutralization == "none":
             return
-        # Lambda comparison — None matches None; otherwise require numerical
-        # equality (these are user-supplied floats, so an exact match is the
-        # correct contract).
-        if init_lambda != self.factor_neutralization_lambda:
+        # Lambda comparison — exposure_penalty does not consume ridge lambda.
+        if (
+            init_neutralization != "exposure_penalty"
+            and init_lambda != self.factor_neutralization_lambda
+        ):
             raise ValueError(
                 f"{origin} factor_neutralization_lambda={init_lambda!r} does not "
                 f"match current estimator factor_neutralization_lambda="
                 f"{self.factor_neutralization_lambda!r}"
             )
-        # split_penalty only consumes factor_penalty; other modes ignore it,
-        # so the mismatch only matters when both sides are split_penalty.
-        if init_neutralization == "split_penalty" and init_penalty != self.factor_penalty:
+        # split_penalty and exposure_penalty consume factor_penalty; other modes ignore it.
+        if (
+            init_neutralization in ("split_penalty", "exposure_penalty")
+            and init_penalty != self.factor_penalty
+        ):
             raise ValueError(
                 f"{origin} factor_penalty={init_penalty!r} does not match "
                 f"current estimator factor_penalty={self.factor_penalty!r}"
             )
+        if init_neutralization == "exposure_penalty" and init_per_era is not None:
+            curr_per_era = bool(getattr(self, "neutralization_per_era", False))
+            if bool(init_per_era) != curr_per_era:
+                raise ValueError(
+                    f"{origin} neutralization_per_era={bool(init_per_era)!r} does not match "
+                    f"current estimator neutralization_per_era={curr_per_era!r}"
+                )
 
     @staticmethod
     def _build_evals_result(summary: object) -> dict:
@@ -531,7 +579,7 @@ class _ValidationMixin:
             for category, bin_ in info["bins"].items():
                 try:
                     value = float(category)
-                except ValueError:
+                except (ValueError, OverflowError):
                     return None
                 if math.isfinite(value):
                     keyed[value] = bin_
@@ -557,7 +605,21 @@ class _ValidationMixin:
 
         def map_strings(values: Sequence[object], info: dict) -> np.ndarray:
             bins, unknown = info["bins"], info["unknown"]
-            return np.asarray([bins.get(str(v), unknown) for v in values], dtype=np.float32)
+            keyed = numeric_keys(info)
+
+            def lookup(value: object) -> int:
+                label = str(value)
+                if label in bins:
+                    return bins[label]
+                if keyed is not None:
+                    # A float-valued category column ("2.0") against labels "2".
+                    try:
+                        return keyed.get(float(label), unknown)
+                    except (ValueError, OverflowError):
+                        return unknown
+                return unknown
+
+            return np.asarray([lookup(v) for v in values], dtype=np.float32)
 
         if hasattr(X, "columns") and hasattr(X, "iloc"):
             X = X.copy()
@@ -566,13 +628,21 @@ class _ValidationMixin:
                     continue
                 col = X.iloc[:, feature]
                 dtype = getattr(col, "dtype", None)
-                if str(dtype) == "category" or dtype == object or str(dtype).startswith("string"):
+                # Anything but a plain numeric column is looked up by label
+                # (category, object, and pandas string dtypes such as "str").
+                is_numeric = str(dtype) != "category" and getattr(dtype, "kind", None) in (
+                    "i",
+                    "u",
+                    "f",
+                )
+                if not is_numeric:
                     # The extraction fit used, so the string forms match.
                     mapped = map_strings(
                         GBMRegressor._extract_column_values(X, X.columns[feature], feature), info
                     )
                 else:
-                    mapped = map_numeric(np.asarray(col, dtype=np.float64), info)
+                    # to_numpy turns pandas nullable NA into NaN.
+                    mapped = map_numeric(col.to_numpy(dtype=np.float64, na_value=np.nan), info)
                 X[X.columns[feature]] = mapped
             return X
         if hasattr(X, "dtype") and hasattr(X, "shape"):
@@ -601,42 +671,134 @@ class _ValidationMixin:
     def _apply_native_cat_mappings_for_predict(self, X: object) -> object:
         """Replace native-categorical columns with integer IDs for prediction.
 
-        If the model has native categorical mappings (from native categorical
-        splits), this converts the categorical column values in X to the
-        corresponding integer IDs. For DataFrame inputs, string columns are
-        looked up in the mapping. Unknown categories become NaN (will follow
-        the default_left direction in the tree).
+        Category labels are looked up in the mapping saved at fit time.
+        String-like values (DataFrame category, object or string columns, and
+        strings in lists) are matched by their string form. Numeric values are
+        matched by value when the training categories are numbers, so ``7.0``
+        finds the category ``"7"``; otherwise a numeric value ``k`` is taken
+        as the category ID itself, the positional convention. Unknown
+        categories and NaN become NaN, which follows the split's default
+        direction.
         """
         X = self._apply_target_encoding_bins_for_predict(X)
         mappings = getattr(self, "_native_cat_mappings_", None)
         if not mappings:
             return X
-        # DataFrame path: replace string columns with float IDs
+        import math
+
+        import numpy as np
+
+        def numeric_keys(cat_map: dict[str, int]) -> dict[float, int] | None:
+            keyed: dict[float, int] = {}
+            for category, category_id in cat_map.items():
+                try:
+                    value = float(category)
+                except (ValueError, OverflowError):
+                    return None
+                if math.isfinite(value):
+                    keyed[value] = int(category_id)
+            return keyed or None
+
+        def missing_id(cat_map: dict[str, int], value: object = None) -> float:
+            # Fit reads categories through str(), so a missing value seen in
+            # training is the category "nan" (or "None" for an object None).
+            if value is None and "None" in cat_map:
+                return float(cat_map["None"])
+            if "nan" in cat_map:
+                return float(cat_map["nan"])
+            return float("nan")
+
+        def map_numeric(values: np.ndarray, cat_map: dict[str, int]) -> np.ndarray:
+            keyed = numeric_keys(cat_map)
+            if keyed is None:
+                # Non-numeric labels: numeric input is already the category ID.
+                out = np.array(values, dtype=np.float64, copy=True)
+                out[np.isnan(out)] = missing_id(cat_map, float("nan"))
+                return out
+            out = np.full(values.shape, np.nan, dtype=np.float64)
+            out[np.isnan(values)] = missing_id(cat_map, float("nan"))
+            finite = np.isfinite(values)
+            if finite.any():
+                uniques, inverse = np.unique(values[finite], return_inverse=True)
+                table = np.asarray(
+                    [keyed.get(float(v), np.nan) for v in uniques], dtype=np.float64
+                )
+                out[finite] = table[inverse]
+            return out
+
+        def map_value(value: object, cat_map: dict[str, int], keyed) -> float:
+            if value is None:
+                return missing_id(cat_map, None)
+            label = str(value)
+            if label in cat_map:
+                # Includes labels seen at fit, such as "nan" or "<NA>".
+                return float(cat_map[label])
+            if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+                value, bool
+            ):
+                try:
+                    numeric = float(value)
+                except OverflowError:
+                    return float("nan")
+                if math.isnan(numeric):
+                    return missing_id(cat_map, numeric)
+                if keyed is None:
+                    return numeric
+                return float(keyed.get(numeric, float("nan")))
+            if keyed is not None:
+                try:
+                    numeric = float(label)
+                except (ValueError, OverflowError):
+                    return float("nan")
+                return float(keyed.get(numeric, float("nan")))
+            return float("nan")
+
+        # DataFrame path
         if hasattr(X, "columns") and hasattr(X, "iloc"):
-            import numpy as np
             X = X.copy()
             for feat_idx, cat_map in mappings.items():
-                if feat_idx < len(X.columns):
-                    col = X.iloc[:, feat_idx]
-                    # Build a string-keyed float-valued dict for vectorized .map()
-                    float_map = {str(k): np.float32(v) for k, v in cat_map.items()}
-                    mapped = col.astype(str).map(float_map).astype(np.float32)
-                    X[X.columns[feat_idx]] = mapped
+                if feat_idx >= len(X.columns):
+                    continue
+                col = X.iloc[:, feat_idx]
+                dtype = getattr(col, "dtype", None)
+                is_numeric = str(dtype) != "category" and getattr(dtype, "kind", None) in (
+                    "i",
+                    "u",
+                    "f",
+                )
+                if not is_numeric:
+                    keyed = numeric_keys(cat_map)
+                    mapped = np.asarray(
+                        [map_value(v, cat_map, keyed) for v in col.tolist()],
+                        dtype=np.float32,
+                    )
+                else:
+                    mapped = map_numeric(
+                        col.to_numpy(dtype=np.float64, na_value=np.nan), cat_map
+                    ).astype(np.float32)
+                X[X.columns[feat_idx]] = mapped
             return X
-        # numpy array path: values are already float, return as-is
+        # numpy array path
         if hasattr(X, "dtype") and hasattr(X, "shape"):
-            return X
-        # List-of-lists path: convert string values to float IDs
+            arr = np.array(X, dtype=np.float64, copy=True)
+            if arr.ndim == 2:
+                for feat_idx, cat_map in mappings.items():
+                    if feat_idx < arr.shape[1]:
+                        arr[:, feat_idx] = map_numeric(arr[:, feat_idx], cat_map)
+            return arr
+        # List-of-lists path
         if isinstance(X, (list, tuple)) and len(X) > 0:
             first = X[0]
             if isinstance(first, (list, tuple)):
+                keyed_maps = {idx: numeric_keys(cat_map) for idx, cat_map in mappings.items()}
                 result = []
                 for row in X:
                     new_row = list(row)
                     for feat_idx, cat_map in mappings.items():
                         if feat_idx < len(new_row):
-                            val = str(new_row[feat_idx])
-                            new_row[feat_idx] = float(cat_map[val]) if val in cat_map else float("nan")
+                            new_row[feat_idx] = map_value(
+                                new_row[feat_idx], cat_map, keyed_maps[feat_idx]
+                            )
                     result.append(new_row)
                 return result
         return X
@@ -803,6 +965,47 @@ class _ValidationMixin:
         if len(values_like) != row_count:
             raise ValueError("time_index must have the same number of rows as X")
         return [int(value) for value in values_like]
+
+    @staticmethod
+    def _validate_eras(eras: object, row_count: int) -> list[int]:
+        """Validate and convert 1D integer era IDs (signed 64-bit range)."""
+        import numpy as np
+
+        if isinstance(eras, (str, bytes)):
+            raise ValueError("eras must be a 1D integer array-like")
+        if not isinstance(eras, np.ndarray) and isinstance(eras, Sequence):
+            for i, value in enumerate(eras):
+                if isinstance(value, (bool, np.bool_)):
+                    raise ValueError(
+                        f"eras[{i}] must be an integer, not boolean {value!r}"
+                    )
+        try:
+            arr = np.asarray(eras)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("eras must be a 1D integer array-like") from exc
+        if arr.ndim != 1:
+            raise ValueError("eras must be one-dimensional")
+        if len(arr) != row_count:
+            raise ValueError("eras must have the same number of rows as X")
+        if np.issubdtype(arr.dtype, np.bool_):
+            raise ValueError("eras must contain integers, not booleans")
+        if arr.dtype.kind == "i":
+            return arr.astype(np.int64, copy=False).tolist()
+        if arr.dtype.kind == "u":
+            if len(arr) > 0 and int(arr.max()) > (1 << 63) - 1:
+                raise ValueError("eras values must fit in signed 64-bit integers")
+            return arr.astype(np.int64, copy=False).tolist()
+        if arr.dtype.kind == "O":
+            out: list[int] = []
+            for i, value in enumerate(arr):
+                if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+                    raise ValueError(f"eras[{i}] must be an integer, got {value!r}")
+                ival = int(value)
+                if ival < -(1 << 63) or ival > (1 << 63) - 1:
+                    raise ValueError(f"eras[{i}] must fit in a signed 64-bit integer")
+                out.append(ival)
+            return out
+        raise ValueError(f"eras must contain integers, got dtype {arr.dtype}")
 
     @staticmethod
     def _validate_sample_weight(

@@ -4,9 +4,9 @@ use alloygbm_core::{
     NodeStats, PartitionResult, SplitCandidate,
 };
 use alloygbm_engine::{
-    BackendOps, CategoricalFeatureInfo, EngineError, EngineResult, FactorSplitContext,
-    HistogramExecution, LinearContext, MorphContext, PreparedLinearSplit, SplitSelectionOptions,
-    SplitShortlist,
+    BackendOps, CategoricalFeatureInfo, EngineError, EngineResult, EraSplitContext,
+    FactorSplitContext, HistogramExecution, LinearContext, MorphContext, PreparedLinearSplit,
+    QuantizedGradients, SplitNoise, SplitSelectionOptions, SplitShortlist,
 };
 
 use crate::CpuBackend;
@@ -96,12 +96,42 @@ impl BackendOps for CpuBackend {
         })
     }
 
+    fn build_histograms_quantized(
+        &self,
+        binned_matrix: &BinnedMatrix,
+        quantized: &QuantizedGradients,
+        node: &NodeSlice,
+        feature_tiles: &[FeatureTile],
+        execution: HistogramExecution,
+    ) -> EngineResult<HistogramBundle> {
+        let selected_feature_count = feature_tiles
+            .iter()
+            .map(|tile| (tile.end_feature - tile.start_feature) as usize)
+            .sum();
+        let parallel_tiles = execution == HistogramExecution::Parallel
+            && Self::should_parallelize_tiles(
+                feature_tiles.len(),
+                node.row_indices.len(),
+                selected_feature_count,
+            );
+        alloygbm_engine::time_tree_stage(alloygbm_engine::TreeStage::Histogram, || {
+            Self::build_histograms_quantized_internal(
+                binned_matrix,
+                quantized,
+                node,
+                feature_tiles,
+                parallel_tiles,
+            )
+        })
+    }
+
     fn best_split(&self, histograms: &HistogramBundle) -> EngineResult<Option<SplitCandidate>> {
         Ok(Self::best_split_with_options_internal(
             histograms,
             SplitSelectionOptions::default(),
             &[],
             &[],
+            None,
             None,
         ))
     }
@@ -118,6 +148,7 @@ impl BackendOps for CpuBackend {
             options,
             feature_weights,
             categorical_features,
+            None,
             None,
         ))
     }
@@ -218,9 +249,58 @@ impl BackendOps for CpuBackend {
                     feature_weights,
                     categorical_features,
                     factor_context,
+                    None,
                 )
             },
         ))
+    }
+
+    fn best_split_with_noise(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        factor_context: Option<&FactorSplitContext<'_>>,
+        noise: Option<SplitNoise>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        if let Some(ctx) = factor_context {
+            validate_factor_split_context(ctx)?;
+        }
+        Ok(alloygbm_engine::time_tree_stage(
+            alloygbm_engine::TreeStage::SplitFind,
+            || {
+                Self::best_split_with_options_internal(
+                    histograms,
+                    options,
+                    feature_weights,
+                    categorical_features,
+                    factor_context,
+                    noise,
+                )
+            },
+        ))
+    }
+
+    fn best_split_era(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        era_context: &EraSplitContext<'_>,
+        noise: Option<SplitNoise>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        alloygbm_engine::time_tree_stage(alloygbm_engine::TreeStage::SplitFind, || {
+            crate::era_split::best_split_era_cpu(
+                histograms,
+                options,
+                feature_weights,
+                categorical_features,
+                era_context,
+                noise,
+            )
+        })
     }
 
     fn best_split_morph(
@@ -259,6 +339,7 @@ impl BackendOps for CpuBackend {
                 options,
                 feature_weights,
                 categorical_features,
+                None,
                 None,
             ));
         }

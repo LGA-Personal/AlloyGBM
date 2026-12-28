@@ -22,19 +22,20 @@ maturin>=1.7,<2.0
 numpy>=1.24
 
 # Test infra
-pytest>=9.0.3
+pytest>=9.1.1
 pytest-subtests>=0.13
 pytest-cov>=7.1.0
-coverage>=7.14.1
+coverage>=7.14.3
 
 # Optional-but-tested integration paths
 scikit-learn>=1.8.0,<1.10
-pandas>=2.0
+pandas>=3.0.3
+optuna>=4.0
 
 # Benchmarks (cross-library comparison)
-lightgbm>=4.0
+lightgbm>=4.6.0
 xgboost>=2.0
-catboost>=1.2
+catboost>=1.2.10
 
 # Docs
 sphinx>=7.0

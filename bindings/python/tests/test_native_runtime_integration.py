@@ -296,9 +296,12 @@ class NativeRuntimeIntegrationTests(unittest.TestCase):
                 FIXTURE_ARTIFACT_BYTES, FIXTURE_ROWS
             )
         )
-        bridge_predictions = self.alloygbm.GBMRegressor.predict_from_artifact(
-            FIXTURE_ARTIFACT_BYTES, FIXTURE_ROWS
-        )
+        # The fixture predates 1.1.0, so it has no binning record and rows are
+        # read as bin indices, with a warning.
+        with self.assertWarnsRegex(UserWarning, "before AlloyGBM 1.1.0"):
+            bridge_predictions = self.alloygbm.GBMRegressor.predict_from_artifact(
+                FIXTURE_ARTIFACT_BYTES, FIXTURE_ROWS
+            )
         self.assertEqual(len(bridge_predictions), len(native_predictions))
         for bridge_value, native_value in zip(bridge_predictions, native_predictions):
             self.assertAlmostEqual(bridge_value, native_value, places=6)
@@ -514,9 +517,10 @@ class NativeRuntimeIntegrationTests(unittest.TestCase):
                 FIXTURE_ARTIFACT_BYTES, FIXTURE_ROWS
             )
         )
-        adapter_predictions = self.alloygbm.GBMRegressor.predict_from_artifact(
-            FIXTURE_ARTIFACT_BYTES, _RuntimePandasLikeFrame(FIXTURE_ROWS)
-        )
+        with self.assertWarnsRegex(UserWarning, "before AlloyGBM 1.1.0"):
+            adapter_predictions = self.alloygbm.GBMRegressor.predict_from_artifact(
+                FIXTURE_ARTIFACT_BYTES, _RuntimePandasLikeFrame(FIXTURE_ROWS)
+            )
         self.assertEqual(len(adapter_predictions), len(native_predictions))
         for adapter_value, native_value in zip(adapter_predictions, native_predictions):
             self.assertAlmostEqual(adapter_value, native_value, places=6)

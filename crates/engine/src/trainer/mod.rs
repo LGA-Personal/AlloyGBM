@@ -1,5 +1,6 @@
 //! Trainer module — gradient-boosting iteration controller.
 
+mod gradient_sketch;
 mod interaction;
 #[allow(dead_code)]
 mod monotone;
@@ -7,6 +8,7 @@ mod multiclass_build;
 mod policy;
 mod tree_build;
 mod validate;
+mod vector_leaf_build;
 
 pub(crate) use interaction::{InteractionConstraintIndex, filter_histogram_bundle_by_features};
 use monotone::{
@@ -14,9 +16,10 @@ use monotone::{
     validate_monotone_forest,
 };
 pub(crate) use policy::{
-    AUTO_LEAF_NEWTON_STEPS_BINARY, AUTO_ROW_SUBSAMPLE_BINARY, AUTO_SPLIT_L2_NOISY_SMALL_WIDE,
-    auto_leaf_regularization, is_small_wide, resolve_training_policy,
-    split_selection_options_with_controls,
+    AUTO_LEAF_NEWTON_STEPS_BINARY, AUTO_ROW_SUBSAMPLE_BINARY, AUTO_ROW_SUBSAMPLE_MULTICLASS,
+    AUTO_ROW_SUBSAMPLE_REGRESSION, AUTO_SPLIT_L2_NOISY_SMALL_WIDE, AUTO_SPLIT_NOISE_MULTICLASS,
+    auto_leaf_regularization, auto_min_rows_per_leaf_regression, is_small_wide,
+    resolve_training_policy, split_selection_options_with_controls,
 };
 #[cfg(test)]
 pub(crate) use policy::{
@@ -24,15 +27,16 @@ pub(crate) use policy::{
     split_selection_options_with_resolution_for_training,
 };
 pub(crate) use tree_build::{
-    LEAF_EPSILON, apply_single_categorical_target_encoding, build_tree_leaf_wise,
+    EraTreeContext, LEAF_EPSILON, apply_single_categorical_target_encoding, build_tree_leaf_wise,
     build_tree_level_wise, validate_iteration_controls,
 };
 #[cfg(test)]
 pub(crate) use tree_build::{subtract_histogram_bundle, subtract_histogram_bundle_into};
 pub(crate) use validate::{
-    compute_feature_means_from_matrix, factor_split_context_for_node,
-    gradient_neutralization_config, prepare_pre_target_training_dataset, target_variance,
-    validate_gradient_pair_length, validate_gradient_pairs, validate_neutralization_fit_contract,
+    compute_feature_means_from_matrix, exposure_penalty_metadata, factor_split_context_for_node,
+    gradient_neutralization_config, has_active_exposure_penalty,
+    prepare_pre_target_training_dataset, target_variance, validate_gradient_pair_length,
+    validate_gradient_pairs, validate_neutralization_fit_contract,
     validate_neutralization_fit_contract_for_support, validate_partition_cover,
     validate_training_alignment, validate_warm_start_neutralization_contract,
 };
@@ -40,17 +44,57 @@ pub(crate) use validate::{
 // The Trainer impl uses many crate-level types and pub(crate) helpers; rather than
 // enumerate ~50 imports here, we use a glob import. Tightening this is left to a
 // future task.
+use crate::grn::{add_grn_to_row_hessians, grn_round_lambda};
 use crate::profiling::{RoundProfile, Stage as ProfileStage};
+use crate::quantized_grad::{QuantizedHistogramBackend, quantize_tree_gradients};
 use crate::*;
+use alloygbm_core::GrnForm;
 use multiclass_build::{
     MulticlassTreeBuildOutcome, collect_ordered_class_results, should_parallelize_multiclass_trees,
 };
 use rayon::prelude::*;
+use vector_leaf_build::{
+    FullHessianInputs, VectorLeafBinLayout, VectorLeafGradients, VectorLeafTreeInputs,
+    apply_abs_residual_hessian, build_vector_leaf_tree, softmax_rows, validate_multiclass_hessian,
+    validate_multiclass_sketch, validate_vector_leaf_support,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trainer {
     params: TrainParams,
     categorical_features: Vec<CategoricalFeatureInfo>,
+    neutralization_skip_cols: Vec<usize>,
+    fit_time_limit: Option<std::time::Duration>,
+    era_ids: Option<Vec<i64>>,
+    round_observer: Option<RoundObserverHandle>,
+}
+
+/// Shared handle to a [`RoundObserver`]. Equality is identity, so two
+/// trainers compare equal only when they hold the same observer.
+#[derive(Clone)]
+struct RoundObserverHandle(std::sync::Arc<dyn RoundObserver>);
+
+impl std::fmt::Debug for RoundObserverHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RoundObserver")
+    }
+}
+
+impl PartialEq for RoundObserverHandle {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Report one accepted round to the observer, if any; `true` means stop.
+fn notify_round_observer(
+    observer: Option<&RoundObserverHandle>,
+    event: RoundEvent,
+) -> EngineResult<bool> {
+    match observer {
+        None => Ok(false),
+        Some(handle) => Ok(handle.0.on_round(&event)? == RoundControl::Stop),
+    }
 }
 
 type MulticlassDartRoundBookkeeping = (Vec<Vec<usize>>, Vec<Vec<usize>>);
@@ -159,6 +203,42 @@ pub(crate) fn dense_projection_stump_counts(stumps: &[TrainedStump]) -> EngineRe
     }
 
     Ok(counts)
+}
+
+/// Apply the user's `split_noise_strength` and then the experiment override to
+/// the policy's split-noise strength, and key the noise to this fit's sampling
+/// seed, so it varies with `seed` like row and column sampling do. Fits whose
+/// split search never consults the noise get strength 0, so the resolved
+/// policy reports what was actually used.
+fn resolve_split_noise(
+    controls: &mut IterationControls,
+    params: &TrainParams,
+    sampling_seed_base: u64,
+) {
+    if let Some(strength) = params.split_noise_strength {
+        controls.split_noise_strength = strength;
+    }
+    if let Some(strength) = crate::env::experiment_split_noise_strength() {
+        controls.split_noise_strength = strength;
+    }
+    if split_search_bypasses_noise(params) {
+        controls.split_noise_strength = 0.0;
+    }
+    controls.split_noise_seed = mixed_hash(sampling_seed_base ^ 0x9E6C_63D0_676A_9A99);
+}
+
+/// MorphBoost scores splits with its own gain, and the piecewise-linear
+/// shortlist rescores candidates itself (unless a factor split penalty sends
+/// it back to the standard selector); neither applies split-score noise.
+fn split_search_bypasses_noise(params: &TrainParams) -> bool {
+    let factor_split_penalty = params.neutralization_config.is_some_and(|config| {
+        config.kind == alloygbm_core::NeutralizationKind::SplitPenalty
+            && config.split_penalty != 0.0
+    });
+    params.morph_config.is_some()
+        || (params.leaf_model == LeafModelKind::Linear
+            && params.pl_split_candidates > 0
+            && !factor_split_penalty)
 }
 
 /// Rebuilds the per-class DART slice map from persisted multiclass stumps.
@@ -381,19 +461,136 @@ pub(crate) fn replay_multiclass_dart_tree_weights(
     Ok(weights)
 }
 
+/// Map raw integer era IDs to contiguous chronological bucket indices in `0..num_buckets`.
+pub(crate) fn build_era_buckets(
+    eras: &[i64],
+    max_buckets: usize,
+) -> EngineResult<(Vec<u8>, usize)> {
+    if eras.is_empty() {
+        return Err(EngineError::InvalidConfig(
+            "eras cannot be empty when era_split_mode is active".to_string(),
+        ));
+    }
+    let mut unique = eras.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let num_eras = unique.len();
+    let num_buckets = num_eras.min(max_buckets.clamp(1, 256));
+    let mut buckets = Vec::with_capacity(eras.len());
+    for &era in eras {
+        let era_idx = unique
+            .binary_search(&era)
+            .expect("era was sourced from unique sorted list");
+        let bucket = ((era_idx as u64 * num_buckets as u64) / num_eras as u64)
+            .min((num_buckets - 1) as u64) as u8;
+        buckets.push(bucket);
+    }
+    Ok((buckets, num_buckets))
+}
+
 impl Trainer {
     pub fn new(params: TrainParams) -> EngineResult<Self> {
         validate_train_params(&params)?;
         Ok(Self {
             params,
             categorical_features: Vec::new(),
+            neutralization_skip_cols: Vec::new(),
+            fit_time_limit: None,
+            era_ids: None,
+            round_observer: None,
         })
+    }
+
+    /// Call `observer` after every accepted boosting round (single-output and
+    /// multiclass fits). The observer can stop training or abort the fit with
+    /// an error; it never changes what a round computes. `None` removes it.
+    pub fn with_round_observer(
+        mut self,
+        observer: Option<std::sync::Arc<dyn RoundObserver>>,
+    ) -> Self {
+        self.round_observer = observer.map(RoundObserverHandle);
+        self
+    }
+
+    /// Limit a fit cooperatively at complete-round boundaries.
+    /// None preserves unrestricted, deterministic training. A single round may
+    /// overrun the deadline; callers needing a strict budget must reject that fit.
+    pub fn with_fit_time_limit_seconds(mut self, limit: Option<f64>) -> EngineResult<Self> {
+        self.fit_time_limit = match limit {
+            None => None,
+            Some(seconds) => {
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(EngineError::InvalidConfig(
+                        "time_limit must be finite and positive".into(),
+                    ));
+                }
+                Some(
+                    std::time::Duration::try_from_secs_f64(seconds).map_err(|_| {
+                        EngineError::InvalidConfig("time_limit is too large".into())
+                    })?,
+                )
+            }
+        };
+        Ok(self)
     }
 
     /// Set the categorical feature metadata for native categorical splits.
     pub fn with_categorical_features(mut self, features: Vec<CategoricalFeatureInfo>) -> Self {
         self.categorical_features = features;
         self
+    }
+
+    /// Exclude additional feature indices (such as target-encoded categorical
+    /// columns) from feature-only `exposure_penalty` neutralization.
+    pub fn with_neutralization_skip_cols(mut self, skip_cols: Vec<usize>) -> Self {
+        self.neutralization_skip_cols = skip_cols;
+        self
+    }
+
+    fn exposure_skip_cols(&self) -> Vec<usize> {
+        let mut cols = self.neutralization_skip_cols.clone();
+        for cat in &self.categorical_features {
+            if !cols.contains(&cat.feature_index) {
+                cols.push(cat.feature_index);
+            }
+        }
+        cols.sort_unstable();
+        cols
+    }
+
+    /// Set explicit per-row era identifiers for era-aware split selection.
+    /// When omitted, `dataset.time_index` is used as a fallback.
+    pub fn with_era_ids(mut self, eras: Vec<i64>) -> Self {
+        self.era_ids = Some(eras);
+        self
+    }
+
+    fn resolve_era_buckets(
+        &self,
+        dataset: &TrainingDataset,
+    ) -> EngineResult<Option<(Vec<u8>, usize, alloygbm_core::EraSplitConfig)>> {
+        let Some(cfg) = self.params.era_split_config else {
+            return Ok(None);
+        };
+        if cfg.mode == alloygbm_core::EraSplitMode::None {
+            return Ok(None);
+        }
+        let eras = self
+            .era_ids
+            .as_deref()
+            .or(dataset.time_index.as_deref())
+            .ok_or_else(|| {
+                EngineError::InvalidConfig("era_split_mode requires eras or time_index".to_string())
+            })?;
+        if eras.len() != dataset.row_count() {
+            return Err(EngineError::InvalidConfig(format!(
+                "eras length {} does not match row_count {}",
+                eras.len(),
+                dataset.row_count()
+            )));
+        }
+        let (buckets, num_buckets) = build_era_buckets(eras, cfg.max_buckets)?;
+        Ok(Some((buckets, num_buckets, cfg)))
     }
 
     pub fn params(&self) -> &TrainParams {
@@ -448,6 +645,12 @@ impl Trainer {
                 config.ridge_lambda,
             )?
             .project_gradient_pairs_in_place(&mut gradients)?;
+        }
+        let cat_skip_cols = self.exposure_skip_cols();
+        if let Some(neutralizer) =
+            build_spectral_exposure_neutralizer(&self.params, active_dataset, &cat_skip_cols)?
+        {
+            neutralizer.apply_in_place(&predictions, &mut gradients, self.params.learning_rate)?;
         }
         validate_gradient_pairs(&gradients, active_dataset.row_count())?;
 
@@ -686,7 +889,7 @@ impl Trainer {
             apply_single_categorical_target_encoding(active_dataset, binned_matrix, spec)?;
         let categorical_state = CategoricalStatePayloadV1 {
             format_version: alloygbm_core::CATEGORICAL_STATE_FORMAT_V1,
-            leakage_safe_target_encoding: spec.config.time_aware,
+            leakage_safe_target_encoding: spec.config.is_leakage_safe(),
             categorical_feature_indices: vec![spec.feature_index as u32],
         };
         let model = self.fit_iterations_with_policy_request_active(
@@ -1036,6 +1239,9 @@ impl Trainer {
         controls: IterationControls,
         warm_start: Option<MultiClassWarmStartState>,
     ) -> EngineResult<MultiClassIterationRunSummary> {
+        let deadline = self
+            .fit_time_limit
+            .map(|limit| (std::time::Instant::now(), limit));
         let k = objective.num_classes;
         validate_iteration_controls(controls)?;
         if controls.early_stopping_rounds.is_some() && validation.is_none() {
@@ -1074,6 +1280,23 @@ impl Trainer {
         validate_training_dataset(dataset)?;
         validate_neutralization_fit_contract_for_support(&self.params, dataset, false)?;
         validate_warm_start_neutralization_contract(&self.params, warm_start.is_some(), dataset)?;
+        let era_state = self.resolve_era_buckets(dataset)?;
+        let era_tree_ctx =
+            era_state
+                .as_ref()
+                .map(|(buckets, num_buckets, config)| EraTreeContext {
+                    era_buckets: buckets.as_slice(),
+                    num_buckets: *num_buckets,
+                    config: *config,
+                });
+        let vector_leaves =
+            self.params.multiclass_strategy == alloygbm_core::MulticlassStrategy::VectorLeaves;
+        if vector_leaves {
+            validate_vector_leaf_support(&self.params, &self.categorical_features)?;
+        }
+        validate_multiclass_hessian(&self.params, objective.num_classes)?;
+        validate_multiclass_sketch(&self.params)?;
+        let multiclass_hessian = self.params.multiclass_hessian;
         validate_training_alignment(dataset, binned_matrix)?;
         if let Some(validation_ref) = validation {
             validate_training_alignment(validation_ref.dataset, validation_ref.binned_matrix)?;
@@ -1096,6 +1319,9 @@ impl Trainer {
         }
 
         let sampling_seed_base = sampling_seed_base(self.params.seed, self.params.deterministic);
+        let mut controls = controls;
+        resolve_split_noise(&mut controls, &self.params, sampling_seed_base);
+        let vector_leaf_layout = vector_leaves.then(|| VectorLeafBinLayout::new(binned_matrix));
         let split_resolution = split_selection_options_with_controls(
             &self.params,
             None,
@@ -1121,6 +1347,9 @@ impl Trainer {
         } else {
             None
         };
+        let cat_skip_cols = self.exposure_skip_cols();
+        let exposure_neutralizer =
+            build_spectral_exposure_neutralizer(&self.params, dataset, &cat_skip_cols)?;
 
         // Initialize K prediction arrays — from warm-start or fresh.
         // `warm_ema_stats` captures the optional MorphBoost EMA
@@ -1347,6 +1576,13 @@ impl Trainer {
         let initial_dart_tree_weights = dart_state.tree_weights.clone();
 
         for round_index in 0..effective_round_cap {
+            if deadline.is_some_and(|(start, limit)| start.elapsed() >= limit) {
+                if rounds_completed == 0 {
+                    return Err(EngineError::TimeLimitExceeded);
+                }
+                stop_reason = IterationStopReason::TimeBudgetReached;
+                break;
+            }
             let effective_round = round_index + round_index_offset;
 
             // v0.10.1 DART: drop a random subset of previously-committed
@@ -1442,22 +1678,74 @@ impl Trainer {
                     &dataset.targets,
                     dataset.sample_weights.as_deref(),
                 )?;
-                for mut tmp_buf in all_class_gradients {
-                    let original_norm = if gradient_projector.is_some() {
-                        Some(gradient_l2_norm_only(&tmp_buf))
-                    } else {
-                        None
-                    };
+                for (class_k, mut tmp_buf) in all_class_gradients.into_iter().enumerate() {
+                    if multiclass_hessian == alloygbm_core::MulticlassHessian::AbsResidual {
+                        apply_abs_residual_hessian(&mut tmp_buf);
+                    }
+                    let original_norm =
+                        if gradient_projector.is_some() || exposure_neutralizer.is_some() {
+                            Some(gradient_l2_norm_only(&tmp_buf))
+                        } else {
+                            None
+                        };
                     if let Some(projector) = &gradient_projector {
                         projector.project_gradient_pairs_in_place_with_scratch(
                             &mut tmp_buf,
                             &mut projection_scratch,
                         )?;
                     }
+                    if let Some(neutralizer) = &exposure_neutralizer {
+                        neutralizer.apply_in_place(
+                            &class_predictions[class_k],
+                            &mut tmp_buf,
+                            self.params.learning_rate,
+                        )?;
+                    }
                     class_gradient_buffers.push(tmp_buf);
                     class_original_gradient_norms.push(original_norm);
                 }
             }
+            let grn_lambda = grn_round_lambda(
+                self.params.grn_strength,
+                class_gradient_buffers.iter().map(Vec::as_slice),
+                n,
+            );
+            if let Some(lambda) = grn_lambda
+                && self.params.grn_form == GrnForm::PerRow
+            {
+                for buffer in &mut class_gradient_buffers {
+                    add_grn_to_row_hessians(buffer, dataset.sample_weights.as_deref(), lambda);
+                }
+            }
+
+            let is_mvs = matches!(self.params.boosting_mode, BoostingMode::Mvs { .. });
+            // Under MVS, capture MorphBoost EMA stats and pre-reweight
+            // gradient diagnostics before in-place 1/p scaling mutates
+            // `class_gradient_buffers` (matching `joint/fit.rs`). Other
+            // boosting modes keep their existing order byte-for-byte.
+            let mut pre_mvs_class_diagnostics: Option<Vec<IterationDiagnostics>> = if is_mvs {
+                if let Some(ms) = morph_state.as_mut() {
+                    for (class_k, gradients) in class_gradient_buffers.iter().enumerate() {
+                        ms.update_ema_from_gradient_pairs(gradients, class_k);
+                    }
+                }
+                Some(
+                    class_gradient_buffers
+                        .iter()
+                        .enumerate()
+                        .map(|(class_k, gradients)| {
+                            IterationDiagnostics::from_gradient_snapshot(
+                                gradients,
+                                class_original_gradient_norms[class_k],
+                                0,
+                                0,
+                            )
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
 
             // Shared row sampling across all K classes. In GOSS mode this
             // amplifies the sampled-low rows in every class buffer.
@@ -1479,6 +1767,12 @@ impl Trainer {
                 effective_round as u64,
             )?;
             let sampled_row_count = root_row_indices.len();
+            if let Some(diags) = pre_mvs_class_diagnostics.as_mut() {
+                for diag in diags {
+                    diag.n_active_rows = sampled_row_count;
+                    diag.n_active_features = sampled_feature_count;
+                }
+            }
 
             // DART rewrites candidate predictions after dropout normalization,
             // so retain its full-copy lifecycle. Non-DART candidates remain
@@ -1496,24 +1790,41 @@ impl Trainer {
 
             // Morph EMA mutation remains class-ordered so serial and parallel
             // fits capture the same contexts.
-            for (class_k, gradients) in class_gradient_buffers.iter().enumerate() {
-                if let Some(ms) = morph_state.as_mut() {
-                    ms.update_ema_from_gradient_pairs(gradients, class_k);
+            if !is_mvs {
+                for (class_k, gradients) in class_gradient_buffers.iter().enumerate() {
+                    if let Some(ms) = morph_state.as_mut() {
+                        ms.update_ema_from_gradient_pairs(gradients, class_k);
+                    }
                 }
             }
 
             let mut round_split_options = split_options;
             round_split_options.min_rows_per_leaf = controls.min_rows_per_leaf;
+            if let Some(lambda) = grn_lambda
+                && self.params.grn_form == GrnForm::PerLeaf
+            {
+                round_split_options.l2_lambda += lambda;
+            }
             let raw_feature_values = &dataset.matrix.values;
             let build_class_tree =
                 |(class_k, candidate_predictions): (usize, &mut Vec<f32>)|
                  -> EngineResult<MulticlassTreeBuildOutcome> {
                     let gradients = &class_gradient_buffers[class_k];
-                    let diagnostics = IterationDiagnostics::from_gradient_snapshot(
-                        gradients,
-                        class_original_gradient_norms[class_k],
-                        sampled_row_count,
-                        sampled_feature_count,
+                    let diagnostics = pre_mvs_class_diagnostics.as_ref().map_or_else(
+                        || {
+                            IterationDiagnostics::from_gradient_snapshot(
+                                gradients,
+                                class_original_gradient_norms[class_k],
+                                sampled_row_count,
+                                sampled_feature_count,
+                            )
+                        },
+                        |diags| diags[class_k],
+                    );
+                    // Each class tree draws its own split noise.
+                    let mut controls = controls;
+                    controls.split_noise_seed = mixed_hash(
+                        controls.split_noise_seed ^ (class_k as u64).wrapping_add(1),
                     );
                 let morph_tree_ctx: Option<MorphTreeContext<'_>> =
                     morph_state.as_ref().map(|ms| MorphTreeContext {
@@ -1522,6 +1833,15 @@ impl Trainer {
                         total_iterations,
                         class_idx: class_k,
                     });
+                    let quantized = quantize_tree_gradients(
+                        &self.params,
+                        gradients,
+                        sampling_seed_base,
+                        effective_round,
+                        class_k as u64,
+                    )?;
+                    let backend =
+                        &QuantizedHistogramBackend::new(backend, gradients, quantized.as_ref());
 
                     let (round_stumps, _round_stop) =
                         if self.params.tree_growth == TreeGrowth::Leaf {
@@ -1537,33 +1857,35 @@ impl Trainer {
                         &controls,
                                 candidate_predictions,
                         &self.params.feature_weights,
-                        &self.categorical_features,
-                        morph_tree_ctx,
+                                &self.categorical_features,
+                                morph_tree_ctx,
+                                era_tree_ctx,
                                 raw_feature_values,
-                        dataset.factor_exposures.as_ref(),
-                        // colsample_bynode is single-output-only in this PR;
-                        // the multiclass path stays unaffected regardless of
-                        // the configured rate (deferred parity follow-up).
-                        None,
+                                dataset.factor_exposures.as_ref(),
+                                // colsample_bynode is single-output-only in this PR;
+                                // the multiclass path stays unaffected regardless of
+                                // the configured rate (deferred parity follow-up).
+                                None,
                             )?
                         } else {
                             build_tree_level_wise(
-                        backend,
-                        binned_matrix,
+                                backend,
+                                binned_matrix,
                                 gradients,
-                        root_row_indices.clone(),
-                        effective_round,
-                        &feature_tiles,
-                        round_split_options,
-                        &self.params,
-                        &controls,
+                                root_row_indices.clone(),
+                                effective_round,
+                                &feature_tiles,
+                                round_split_options,
+                                &self.params,
+                                &controls,
                                 candidate_predictions,
-                        &self.params.feature_weights,
-                        &self.categorical_features,
-                        morph_tree_ctx,
+                                &self.params.feature_weights,
+                                &self.categorical_features,
+                                morph_tree_ctx,
+                                era_tree_ctx,
                                 raw_feature_values,
-                        dataset.factor_exposures.as_ref(),
-                        None,
+                                dataset.factor_exposures.as_ref(),
+                                None,
                             )?
                         };
 
@@ -1574,28 +1896,115 @@ impl Trainer {
                     })
                 };
 
-            let build_results =
-                if should_parallelize_multiclass_trees(k, sampled_row_count, sampled_feature_count)
-                {
-                    class_candidate_predictions
-                        .par_iter_mut()
-                        .enumerate()
-                        .map(&build_class_tree)
-                        .collect::<Vec<_>>()
+            let build_results = if let Some(layout) = vector_leaf_layout.as_ref() {
+                // One shared tree whose leaves hold a K-vector; it comes back
+                // as K per-class trees with the same structure.
+                let sketch = gradient_sketch::sketch_gradients(
+                    self.params.multiclass_sketch,
+                    self.params.multiclass_sketch_dim,
+                    &class_gradient_buffers,
+                    &root_row_indices,
+                    mixed_hash(sampling_seed_base ^ 0x5C3E_7C40_57B0_0571 ^ effective_round as u64),
+                );
+                // Quantized gradients score the splits (the sketched columns
+                // when a sketch is set); the leaves still solve on the float
+                // gradients.
+                let quantized_split_columns = if self.params.quantized_grad_bits.is_some() {
+                    Some(
+                        sketch
+                            .as_deref()
+                            .unwrap_or(&class_gradient_buffers)
+                            .iter()
+                            .enumerate()
+                            .map(|(column, gradients)| {
+                                Ok(quantize_tree_gradients(
+                                    &self.params,
+                                    gradients,
+                                    sampling_seed_base,
+                                    effective_round,
+                                    column as u64,
+                                )?
+                                .map(|quantized| quantized.dequantize_all())
+                                .unwrap_or_default())
+                            })
+                            .collect::<EngineResult<Vec<_>>>()?,
+                    )
                 } else {
-                    class_candidate_predictions
-                        .iter_mut()
-                        .enumerate()
-                        .map(build_class_tree)
-                        .collect::<Vec<_>>()
+                    None
                 };
+                let inputs = VectorLeafTreeInputs {
+                    binned_matrix,
+                    layout,
+                    gradients: VectorLeafGradients {
+                        leaf: &class_gradient_buffers,
+                        split: quantized_split_columns.as_deref().or(sketch.as_deref()),
+                    },
+                    root_rows: root_row_indices.clone(),
+                    features: feature_tiles
+                        .iter()
+                        .flat_map(|tile| tile.start_feature as usize..tile.end_feature as usize)
+                        .collect(),
+                    round_index: effective_round,
+                    split_options: round_split_options,
+                    params: &self.params,
+                    controls: &controls,
+                    feature_weights: &self.params.feature_weights,
+                    full_hessian: (multiclass_hessian == alloygbm_core::MulticlassHessian::Full)
+                        .then(|| FullHessianInputs {
+                            probabilities: softmax_rows(&class_predictions),
+                            targets: &dataset.targets,
+                        }),
+                };
+                match build_vector_leaf_tree(&inputs, &mut class_candidate_predictions) {
+                    Ok(trees) => trees
+                        .into_iter()
+                        .enumerate()
+                        .map(|(class_k, round_stumps)| {
+                            Ok(MulticlassTreeBuildOutcome {
+                                class_index: class_k,
+                                diagnostics: pre_mvs_class_diagnostics.as_ref().map_or_else(
+                                    || {
+                                        IterationDiagnostics::from_gradient_snapshot(
+                                            &class_gradient_buffers[class_k],
+                                            class_original_gradient_norms[class_k],
+                                            sampled_row_count,
+                                            sampled_feature_count,
+                                        )
+                                    },
+                                    |diags| diags[class_k],
+                                ),
+                                round_stumps,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                    Err(error) => vec![Err(error)],
+                }
+            } else if should_parallelize_multiclass_trees(
+                k,
+                sampled_row_count,
+                sampled_feature_count,
+            ) {
+                class_candidate_predictions
+                    .par_iter_mut()
+                    .enumerate()
+                    .map(&build_class_tree)
+                    .collect::<Vec<_>>()
+            } else {
+                class_candidate_predictions
+                    .iter_mut()
+                    .enumerate()
+                    .map(build_class_tree)
+                    .collect::<Vec<_>>()
+            };
             let outcomes = collect_ordered_class_results(build_results)?;
             let mut any_tree_produced = false;
             let mut per_class_diagnostics: Vec<IterationDiagnostics> = Vec::with_capacity(k);
             for outcome in outcomes {
                 debug_assert_eq!(outcome.class_index, per_class_diagnostics.len());
                 any_tree_produced |= !outcome.round_stumps.is_empty();
-                per_class_diagnostics.push(outcome.diagnostics);
+                let mut diagnostics = outcome.diagnostics;
+                diagnostics.grn_lambda = grn_lambda;
+                per_class_diagnostics.push(diagnostics);
                 class_stumps[outcome.class_index].extend(outcome.round_stumps);
             }
 
@@ -2044,14 +2453,32 @@ impl Trainer {
 
             rounds_completed += 1;
 
+            let stop_for_observer = notify_round_observer(
+                self.round_observer.as_ref(),
+                RoundEvent {
+                    round: rounds_completed,
+                    training_loss: current_loss,
+                    validation_loss: validation.and(current_validation_loss),
+                    custom_metric: None,
+                },
+            )?;
+
             if stop_for_validation_plateau {
                 stop_reason = IterationStopReason::ValidationLossPlateau;
+                break;
+            }
+            if stop_for_observer {
+                stop_reason = IterationStopReason::CallbackRequested;
                 break;
             }
         }
 
         // Truncate to best validation round if early stopping triggered
-        if stop_reason == IterationStopReason::ValidationLossPlateau
+        if (stop_reason == IterationStopReason::ValidationLossPlateau
+            || (matches!(
+                stop_reason,
+                IterationStopReason::TimeBudgetReached | IterationStopReason::CallbackRequested
+            ) && controls.early_stopping_rounds.is_some()))
             && let Some(best_round) = best_validation_round
             && best_round < rounds_completed
         {
@@ -2147,6 +2574,7 @@ impl Trainer {
                 objective: objective.objective_name().to_string(),
                 morph_metadata,
                 dro_metadata,
+                neutralization_metadata: exposure_penalty_metadata(&self.params, dataset),
             },
             rounds_requested: effective_round_cap,
             effective_round_cap,
@@ -2216,6 +2644,28 @@ impl Trainer {
                 controls.row_subsample = AUTO_ROW_SUBSAMPLE_BINARY;
             }
         }
+        if family == ObjectiveFamily::MulticlassClassification {
+            controls.split_noise_strength = AUTO_SPLIT_NOISE_MULTICLASS;
+            if self.params.row_subsample == 1.0 {
+                controls.row_subsample = AUTO_ROW_SUBSAMPLE_MULTICLASS;
+            }
+        }
+        let regression_rules = family == ObjectiveFamily::Regression
+            && !crate::env::experiment_legacy_regression_policy();
+        if regression_rules {
+            if self.params.row_subsample == 1.0 {
+                controls.row_subsample = AUTO_ROW_SUBSAMPLE_REGRESSION;
+            }
+            // An explicit `min_data_in_leaf` (anything above the default 1)
+            // is the user's choice and wins; otherwise the policy's floor.
+            let user_min = self.params.min_data_in_leaf as usize;
+            let floor = if user_min > 1 {
+                user_min
+            } else {
+                auto_min_rows_per_leaf_regression(row_count)
+            };
+            controls.min_rows_per_leaf = floor.min(row_count.saturating_div(2).max(1));
+        }
         let feature_count = binned_matrix.feature_count;
         if row_count < 1_024 {
             // Small, wide data: cap very long requests and, for regression,
@@ -2225,7 +2675,9 @@ impl Trainer {
             // intrinsic scale, so ranking keeps its original variance check.
             let small_wide = is_small_wide(row_count, feature_count);
             let cap_applies = match family {
-                ObjectiveFamily::Regression => small_wide,
+                // Automatic rounds stop on a holdout, so the old 96-round
+                // cap only cut good fits short (regression_defaults_v1).
+                ObjectiveFamily::Regression => small_wide && !regression_rules,
                 ObjectiveFamily::Ranking => {
                     small_wide
                         && target_variance(&dataset.targets, dataset.sample_weights.as_deref())?
@@ -2255,10 +2707,12 @@ impl Trainer {
         } else {
             16
         };
-        let user_min = self.params.min_data_in_leaf as usize;
-        controls.min_rows_per_leaf = suggested_min_rows
-            .max(user_min)
-            .min(row_count.saturating_div(2).max(1));
+        if !regression_rules {
+            let user_min = self.params.min_data_in_leaf as usize;
+            controls.min_rows_per_leaf = suggested_min_rows
+                .max(user_min)
+                .min(row_count.saturating_div(2).max(1));
+        }
 
         // No automatic minimum split gain. Split gain is measured in the
         // target's units squared (for squared error), so any absolute floor
@@ -2274,7 +2728,11 @@ impl Trainer {
 
         if self.params.row_subsample == 1.0
             && row_count >= 2_048
-            && family != ObjectiveFamily::BinaryClassification
+            && !regression_rules
+            && !matches!(
+                family,
+                ObjectiveFamily::BinaryClassification | ObjectiveFamily::MulticlassClassification
+            )
         {
             controls.row_subsample = if row_count >= 16_384 { 0.8 } else { 0.9 };
         }
@@ -2299,7 +2757,10 @@ impl Trainer {
         objective: &O,
         mut execution: IterationExecutionContext<'_>,
     ) -> EngineResult<IterationRunSummary> {
-        let controls = execution.controls;
+        let deadline = self
+            .fit_time_limit
+            .map(|limit| (std::time::Instant::now(), limit));
+        let mut controls = execution.controls;
         let validation = execution.validation;
         validate_iteration_controls(controls)?;
         if controls.early_stopping_rounds.is_some() && validation.is_none() {
@@ -2334,6 +2795,7 @@ impl Trainer {
             && self.params.lambda_l1 == 0.0
             && self.params.monotone_constraints.iter().all(|&c| c == 0)
             && gradient_neutralization_config(&self.params).is_none()
+            && !has_active_exposure_penalty(&self.params)
         {
             crate::env::experiment_binary_leaf_newton_steps()
                 .unwrap_or(controls.auto_leaf_newton_steps)
@@ -2403,6 +2865,15 @@ impl Trainer {
             prepare_pre_target_training_dataset(&self.params, dataset)?
         };
         let active_dataset = owned_dataset.as_ref().unwrap_or(dataset);
+        let era_state = self.resolve_era_buckets(active_dataset)?;
+        let era_tree_ctx =
+            era_state
+                .as_ref()
+                .map(|(buckets, num_buckets, config)| EraTreeContext {
+                    era_buckets: buckets.as_slice(),
+                    num_buckets: *num_buckets,
+                    config: *config,
+                });
         let fit_contract =
             self.evaluate_fit_contract_on_active_dataset(active_dataset, objective)?;
         let gradient_projector = if let Some(config) = gradient_neutralization_config(&self.params)
@@ -2420,7 +2891,11 @@ impl Trainer {
         } else {
             None
         };
+        let cat_skip_cols = self.exposure_skip_cols();
+        let exposure_neutralizer =
+            build_spectral_exposure_neutralizer(&self.params, active_dataset, &cat_skip_cols)?;
         let sampling_seed_base = sampling_seed_base(self.params.seed, self.params.deterministic);
+        resolve_split_noise(&mut controls, &self.params, sampling_seed_base);
         let split_resolution = split_selection_options_with_controls(
             &self.params,
             execution.policy_mode,
@@ -2686,6 +3161,13 @@ impl Trainer {
         let mut profile = RoundProfile::new();
 
         for round_index in 0..effective_round_cap {
+            if deadline.is_some_and(|(start, limit)| start.elapsed() >= limit) {
+                if rounds_completed == 0 {
+                    return Err(EngineError::TimeLimitExceeded);
+                }
+                stop_reason = IterationStopReason::TimeBudgetReached;
+                break;
+            }
             profile.note_round();
             // Offset round_index for sampling seeds and tree IDs when warm-starting
             let effective_round_index = round_index + round_index_offset;
@@ -2797,17 +3279,62 @@ impl Trainer {
             // effectiveness can be reported alongside the post-projection
             // gradient stats below.  Only allocated when a per-round
             // projection is actually configured for this fit.
-            let original_gradient_norm = if gradient_projector.is_some() {
-                Some(gradient_l2_norm_only(&gradient_buffer))
-            } else {
-                None
-            };
+            let original_gradient_norm =
+                if gradient_projector.is_some() || exposure_neutralizer.is_some() {
+                    Some(gradient_l2_norm_only(&gradient_buffer))
+                } else {
+                    None
+                };
             if let Some(projector) = &gradient_projector {
                 projector.project_gradient_pairs_in_place_with_scratch(
                     &mut gradient_buffer,
                     &mut projection_scratch,
                 )?;
             }
+            if let Some(neutralizer) = &exposure_neutralizer {
+                neutralizer.apply_in_place(
+                    &predictions,
+                    &mut gradient_buffer,
+                    self.params.learning_rate,
+                )?;
+            }
+            let grn_lambda = grn_round_lambda(
+                self.params.grn_strength,
+                [&gradient_buffer[..]],
+                active_dataset.row_count(),
+            );
+            if let Some(lambda) = grn_lambda
+                && self.params.grn_form == GrnForm::PerRow
+            {
+                add_grn_to_row_hessians(
+                    &mut gradient_buffer,
+                    active_dataset.sample_weights.as_deref(),
+                    lambda,
+                );
+            }
+            let grn_row_hess_offset = match grn_lambda {
+                Some(lambda) if self.params.grn_form == GrnForm::PerRow => lambda,
+                _ => 0.0,
+            };
+            let is_mvs = matches!(self.params.boosting_mode, BoostingMode::Mvs { .. });
+            // Under MVS, capture pre-reweight diagnostics and MorphBoost EMA
+            // before in-place 1/p scaling mutates `gradient_buffer` (matching
+            // `joint/fit.rs`). Other boosting modes keep their existing order
+            // byte-for-byte.
+            let pre_mvs_diagnostics = if is_mvs {
+                let diag = IterationDiagnostics::from_gradient_snapshot(
+                    &gradient_buffer,
+                    original_gradient_norm,
+                    0,
+                    0,
+                );
+                if let Some(ms) = morph_state.as_mut() {
+                    ms.update_ema_from_gradient_pairs(&gradient_buffer, 0);
+                }
+                Some(diag)
+            } else {
+                None
+            };
             let RoundRowSelection {
                 selected: root_row_indices,
                 excluded: excluded_row_indices,
@@ -2842,16 +3369,24 @@ impl Trainer {
             // round being committed, so we stay in lockstep with the other
             // per-round vecs (loss_per_completed_round, etc.).  Round-level
             // cost: a single linear pass over the gradient buffer.
-            let round_diagnostics = IterationDiagnostics::from_gradient_snapshot(
-                gradients,
-                original_gradient_norm,
-                sampled_row_count,
-                sampled_feature_count,
-            );
+            let mut round_diagnostics = match pre_mvs_diagnostics {
+                Some(mut diag) => {
+                    diag.n_active_rows = sampled_row_count;
+                    diag.n_active_features = sampled_feature_count;
+                    diag
+                }
+                None => IterationDiagnostics::from_gradient_snapshot(
+                    gradients,
+                    original_gradient_norm,
+                    sampled_row_count,
+                    sampled_feature_count,
+                ),
+            };
+            round_diagnostics.grn_lambda = grn_lambda;
 
             // Update EMA stats from this round's gradients before tree-building so
             // morph split selection sees the latest mean/std.
-            if let Some(ms) = morph_state.as_mut() {
+            if !is_mvs && let Some(ms) = morph_state.as_mut() {
                 ms.update_ema_from_gradient_pairs(gradients, 0);
             }
 
@@ -2871,6 +3406,11 @@ impl Trainer {
 
             let mut round_split_options = split_options;
             round_split_options.min_rows_per_leaf = controls.min_rows_per_leaf;
+            if let Some(lambda) = grn_lambda
+                && self.params.grn_form == GrnForm::PerLeaf
+            {
+                round_split_options.l2_lambda += lambda;
+            }
             let raw_fv = &active_dataset.matrix.values;
             let colsample_bynode =
                 (self.params.colsample_bynode < 1.0).then_some(crate::colsample::ColsampleBynode {
@@ -2879,6 +3419,15 @@ impl Trainer {
                 });
             let (mut candidate_round_stumps, round_rejection_reason) =
                 profile.time(ProfileStage::TreeBuild, || -> EngineResult<_> {
+                    let quantized = quantize_tree_gradients(
+                        &self.params,
+                        gradients,
+                        sampling_seed_base,
+                        effective_round_index,
+                        0,
+                    )?;
+                    let backend =
+                        &QuantizedHistogramBackend::new(backend, gradients, quantized.as_ref());
                     Ok(if self.params.tree_growth == TreeGrowth::Leaf {
                         build_tree_leaf_wise(
                             backend,
@@ -2894,6 +3443,7 @@ impl Trainer {
                             &self.params.feature_weights,
                             &execution.categorical_features,
                             morph_tree_ctx,
+                            era_tree_ctx,
                             raw_fv,
                             active_dataset.factor_exposures.as_ref(),
                             colsample_bynode,
@@ -2913,6 +3463,7 @@ impl Trainer {
                             &self.params.feature_weights,
                             &execution.categorical_features,
                             morph_tree_ctx,
+                            era_tree_ctx,
                             raw_fv,
                             active_dataset.factor_exposures.as_ref(),
                             colsample_bynode,
@@ -2949,7 +3500,9 @@ impl Trainer {
                 break;
             }
 
-            if let Some(alpha) = objective.quantile_alpha() {
+            if let Some(alpha) = objective.quantile_alpha()
+                && !has_active_exposure_penalty(&self.params)
+            {
                 let morph_scale_context = morph_state
                     .as_ref()
                     .map(|ms| (ms, effective_round_index, total_iterations));
@@ -3011,6 +3564,7 @@ impl Trainer {
                         &active_dataset.targets,
                         active_dataset.sample_weights.as_deref(),
                         round_split_options.l2_lambda,
+                        grn_row_hess_offset,
                         self.params.learning_rate,
                         binary_leaf_newton_steps,
                         controls.max_abs_leaf_value,
@@ -3329,12 +3883,30 @@ impl Trainer {
             stumps.extend(candidate_round_stumps);
             rounds_completed += 1;
 
+            let stop_for_observer = notify_round_observer(
+                self.round_observer.as_ref(),
+                RoundEvent {
+                    round: rounds_completed,
+                    training_loss: current_loss,
+                    validation_loss: validation.and(current_validation_loss),
+                    custom_metric: if validation.is_some() && custom_metric_callback.is_some() {
+                        custom_metric_per_round.last().copied()
+                    } else {
+                        None
+                    },
+                },
+            )?;
+
             if stop_for_custom_metric_plateau {
                 stop_reason = IterationStopReason::CustomMetricPlateau;
                 break;
             }
             if stop_for_validation_plateau {
                 stop_reason = IterationStopReason::ValidationLossPlateau;
+                break;
+            }
+            if stop_for_observer {
+                stop_reason = IterationStopReason::CallbackRequested;
                 break;
             }
         }
@@ -3349,9 +3921,22 @@ impl Trainer {
         );
 
         // Determine the best round for truncation: custom metric takes priority
-        let truncation_round = if stop_reason == IterationStopReason::CustomMetricPlateau {
+        // An early stop requested by the time budget or a round observer keeps
+        // the best validation round, like a plateau stop, when early stopping
+        // is configured.
+        let cut_short = matches!(
+            stop_reason,
+            IterationStopReason::TimeBudgetReached | IterationStopReason::CallbackRequested
+        );
+        let truncation_round = if stop_reason == IterationStopReason::CustomMetricPlateau
+            || (cut_short
+                && controls.early_stopping_rounds.is_some()
+                && custom_metric_callback.is_some())
+        {
             best_custom_metric_round
-        } else if stop_reason == IterationStopReason::ValidationLossPlateau {
+        } else if stop_reason == IterationStopReason::ValidationLossPlateau
+            || (cut_short && controls.early_stopping_rounds.is_some())
+        {
             best_validation_round
         } else {
             None
@@ -3437,6 +4022,7 @@ impl Trainer {
         if experiment_leaf_refinement_enabled()
             && objective.supports_leaf_refinement()
             && gradient_neutralization_config(&self.params).is_none()
+            && !has_active_exposure_penalty(&self.params)
         {
             // Leaf refinement re-solves leaves against targets, so skip it for
             // per-round factor-neutralized gradients until refinement can apply
@@ -3546,7 +4132,7 @@ impl Trainer {
             morph_metadata,
             dro_metadata,
             feature_baseline,
-            neutralization_metadata: None,
+            neutralization_metadata: exposure_penalty_metadata(&self.params, active_dataset),
         };
         let final_loss = current_loss;
         profile.report(profile_snapshot.as_ref());
@@ -3597,5 +4183,28 @@ impl Trainer {
         objective: &O,
     ) -> EngineResult<TrainRoundSummary> {
         self.fit_one_round(dataset, binned_matrix, backend, objective)
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_fit_time_limits() {
+        for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                Trainer::new(TrainParams::default())
+                    .unwrap()
+                    .with_fit_time_limit_seconds(Some(value))
+                    .is_err()
+            );
+        }
+        assert!(
+            Trainer::new(TrainParams::default())
+                .unwrap()
+                .with_fit_time_limit_seconds(None)
+                .is_ok()
+        );
     }
 }

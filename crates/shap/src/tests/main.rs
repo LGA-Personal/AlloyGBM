@@ -2073,3 +2073,694 @@ fn tree_shap_interactions_depth_5_three_features_satisfies_additivity() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Gauss-Legendre Quadrature TreeSHAP exactness & legacy f64 parity tests
+// ---------------------------------------------------------------------
+
+fn predict_std_tree(
+    node: &crate::tree_shap::StdTreeNode,
+    row: &[f32],
+    use_float_compare: bool,
+) -> f64 {
+    match node {
+        crate::tree_shap::StdTreeNode::Leaf { value, .. } => *value,
+        crate::tree_shap::StdTreeNode::Internal {
+            feature_index,
+            threshold,
+            default_left,
+            is_categorical,
+            categorical_bitset,
+            left,
+            right,
+        } => {
+            let goes_left = row
+                .get(*feature_index)
+                .map(|v| {
+                    if *is_categorical {
+                        let cat_id = *v as u16;
+                        categorical_bitset.as_ref().map_or(*default_left, |bs| {
+                            let byte_idx = (cat_id / 8) as usize;
+                            let bit_idx = (cat_id % 8) as usize;
+                            byte_idx < bs.len() && (bs[byte_idx] & (1 << bit_idx)) != 0
+                        })
+                    } else if use_float_compare {
+                        *v < *threshold
+                    } else {
+                        *v <= *threshold
+                    }
+                })
+                .unwrap_or(*default_left);
+            if goes_left {
+                predict_std_tree(left, row, use_float_compare)
+            } else {
+                predict_std_tree(right, row, use_float_compare)
+            }
+        }
+    }
+}
+
+fn assert_quad_matches_legacy_f64(
+    tree: &crate::tree_shap::StdTreeNode,
+    rows: &[Vec<f32>],
+    feature_count: usize,
+    use_float_compare: bool,
+    label: &str,
+    check_invariants: bool,
+) {
+    let flat = crate::tree_shap::FlatShapTree::from_std_tree(tree);
+    let tree_cover = tree.cover();
+    let expected = if tree_cover > 0.0 {
+        tree.cover_weighted_value_sum() / tree_cover
+    } else {
+        0.0
+    };
+    let tol = 1e-11_f64;
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        let mut phi_quad = vec![0.0_f64; feature_count];
+        let mut phi_legacy = vec![0.0_f64; feature_count];
+        crate::tree_shap::quad_tree_shap_tree(&flat, row, use_float_compare, &mut phi_quad);
+        crate::tree_shap::legacy_tree_shap_tree(tree, row, use_float_compare, &mut phi_legacy);
+
+        for f in 0..feature_count {
+            let diff = (phi_quad[f] - phi_legacy[f]).abs();
+            assert!(
+                diff < tol,
+                "{label} values row={row_idx} feat={f}: quad={} legacy={} diff={diff:.3e}",
+                phi_quad[f],
+                phi_legacy[f]
+            );
+        }
+
+        let mut mat_quad = vec![0.0_f64; feature_count * feature_count];
+        let mut mat_legacy = vec![0.0_f64; feature_count * feature_count];
+        crate::tree_shap::quad_tree_shap_interactions_tree(
+            &flat,
+            row,
+            feature_count,
+            use_float_compare,
+            &mut mat_quad,
+        );
+        crate::tree_shap::legacy_tree_shap_interactions_tree(
+            tree,
+            row,
+            feature_count,
+            use_float_compare,
+            &mut mat_legacy,
+        );
+
+        for i in 0..feature_count {
+            for j in 0..feature_count {
+                let q = mat_quad[i * feature_count + j];
+                let l = mat_legacy[i * feature_count + j];
+                let diff = (q - l).abs();
+                assert!(
+                    diff < tol,
+                    "{label} interactions row={row_idx} ({i},{j}): quad={q} legacy={l} diff={diff:.3e}"
+                );
+                let sym = (q - mat_quad[j * feature_count + i]).abs();
+                assert!(
+                    sym < tol,
+                    "{label} symmetry row={row_idx} ({i},{j}): {q} vs {} diff={sym:.3e}",
+                    mat_quad[j * feature_count + i]
+                );
+            }
+            let row_sum: f64 = (0..feature_count)
+                .map(|j| mat_quad[i * feature_count + j])
+                .sum();
+            let marg_diff = (row_sum - phi_quad[i]).abs();
+            assert!(
+                marg_diff < tol,
+                "{label} row-marginal row={row_idx} i={i}: sum={row_sum} phi={} diff={marg_diff:.3e}",
+                phi_quad[i]
+            );
+        }
+
+        if check_invariants {
+            let pred = predict_std_tree(tree, row, use_float_compare);
+            let recon = expected + phi_quad.iter().sum::<f64>();
+            assert!(
+                (recon - pred).abs() < tol,
+                "{label} additivity row={row_idx}: recon={recon} pred={pred} diff={:.3e}",
+                (recon - pred).abs()
+            );
+        }
+    }
+}
+
+fn std_leaf(value: f64, cover: f64) -> Box<crate::tree_shap::StdTreeNode> {
+    Box::new(crate::tree_shap::StdTreeNode::Leaf { value, cover })
+}
+
+fn std_internal(
+    feature_index: usize,
+    threshold: f32,
+    left: Box<crate::tree_shap::StdTreeNode>,
+    right: Box<crate::tree_shap::StdTreeNode>,
+) -> Box<crate::tree_shap::StdTreeNode> {
+    Box::new(crate::tree_shap::StdTreeNode::Internal {
+        feature_index,
+        threshold,
+        default_left: false,
+        is_categorical: false,
+        categorical_bitset: None,
+        left,
+        right,
+    })
+}
+
+fn build_spine_std_tree(
+    depth: usize,
+    feature_pattern: impl Fn(usize) -> usize,
+) -> crate::tree_shap::StdTreeNode {
+    let mut node = crate::tree_shap::StdTreeNode::Leaf {
+        value: 1.75,
+        cover: 2.0,
+    };
+    for lvl in (0..depth).rev() {
+        let feat = feature_pattern(lvl);
+        let side_val = ((lvl as f64) * 0.37).sin() * 2.0 - 0.3;
+        let side_cover = ((lvl % 7) + 1) as f64 * 1.5;
+        let thresh = (lvl % 4) as f32 + 0.5;
+        let leaf = std_leaf(side_val, side_cover);
+        node = if lvl % 2 == 0 {
+            crate::tree_shap::StdTreeNode::Internal {
+                feature_index: feat,
+                threshold: thresh,
+                default_left: lvl % 3 == 0,
+                is_categorical: false,
+                categorical_bitset: None,
+                left: Box::new(node),
+                right: leaf,
+            }
+        } else {
+            crate::tree_shap::StdTreeNode::Internal {
+                feature_index: feat,
+                threshold: thresh,
+                default_left: lvl % 3 == 0,
+                is_categorical: false,
+                categorical_bitset: None,
+                left: leaf,
+                right: Box::new(node),
+            }
+        };
+    }
+    node
+}
+
+#[test]
+fn quadrature_tables_integrate_monomials_exactly() {
+    use crate::quadrature::{
+        NODES_4, NODES_8, NODES_16, NODES_32, WEIGHTS_4, WEIGHTS_8, WEIGHTS_16, WEIGHTS_32,
+        pairwise_sum, select_quad_order,
+    };
+
+    assert_eq!(select_quad_order(0), 4);
+    assert_eq!(select_quad_order(8), 4);
+    assert_eq!(select_quad_order(9), 8);
+    assert_eq!(select_quad_order(16), 8);
+    assert_eq!(select_quad_order(17), 16);
+    assert_eq!(select_quad_order(32), 16);
+    assert_eq!(select_quad_order(33), 32);
+    assert_eq!(select_quad_order(64), 32);
+    assert_eq!(select_quad_order(70), 32);
+
+    fn check_rule<const N: usize>(nodes: &[f64; N], weights: &[f64; N]) {
+        for k in 0..(2 * N) {
+            let mut terms = [0.0_f64; N];
+            for q in 0..N {
+                terms[q] = weights[q] * nodes[q].powi(k as i32);
+            }
+            let got = pairwise_sum(&terms);
+            let want = 1.0 / (k as f64 + 1.0);
+            assert!(
+                (got - want).abs() < 1e-14,
+                "N={N} k={k}: got={got:.17e} want={want:.17e} diff={:.3e}",
+                (got - want).abs()
+            );
+        }
+    }
+
+    check_rule(&NODES_4, &WEIGHTS_4);
+    check_rule(&NODES_8, &WEIGHTS_8);
+    check_rule(&NODES_16, &WEIGHTS_16);
+    check_rule(&NODES_32, &WEIGHTS_32);
+}
+
+#[test]
+fn quad_treeshap_matches_legacy_on_duplicate_feature_paths() {
+    // 1. Consecutive duplicates: f0 -> f0 -> f1
+    let consecutive = *std_internal(
+        0,
+        5.0,
+        std_internal(
+            0,
+            2.0,
+            std_internal(1, 3.0, std_leaf(-1.2, 4.0), std_leaf(0.7, 6.0)),
+            std_leaf(2.1, 5.0),
+        ),
+        std_internal(1, 4.0, std_leaf(-0.5, 3.0), std_leaf(1.4, 8.0)),
+    );
+
+    // 2. Interleaved duplicates: f0 -> f1 -> f0 -> f1
+    let interleaved = *std_internal(
+        0,
+        5.0,
+        std_internal(
+            1,
+            4.0,
+            std_internal(
+                0,
+                2.0,
+                std_internal(1, 1.5, std_leaf(-2.0, 2.0), std_leaf(0.4, 3.0)),
+                std_leaf(1.3, 4.0),
+            ),
+            std_internal(0, 3.0, std_leaf(0.9, 5.0), std_leaf(-0.8, 2.0)),
+        ),
+        std_internal(
+            1,
+            2.0,
+            std_internal(0, 7.0, std_leaf(1.8, 3.0), std_leaf(-1.5, 7.0)),
+            std_leaf(0.2, 4.0),
+        ),
+    );
+
+    // 3. Deeper interleaved duplicates: f0 -> f1 -> f2 -> f0 -> f1
+    let deep_interleaved = *std_internal(
+        0,
+        5.0,
+        std_internal(
+            1,
+            4.0,
+            std_internal(
+                2,
+                3.0,
+                std_internal(
+                    0,
+                    2.0,
+                    std_internal(1, 1.0, std_leaf(3.1, 2.0), std_leaf(-1.7, 5.0)),
+                    std_leaf(0.8, 3.0),
+                ),
+                std_internal(0, 3.5, std_leaf(-0.4, 4.0), std_leaf(2.2, 2.0)),
+            ),
+            std_internal(2, 1.5, std_leaf(1.1, 6.0), std_leaf(-2.3, 3.0)),
+        ),
+        std_internal(
+            2,
+            2.5,
+            std_internal(1, 3.0, std_leaf(-0.9, 5.0), std_leaf(1.5, 4.0)),
+            std_leaf(0.6, 7.0),
+        ),
+    );
+
+    let rows_2 = vec![
+        vec![1.0, 0.5],
+        vec![1.0, 2.0],
+        vec![2.5, 3.0],
+        vec![4.0, 4.0],
+        vec![5.0, 5.0],
+        vec![6.0, 1.0],
+        vec![8.0, 4.5],
+    ];
+    let rows_3 = vec![
+        vec![1.0, 0.5, 1.0],
+        vec![1.0, 2.0, 2.0],
+        vec![2.0, 3.0, 3.0],
+        vec![4.0, 1.0, 4.0],
+        vec![5.0, 4.0, 2.5],
+        vec![7.0, 3.0, 0.5],
+    ];
+
+    for &use_float_compare in &[false, true] {
+        assert_quad_matches_legacy_f64(
+            &consecutive,
+            &rows_2,
+            2,
+            use_float_compare,
+            "consecutive",
+            true,
+        );
+        assert_quad_matches_legacy_f64(
+            &interleaved,
+            &rows_2,
+            2,
+            use_float_compare,
+            "interleaved",
+            true,
+        );
+        assert_quad_matches_legacy_f64(
+            &deep_interleaved,
+            &rows_3,
+            3,
+            use_float_compare,
+            "deep_interleaved",
+            true,
+        );
+    }
+}
+
+#[test]
+fn quad_treeshap_matches_legacy_across_all_quad_tiers() {
+    for &depth in &[1_usize, 5, 9, 17, 33, 64] {
+        // Repeated features (cycles across 5 features).
+        let repeated_tree = build_spine_std_tree(depth, |lvl| lvl % 5);
+        let repeated_rows = deterministic_rows(5, 4, 0xCAFE_0000 + depth as u64);
+        assert_quad_matches_legacy_f64(
+            &repeated_tree,
+            &repeated_rows,
+            5,
+            true,
+            &format!("tier_repeated_d{depth}"),
+            true,
+        );
+
+        // All distinct features along the path.
+        if depth <= 33 {
+            let distinct_tree = build_spine_std_tree(depth, |lvl| lvl);
+            let distinct_rows = deterministic_rows(depth, 3, 0xBEEF_0000 + depth as u64);
+            assert_quad_matches_legacy_f64(
+                &distinct_tree,
+                &distinct_rows,
+                depth,
+                true,
+                &format!("tier_distinct_d{depth}"),
+                true,
+            );
+        }
+    }
+}
+
+#[test]
+fn quad_treeshap_matches_legacy_edge_cases() {
+    // 1. Single-leaf tree.
+    let single_leaf = crate::tree_shap::StdTreeNode::Leaf {
+        value: 3.25,
+        cover: 10.0,
+    };
+    assert_quad_matches_legacy_f64(
+        &single_leaf,
+        &[vec![1.0, 2.0]],
+        2,
+        false,
+        "single_leaf",
+        true,
+    );
+
+    // 2. Categorical splits (Some(bitset), Some(empty), None) + default_left variants + NaN + short row.
+    let cat_tree = crate::tree_shap::StdTreeNode::Internal {
+        feature_index: 0,
+        threshold: 0.0,
+        default_left: true,
+        is_categorical: true,
+        categorical_bitset: Some(vec![0b0000_0101]),
+        left: Box::new(crate::tree_shap::StdTreeNode::Internal {
+            feature_index: 1,
+            threshold: 0.0,
+            default_left: false,
+            is_categorical: true,
+            categorical_bitset: None,
+            left: Box::new(crate::tree_shap::StdTreeNode::Internal {
+                feature_index: 2,
+                threshold: 0.0,
+                default_left: true,
+                is_categorical: true,
+                categorical_bitset: Some(vec![]),
+                left: std_leaf(-1.0, 3.0),
+                right: std_leaf(0.5, 7.0),
+            }),
+            right: std_leaf(2.0, 5.0),
+        }),
+        right: std_internal(1, 2.5, std_leaf(-0.7, 4.0), std_leaf(1.9, 6.0)),
+    };
+    let cat_rows = vec![
+        vec![0.0, 0.0, 0.0],
+        vec![1.0, 2.5, 1.0],
+        vec![2.0, 3.0, 9.0],
+        vec![f32::NAN, 2.5, 0.0],
+        vec![1.0, f32::NAN, 0.0],
+        vec![0.0], // missing trailing features -> triggers default_left
+    ];
+    for &use_float_compare in &[false, true] {
+        assert_quad_matches_legacy_f64(
+            &cat_tree,
+            &cat_rows,
+            3,
+            use_float_compare,
+            "categorical_nan_missing",
+            true,
+        );
+    }
+
+    // 3. Zero-cover edges: all-zero tree, zero left child, zero right child,
+    // and duplicate feature with zero-cover hot/cold branches.
+    let all_zero_tree = *std_internal(
+        0,
+        2.0,
+        std_internal(1, 1.0, std_leaf(-1.0, 0.0), std_leaf(1.0, 0.0)),
+        std_leaf(0.5, 0.0),
+    );
+    let partial_zero_tree = *std_internal(
+        0,
+        2.0,
+        std_internal(
+            1,
+            1.0,
+            std_internal(0, 1.0, std_leaf(3.0, 0.0), std_leaf(-2.0, 5.0)),
+            std_leaf(0.4, 0.0),
+        ),
+        std_internal(0, 4.0, std_leaf(1.2, 8.0), std_leaf(-0.6, 0.0)),
+    );
+    let zero_rows = vec![
+        vec![0.5, 0.5],
+        vec![1.5, 2.0],
+        vec![3.0, 0.5],
+        vec![5.0, 2.0],
+    ];
+    assert_quad_matches_legacy_f64(&all_zero_tree, &zero_rows, 2, true, "all_zero_cover", false);
+    assert_quad_matches_legacy_f64(
+        &partial_zero_tree,
+        &zero_rows,
+        2,
+        true,
+        "partial_zero_cover",
+        true,
+    );
+}
+
+#[test]
+fn quad_treeshap_deep_chain_depth_70_uses_legacy_fallback() {
+    let feature_count = 5;
+    let tree = build_spine_std_tree(70, |lvl| lvl % feature_count);
+    let legacy_tree = tree.clone();
+    let prepared = crate::tree_shap::PreparedShapTree::from_std_tree(tree);
+    assert!(
+        matches!(prepared, crate::tree_shap::PreparedShapTree::Legacy(_)),
+        "depth 70 must exceed MAX_QUAD_DEPTH={} and route to Legacy",
+        crate::tree_shap::MAX_QUAD_DEPTH
+    );
+
+    let rows = deterministic_rows(feature_count, 3, 0x7070_7070);
+    let expected = legacy_tree.cover_weighted_value_sum() / legacy_tree.cover();
+    for (row_idx, row) in rows.iter().enumerate() {
+        let phi_prepared = crate::tree_shap::tree_shap_row(
+            std::slice::from_ref(&prepared),
+            row,
+            feature_count,
+            true,
+        );
+        let mut phi_legacy = vec![0.0_f64; feature_count];
+        crate::tree_shap::legacy_tree_shap_tree(&legacy_tree, row, true, &mut phi_legacy);
+        for f in 0..feature_count {
+            assert!((phi_prepared[f] - phi_legacy[f]).abs() < 1e-11);
+        }
+        let pred = predict_std_tree(&legacy_tree, row, true);
+        let recon = expected + phi_prepared.iter().sum::<f64>();
+        assert!(
+            (recon - pred).abs() < 1e-11,
+            "depth70 row={row_idx} additivity: recon={recon} pred={pred}"
+        );
+
+        let mat_prepared = crate::tree_shap::tree_shap_interactions_row(
+            std::slice::from_ref(&prepared),
+            row,
+            feature_count,
+            true,
+        );
+        let mut mat_legacy = vec![0.0_f64; feature_count * feature_count];
+        crate::tree_shap::legacy_tree_shap_interactions_tree(
+            &legacy_tree,
+            row,
+            feature_count,
+            true,
+            &mut mat_legacy,
+        );
+        for idx in 0..(feature_count * feature_count) {
+            assert!((mat_prepared[idx] - mat_legacy[idx]).abs() < 1e-11);
+        }
+        for i in 0..feature_count {
+            let row_sum: f64 = (0..feature_count)
+                .map(|j| mat_prepared[i * feature_count + j])
+                .sum();
+            assert!((row_sum - phi_prepared[i]).abs() < 1e-11);
+        }
+    }
+}
+
+#[test]
+fn quad_treeshap_dart_and_linear_leaves_match_legacy_f64() {
+    let dart_model = fixture_model_with_dart_weights();
+    let scaled_dart = crate::linear_leaf::scale_model_by_tree_weight(&dart_model);
+    let mut nodes_map = std::collections::HashMap::new();
+    for stump in &scaled_dart.stumps {
+        let (tid, lid) = crate::brute_force::decode_tree_node_id(stump.split.node_id);
+        nodes_map.insert(crate::brute_force::tree_local_key(tid, lid), stump);
+    }
+    let dart_tree = crate::tree_shap::build_std_tree(0, 0, 0.0, 2.0, &nodes_map, None, None);
+    assert_quad_matches_legacy_f64(&dart_tree, &fixture_rows(), 2, false, "dart_scaled", true);
+
+    let baseline = vec![0.0_f32, 0.5_f32];
+    let linear_model = linear_fixture_model(Some(baseline.clone()));
+    let mut lin_map = std::collections::HashMap::new();
+    for stump in &linear_model.stumps {
+        let (tid, lid) = crate::brute_force::decode_tree_node_id(stump.split.node_id);
+        lin_map.insert(crate::brute_force::tree_local_key(tid, lid), stump);
+    }
+    let lin_tree =
+        crate::tree_shap::build_std_tree(0, 0, 0.0, 10.0, &lin_map, Some(&baseline), None);
+    assert_quad_matches_legacy_f64(
+        &lin_tree,
+        &fixture_rows(),
+        2,
+        false,
+        "linear_const_part",
+        true,
+    );
+
+    // Also verify end-to-end interactions on DART artifact satisfy additivity and row-marginal.
+    let rows = fixture_rows();
+    let dart_inter =
+        explain_interactions_from_model(&dart_model, &rows, None).expect("dart interactions");
+    let dart_vals = explain_rows_from_model(&dart_model, &rows, None).expect("dart values");
+    for (r_idx, row) in rows.iter().enumerate() {
+        let pred = dart_model.predict_row(row).expect("predict");
+        let recon: f32 = dart_inter.expected_value
+            + dart_inter.values[r_idx]
+                .iter()
+                .map(|r| r.iter().sum::<f32>())
+                .sum::<f32>();
+        assert!((recon - pred).abs() <= additivity_tolerance(pred));
+        for i in 0..2 {
+            let marg: f32 = dart_inter.values[r_idx][i].iter().sum();
+            assert!((marg - dart_vals.values[r_idx][i]).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+fn quad_treeshap_multiclass_and_joint_per_output_parity() {
+    // Multiclass 3-class artifact via MultiClassTrainedModel.
+    let stride = 1u32 << 20;
+    let mc_model = alloygbm_engine::MultiClassTrainedModel {
+        num_classes: 3,
+        baseline_predictions: vec![0.1, -0.2, 0.3],
+        feature_count: 2,
+        class_stumps: vec![
+            vec![TrainedStump {
+                split: split_with_counts(0, 0, 1, 4, 6),
+                left_leaf_value: LeafValue::Scalar(0.5),
+                right_leaf_value: LeafValue::Scalar(-0.4),
+                tree_weight: 1.0,
+                multi_output_leaf_values: None,
+            }],
+            vec![TrainedStump {
+                split: split_with_counts(stride, 1, 1, 5, 5),
+                left_leaf_value: LeafValue::Scalar(-0.3),
+                right_leaf_value: LeafValue::Scalar(0.6),
+                tree_weight: 1.0,
+                multi_output_leaf_values: None,
+            }],
+            vec![
+                TrainedStump {
+                    split: split_with_counts(0, 0, 1, 6, 4),
+                    left_leaf_value: LeafValue::Scalar(0.2),
+                    right_leaf_value: LeafValue::Scalar(0.8),
+                    tree_weight: 1.0,
+                    multi_output_leaf_values: None,
+                },
+                TrainedStump {
+                    split: split_with_counts(1, 1, 0, 3, 3),
+                    left_leaf_value: LeafValue::Scalar(-0.1),
+                    right_leaf_value: LeafValue::Scalar(0.4),
+                    tree_weight: 1.0,
+                    multi_output_leaf_values: None,
+                },
+            ],
+        ],
+        categorical_state: None,
+        objective: "multiclass_softmax".to_string(),
+        morph_metadata: None,
+        dro_metadata: None,
+        neutralization_metadata: None,
+    };
+    let mc_bytes = mc_model.to_artifact_bytes().expect("mc serializes");
+    let rows = fixture_rows();
+    let mc_vals = explain_rows_from_artifact_bytes_per_output(&mc_bytes, &rows).expect("mc values");
+    let mc_inter = explain_interactions_from_artifact_bytes_per_output(&mc_bytes, &rows)
+        .expect("mc interactions");
+    assert_eq!(mc_vals.len(), 3);
+    assert_eq!(mc_inter.len(), 3);
+    for k in 0..3 {
+        for r_idx in 0..rows.len() {
+            for i in 0..2 {
+                let marg: f32 = mc_inter[k].values[r_idx][i].iter().sum();
+                assert!((marg - mc_vals[k].values[r_idx][i]).abs() < 1e-5);
+            }
+        }
+    }
+
+    // Joint multi-output (2 outputs) artifact with MultiOutputLeafValues section.
+    let joint_model = TrainedModel {
+        baseline_prediction: 0.0,
+        feature_count: 2,
+        stumps: vec![
+            TrainedStump {
+                split: split_with_counts(0, 0, 1, 6, 4),
+                left_leaf_value: LeafValue::Scalar(0.0),
+                right_leaf_value: LeafValue::Scalar(0.0),
+                tree_weight: 1.0,
+                multi_output_leaf_values: Some((vec![0.4, -0.2], vec![-0.3, 0.5])),
+            },
+            TrainedStump {
+                split: split_with_counts(1, 1, 0, 2, 4),
+                left_leaf_value: LeafValue::Scalar(0.0),
+                right_leaf_value: LeafValue::Scalar(0.0),
+                tree_weight: 1.0,
+                multi_output_leaf_values: Some((vec![0.6, 0.1], vec![0.1, -0.5])),
+            },
+        ],
+        categorical_state: None,
+        node_debug_stats: None,
+        objective: "joint_multi_output:squared_error|baselines=0.1,-0.1".to_string(),
+        native_categorical_feature_indices: Vec::new(),
+        morph_metadata: None,
+        dro_metadata: None,
+        feature_baseline: None,
+        neutralization_metadata: None,
+    };
+    let joint_bytes = joint_model.to_artifact_bytes().expect("joint serializes");
+    let joint_vals =
+        explain_rows_from_artifact_bytes_per_output(&joint_bytes, &rows).expect("joint values");
+    let joint_inter = explain_interactions_from_artifact_bytes_per_output(&joint_bytes, &rows)
+        .expect("joint interactions");
+    assert_eq!(joint_vals.len(), 2);
+    assert_eq!(joint_inter.len(), 2);
+    for k in 0..2 {
+        for r_idx in 0..rows.len() {
+            for i in 0..2 {
+                let marg: f32 = joint_inter[k].values[r_idx][i].iter().sum();
+                assert!((marg - joint_vals[k].values[r_idx][i]).abs() < 1e-5);
+            }
+        }
+    }
+}

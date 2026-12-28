@@ -8,9 +8,10 @@
 
 use alloygbm_categorical::fit_transform_target_encoder;
 use alloygbm_core::{
-    BinnedMatrix, DatasetMatrix, FactorExposureMatrix, FeatureTile, GradientPair, HistogramBundle,
-    LeafModelKind, LeafValue, LinearFeatureScaler, LinearLeaf, MAX_PL_SLOPE_REGRESSORS, NodeSlice,
-    PartitionResult, SplitCandidate, TrainParams, TrainingDataset, leaf_effective_gradient,
+    BinnedMatrix, DatasetMatrix, EraSplitConfig, FactorExposureMatrix, FeatureTile, GradientPair,
+    HistogramBundle, LeafModelKind, LeafValue, LinearFeatureScaler, LinearLeaf,
+    MAX_PL_SLOPE_REGRESSORS, NodeSlice, NodeStats, PartitionResult, SplitCandidate, TrainParams,
+    TrainingDataset, leaf_effective_gradient, leaf_gain_term,
 };
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -21,8 +22,8 @@ use crate::error::{EngineError, EngineResult};
 use crate::morph_state::MorphTreeContext;
 use crate::round::apply_partition_leaf_updates;
 use crate::split_options::{
-    CategoricalFeatureInfo, FactorSplitContext, LinearContext, PreparedLinearSplit,
-    SplitSelectionOptions, feature_weighted_gain,
+    CategoricalFeatureInfo, EraSplitContext, FactorSplitContext, LinearContext,
+    PreparedLinearSplit, SplitNoise, SplitSelectionOptions, feature_weighted_gain,
 };
 use crate::trainer::interaction::InteractionConstraintIndex;
 use crate::trainer::monotone::{
@@ -108,6 +109,13 @@ impl LevelNodeOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EraTreeContext<'a> {
+    pub(crate) era_buckets: &'a [u8],
+    pub(crate) num_buckets: usize,
+    pub(crate) config: EraSplitConfig,
+}
+
 struct LevelProposalContext<'a, B> {
     backend: &'a B,
     binned_matrix: &'a BinnedMatrix,
@@ -121,6 +129,7 @@ struct LevelProposalContext<'a, B> {
     feature_weights: &'a [f32],
     categorical_features: &'a [CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'a>>,
+    era: Option<EraTreeContext<'a>>,
     raw_feature_values: &'a [f32],
     feature_scaler: &'a LinearFeatureScaler,
     factor_exposures: Option<&'a FactorExposureMatrix>,
@@ -245,6 +254,12 @@ pub(crate) fn encode_bins_from_encoded_values(
 /// variant based on whether a [`MorphTreeContext`] is supplied. Centralizes
 /// the choice so all call sites in `build_tree_level_wise` /
 /// `build_tree_leaf_wise` stay consistent.
+/// The split-score noise `controls` ask for, if any.
+fn split_noise(controls: &IterationControls) -> Option<SplitNoise> {
+    SplitNoise::new(controls.split_noise_strength, controls.split_noise_seed)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn find_best_split_dispatch<B: BackendOps>(
     backend: &B,
     histograms: &HistogramBundle,
@@ -253,6 +268,7 @@ pub(crate) fn find_best_split_dispatch<B: BackendOps>(
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<&MorphTreeContext<'_>>,
     factor_context: Option<&crate::split_options::FactorSplitContext<'_>>,
+    noise: Option<SplitNoise>,
 ) -> EngineResult<Option<SplitCandidate>> {
     if let Some(m) = morph {
         let ctx = m
@@ -267,12 +283,13 @@ pub(crate) fn find_best_split_dispatch<B: BackendOps>(
             factor_context,
         )
     } else {
-        backend.best_split_with_factor_context(
+        backend.best_split_with_noise(
             histograms,
             options,
             feature_weights,
             categorical_features,
             factor_context,
+            noise,
         )
     }
 }
@@ -309,13 +326,43 @@ fn select_node_split<B: BackendOps>(
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<&MorphTreeContext<'_>>,
+    era_context: Option<EraTreeContext<'_>>,
+    min_split_gain: f32,
     factor_context: Option<&FactorSplitContext<'_>>,
     raw_feature_values: &[f32],
     feature_scaler: &LinearFeatureScaler,
     parent_leaf_value: f32,
     parent_linear_leaf: Option<&LinearLeaf>,
     max_abs_leaf_value: f32,
+    noise: Option<SplitNoise>,
 ) -> EngineResult<Option<SelectedNodeSplit>> {
+    if let Some(era) = era_context {
+        let ctx = EraSplitContext {
+            binned_matrix,
+            gradients,
+            row_indices: &node.row_indices,
+            era_buckets: era.era_buckets,
+            num_buckets: era.num_buckets,
+            config: era.config,
+            min_split_gain,
+            monotone_constraints: &params.monotone_constraints,
+        };
+        return backend
+            .best_split_era(
+                histograms,
+                options,
+                feature_weights,
+                categorical_features,
+                &ctx,
+                noise,
+            )
+            .map(|split| {
+                split.map(|split| SelectedNodeSplit {
+                    split,
+                    prepared_linear_leaf_pair: None,
+                })
+            });
+    }
     let legacy_path = params.leaf_model != LeafModelKind::Linear
         || params.pl_split_candidates == 0
         || raw_feature_values.is_empty()
@@ -330,6 +377,7 @@ fn select_node_split<B: BackendOps>(
             categorical_features,
             morph,
             factor_context,
+            noise,
         )
         .map(|split| {
             split.map(|split| SelectedNodeSplit {
@@ -506,12 +554,15 @@ fn propose_level_node<B: BackendOps>(
         context.feature_weights,
         context.categorical_features,
         context.morph.as_ref(),
+        context.era,
+        context.controls.min_split_gain,
         factor_context.as_ref(),
         context.raw_feature_values,
         context.feature_scaler,
         parent_leaf_value,
         parent_linear_leaf.as_ref(),
         context.controls.max_abs_leaf_value,
+        split_noise(context.controls),
     )?
     else {
         return Ok(LevelNodeOutcome::no_split(local_node_id));
@@ -542,6 +593,18 @@ fn propose_level_node<B: BackendOps>(
         return Ok(LevelNodeOutcome::rejected(
             local_node_id,
             IterationStopReason::LeafRowsBelowThreshold,
+        ));
+    }
+    if !quantized_split_keeps_float_gain(
+        context.params,
+        &context.split_options,
+        context.controls,
+        &left_stats,
+        &right_stats,
+    ) {
+        return Ok(LevelNodeOutcome::rejected(
+            local_node_id,
+            IterationStopReason::GainBelowThreshold,
         ));
     }
     if left_stats.hess_sum <= 0.0 || right_stats.hess_sum <= 0.0 {
@@ -867,6 +930,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'_>>,
+    era: Option<EraTreeContext<'_>>,
     raw_feature_values: &[f32],
     factor_exposures: Option<&FactorExposureMatrix>,
     colsample_bynode: Option<ColsampleBynode>,
@@ -954,6 +1018,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
             feature_weights,
             categorical_features,
             morph,
+            era,
             raw_feature_values,
             feature_scaler: &feature_scaler,
             factor_exposures,
@@ -1159,6 +1224,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'_>>,
+    era: Option<EraTreeContext<'_>>,
     raw_feature_values: &[f32],
     factor_exposures: Option<&FactorExposureMatrix>,
     colsample_bynode: Option<ColsampleBynode>,
@@ -1220,12 +1286,15 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         feature_weights,
         categorical_features,
         morph.as_ref(),
+        era,
+        controls.min_split_gain,
         root_factor_context.as_ref(),
         raw_feature_values,
         &feature_scaler,
         0.0,
         None,
         controls.max_abs_leaf_value,
+        split_noise(controls),
     )?;
 
     let Some(SelectedNodeSplit {
@@ -1304,6 +1373,16 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
             || partition.right_row_indices.len() < controls.min_rows_per_leaf
         {
             last_rejection = IterationStopReason::LeafRowsBelowThreshold;
+            continue;
+        }
+        if !quantized_split_keeps_float_gain(
+            params,
+            &split_options,
+            controls,
+            &left_stats,
+            &right_stats,
+        ) {
+            last_rejection = IterationStopReason::GainBelowThreshold;
             continue;
         }
 
@@ -1681,12 +1760,15 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 feature_weights,
                 categorical_features,
                 morph.as_ref(),
+                era,
+                controls.min_split_gain,
                 smaller_factor_context.as_ref(),
                 raw_feature_values,
                 &feature_scaler,
                 smaller_parent_val,
                 smaller_parent_ll.as_ref(),
                 controls.max_abs_leaf_value,
+                split_noise(controls),
             )? && child_split.gain.is_finite()
                 && child_split.gain > controls.min_split_gain
             {
@@ -1736,12 +1818,15 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 feature_weights,
                 categorical_features,
                 morph.as_ref(),
+                era,
+                controls.min_split_gain,
                 larger_factor_context.as_ref(),
                 raw_feature_values,
                 &feature_scaler,
                 larger_parent_val,
                 larger_parent_ll.as_ref(),
                 controls.max_abs_leaf_value,
+                split_noise(controls),
             )? && child_split.gain.is_finite()
                 && child_split.gain > controls.min_split_gain
             {
@@ -1847,6 +1932,12 @@ pub(crate) fn validate_iteration_controls(controls: IterationControls) -> Engine
             "row_subsample must be in (0.0, 1.0]".to_string(),
         ));
     }
+    if !controls.split_noise_strength.is_finite() || controls.split_noise_strength < 0.0 {
+        return Err(EngineError::InvalidConfig(format!(
+            "split_noise_strength must be finite and >= 0, got {}",
+            controls.split_noise_strength
+        )));
+    }
     if !(0.0..=1.0).contains(&controls.col_subsample) || controls.col_subsample == 0.0 {
         return Err(EngineError::InvalidConfig(
             "col_subsample must be in (0.0, 1.0]".to_string(),
@@ -1866,6 +1957,40 @@ pub(crate) fn validate_iteration_controls(controls: IterationControls) -> Engine
         ));
     }
     Ok(())
+}
+
+/// Under quantized gradients a split is chosen on rounded gradients, whose
+/// noise gives converged nodes (true gain at or below zero) a spurious
+/// positive gain. Re-scoring the chosen split on the float child sums keeps
+/// those nodes leaves, as the float trainer would: trees stay the size they
+/// would be without quantization. Always true when quantization is off.
+fn quantized_split_keeps_float_gain(
+    params: &TrainParams,
+    options: &SplitSelectionOptions,
+    controls: &IterationControls,
+    left: &NodeStats,
+    right: &NodeStats,
+) -> bool {
+    if params.quantized_grad_bits.is_none() {
+        return true;
+    }
+    let term = |grad: f32, hess: f32| {
+        2.0 * leaf_gain_term(
+            grad,
+            hess,
+            0.0,
+            0,
+            options.l1_alpha,
+            options.l2_lambda,
+            None,
+        )
+    };
+    let gain = term(left.grad_sum, left.hess_sum) + term(right.grad_sum, right.hess_sum)
+        - term(
+            left.grad_sum + right.grad_sum,
+            left.hess_sum + right.hess_sum,
+        );
+    gain.is_finite() && gain > controls.min_split_gain
 }
 
 #[cfg(test)]
@@ -2034,11 +2159,14 @@ mod linear_leaf_path_tests {
             &[],
             None,
             None,
+            0.0,
+            None,
             &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             &LinearFeatureScaler::identity(3),
             0.0,
             None,
             f32::INFINITY,
+            None,
         )
         .expect("selector succeeds")
         .expect("selector returns a split")

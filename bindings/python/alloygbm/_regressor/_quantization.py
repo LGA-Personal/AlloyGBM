@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import heapq
 import math
+import warnings
 import struct
 from collections.abc import Sequence
 
@@ -19,6 +20,30 @@ from ._base import (
 # Largest finite f32. Older Pythons pack larger doubles to inf instead of
 # raising, so the f32 rounding step checks the range explicitly.
 _F32_MAX = 3.4028234663852886e38
+
+
+def _categorical_placeholder(value: object) -> float:
+    """Numeric stand-in for a categorical cell in the row matrix.
+
+    The bridge rebins categorical columns from their string values, so this
+    number never decides the categorical column's own splits. It still crosses
+    into Rust as f32, so a label that parses as a finite Python float but
+    overflows f32 (``"7e46"``, ``"3E44"``) must map to 0.0 like NaN and
+    ``"inf"`` labels do; otherwise the native side rejects the row as infinite.
+
+    In-range values are kept as they were on purpose: the native side scans
+    every column, placeholders included, when it decides whether the matrix is
+    already pre-binned, so changing them could change how the other columns
+    are binned. The cut-off is ``f32::MAX`` itself, slightly stricter than the
+    half-ULP rounding band above it, matching ``_midpoint_cut``.
+    """
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(numeric) or abs(numeric) > _F32_MAX:
+        return 0.0
+    return numeric
 
 
 class _QuantizationMixin:
@@ -36,16 +61,79 @@ class _QuantizationMixin:
     def predict_from_artifact(
         artifact_bytes: bytes | bytearray | memoryview, X: object
     ) -> list[float]:
-        """Run predictor-backed inference from serialized model artifact bytes."""
+        """Predict from serialized artifact bytes, without the estimator.
+
+        ``artifact_bytes`` should come from :attr:`artifact_bytes` or
+        :meth:`save_artifact`. Since 1.1.0 those bytes record how raw feature
+        values map to the trees' bins, so ``X`` holds the same raw feature
+        values you would pass to :meth:`predict`, and the result matches
+        :meth:`predict` for single-output models. Classifiers return the
+        positive-class probability.
+
+        Models whose encodings live only in the estimator raise
+        ``ValueError``: categorical features, multiclass classifiers, and the
+        ``"rank"`` binning strategy. Use :meth:`load_model` or pickle for them.
+
+        Artifacts exported before 1.1.0 carry no binning record. For those,
+        ``X`` is read as bin indices, as before, and a ``UserWarning`` is
+        issued.
+        """
         if not isinstance(artifact_bytes, (bytes, bytearray, memoryview)):
             raise TypeError("artifact_bytes must be bytes-like")
+        payload = bytes(artifact_bytes)
+        try:
+            binning_strategy = _base._load_native_artifact_feature_binning_strategy()
+            predict_raw_dense = _base._load_native_predictor_predict_raw_dense()
+        except RuntimeError:
+            binning_strategy = None
+            predict_raw_dense = None
+        strategy = None
+        readable = False
+        if binning_strategy is not None:
+            try:
+                strategy = binning_strategy(payload)
+                readable = True
+            except RuntimeError:
+                # Unreadable artifact bytes: the legacy path below reports
+                # the error. A present but unreadable feature binning section
+                # raises ValueError instead, which propagates, so it never
+                # falls back to reading raw values as bin indices.
+                strategy = None
+        if strategy is not None:
+            try:
+                dense_payload = GBMRegressor._native_matrix_flat_payload(X)
+                if dense_payload is None:
+                    rows = GBMRegressor._validate_rows(X)
+                    dense_payload = (
+                        [value for row in rows for value in row],
+                        len(rows),
+                        len(rows[0]),
+                    )
+            except (TypeError, ValueError):
+                # Non-numeric input usually means categorical columns. An
+                # empty call reports the artifact's own reason (for example
+                # "this model has categorical features") ahead of the
+                # conversion error.
+                predict_raw_dense(payload, [], 0, 0)
+                raise
+            flat_values, row_count, feature_count = dense_payload
+            return list(predict_raw_dense(payload, flat_values, row_count, feature_count))
+        if readable:
+            warnings.warn(
+                "these artifact bytes were exported before AlloyGBM 1.1.0 and don't "
+                "record the feature binning, so X is read as bin indices rather than "
+                "raw feature values. Re-export with model.artifact_bytes or "
+                "model.save_artifact() to predict on raw values.",
+                UserWarning,
+                stacklevel=2,
+            )
         dense_payload = GBMRegressor._native_matrix_flat_payload(X)
         if dense_payload is not None:
             flat_values, row_count, feature_count = dense_payload
             predictor_predict_batch_dense = _base._load_native_predictor_predict_batch_dense()
             return list(
                 predictor_predict_batch_dense(
-                    bytes(artifact_bytes),
+                    payload,
                     flat_values,
                     row_count=row_count,
                     feature_count=feature_count,
@@ -53,7 +141,7 @@ class _QuantizationMixin:
             )
         rows = GBMRegressor._validate_rows(X)
         predictor_predict_batch = _base._load_native_predictor_predict_batch()
-        return list(predictor_predict_batch(bytes(artifact_bytes), rows))
+        return list(predictor_predict_batch(payload, rows))
 
     @staticmethod
     def _validate_rows(
@@ -88,11 +176,7 @@ class _QuantizationMixin:
                     # Placeholder only: the bridge rebins categorical columns
                     # from their string values, so a NaN or "inf" category
                     # must not fail validation or disable pre-binned input.
-                    try:
-                        numeric = float(value)
-                    except (TypeError, ValueError):
-                        numeric = 0.0
-                    row_values.append(numeric if math.isfinite(numeric) else 0.0)
+                    row_values.append(_categorical_placeholder(value))
                 else:
                     row_values.append(float(value))
             if expected_width is None:
@@ -295,7 +379,11 @@ class _QuantizationMixin:
 
     @staticmethod
     def _derive_dense_feature_quantile_cuts(
-        flat_values: Sequence[float], row_count: int, feature_count: int, max_bins: int
+        flat_values: Sequence[float],
+        row_count: int,
+        feature_count: int,
+        max_bins: int,
+        tail_bin_fraction: float = 0.0,
     ) -> list[list[float]]:
         # One slot of `max_bins` belongs to the missing-value sentinel, so
         # quantile selection may only address `max_bins - 1` data bins. This
@@ -306,7 +394,9 @@ class _QuantizationMixin:
         )
         if sorted_feature_values is not None:
             return GBMRegressor._feature_quantile_cuts_from_sorted_values(
-                sorted_feature_values, data_bin_count
+                sorted_feature_values,
+                data_bin_count,
+                tail_bin_fraction=tail_bin_fraction,
             )
 
         feature_cuts: list[list[float]] = []
@@ -318,25 +408,33 @@ class _QuantizationMixin:
             values.sort()
             feature_cuts.append(
                 GBMRegressor._single_feature_quantile_cuts_from_sorted_values(
-                    values, data_bin_count
+                    values,
+                    data_bin_count,
+                    tail_bin_fraction=tail_bin_fraction,
                 )
             )
         return feature_cuts
 
     @staticmethod
     def _feature_quantile_cuts_from_sorted_values(
-        sorted_feature_values: Sequence[Sequence[float]], data_bin_count: int
+        sorted_feature_values: Sequence[Sequence[float]],
+        data_bin_count: int,
+        tail_bin_fraction: float = 0.0,
     ) -> list[list[float]]:
         return [
             GBMRegressor._single_feature_quantile_cuts_from_sorted_values(
-                values, data_bin_count
+                values,
+                data_bin_count,
+                tail_bin_fraction=tail_bin_fraction,
             )
             for values in sorted_feature_values
         ]
 
     @staticmethod
     def _single_feature_quantile_cuts_from_sorted_values(
-        values: Sequence[float], data_bin_count: int
+        values: Sequence[float],
+        data_bin_count: int,
+        tail_bin_fraction: float = 0.0,
     ) -> list[float]:
         if _base._equal_frequency_bins_enabled_from_env():
             return GBMRegressor._single_feature_equal_frequency_cuts_from_sorted_values(
@@ -347,7 +445,9 @@ class _QuantizationMixin:
                 values, data_bin_count
             )
         return GBMRegressor._single_feature_greedy_cuts_from_sorted_values(
-            values, data_bin_count
+            values,
+            data_bin_count,
+            tail_bin_fraction=tail_bin_fraction,
         )
 
     @staticmethod
@@ -364,19 +464,11 @@ class _QuantizationMixin:
         return upper
 
     @staticmethod
-    def _single_feature_greedy_cuts_from_sorted_values(
-        values: Sequence[float], data_bin_count: int
+    def _single_feature_greedy_cuts_from_distinct_values(
+        distinct: Sequence[float],
+        counts: Sequence[float],
+        data_bin_count: int,
     ) -> list[float]:
-        # Mirrors `greedy_cuts_from_sorted_values` in quantization.rs
-        # (LightGBM's GreedyFindBin with min_data_in_bin = 1).
-        distinct: list[float] = []
-        counts: list[float] = []
-        for value in values:
-            if distinct and distinct[-1] == value:
-                counts[-1] += 1.0
-            else:
-                distinct.append(value)
-                counts.append(1.0)
         distinct_count = len(distinct)
         if distinct_count <= 1 or data_bin_count <= 1:
             return []
@@ -419,6 +511,152 @@ class _QuantizationMixin:
                     rest_bin_count -= 1
                     mean_bin_size = max(rest_sample_count, 0.0) / max(rest_bin_count, 1)
         return cuts
+
+    @staticmethod
+    def _single_feature_greedy_cuts_from_sorted_values(
+        values: Sequence[float],
+        data_bin_count: int,
+        tail_bin_fraction: float = 0.0,
+    ) -> list[float]:
+        # Mirrors `greedy_cuts_from_sorted_values_with_tail` in quantization.rs
+        # (LightGBM's GreedyFindBin with min_data_in_bin = 1 and optional
+        # Falcata tail-aware refinement).
+        distinct: list[float] = []
+        counts: list[float] = []
+        for value in values:
+            if distinct and distinct[-1] == value:
+                counts[-1] += 1.0
+            else:
+                distinct.append(value)
+                counts.append(1.0)
+        distinct_count = len(distinct)
+        if distinct_count <= 1 or data_bin_count <= 1:
+            return []
+        midpoint_cut = GBMRegressor._midpoint_cut
+        if distinct_count <= data_bin_count:
+            return [
+                midpoint_cut(distinct[index], distinct[index + 1])
+                for index in range(distinct_count - 1)
+            ]
+
+        tail_frac = float(tail_bin_fraction)
+        if abs(tail_frac) <= _F32_MAX:
+            tail_frac = struct.unpack("f", struct.pack("f", tail_frac))[0]
+        if tail_frac > 0.0 and data_bin_count >= 16 and len(values) >= 100:
+            total = sum(counts)
+            if total > 0.0:
+                per_side_frac = tail_frac * 0.5
+                tail_bins = int(
+                    min(
+                        max(math.floor(float(data_bin_count) * per_side_frac), 1.0),
+                        float(data_bin_count // 4),
+                    )
+                )
+                tail_mass = total * 0.02
+
+                lo_end = 0
+                lo_cnt = 0.0
+                while lo_end < distinct_count - 1 and lo_cnt < tail_mass:
+                    lo_cnt += counts[lo_end]
+                    lo_end += 1
+
+                hi_start = distinct_count
+                hi_cnt = 0.0
+                while hi_start > 1 and hi_cnt < tail_mass:
+                    hi_start -= 1
+                    hi_cnt += counts[hi_start]
+
+                use_lo = lo_end >= 2 and lo_end < distinct_count and lo_cnt > 0.0
+                use_hi = (
+                    hi_start >= 1
+                    and (distinct_count - hi_start) >= 2
+                    and hi_cnt > 0.0
+                )
+                tails_overlap = use_lo and use_hi and lo_end >= hi_start
+                if (use_lo or use_hi) and not tails_overlap:
+                    mid_start = lo_end if use_lo else 0
+                    mid_end = hi_start if use_hi else distinct_count
+                    if mid_end > mid_start:
+                        lo_budget = min(tail_bins, lo_end) if use_lo else 0
+                        hi_budget = (
+                            min(tail_bins, distinct_count - hi_start)
+                            if use_hi
+                            else 0
+                        )
+                        mid_budget = max(data_bin_count - (lo_budget + hi_budget), 0)
+                        mid_distinct = mid_end - mid_start
+                        if mid_distinct < mid_budget:
+                            surplus = mid_budget - mid_distinct
+                            mid_budget = mid_distinct
+                            lo_cap = max(lo_end - lo_budget, 0) if use_lo else 0
+                            hi_cap = (
+                                max((distinct_count - hi_start) - hi_budget, 0)
+                                if use_hi
+                                else 0
+                            )
+                            if use_lo and use_hi:
+                                half = surplus // 2
+                                rem = surplus % 2
+                                if hi_cap > lo_cap:
+                                    lo_want, hi_want = half, half + rem
+                                else:
+                                    lo_want, hi_want = half + rem, half
+                                add_lo = min(lo_want, lo_cap)
+                                add_hi = min(hi_want, hi_cap)
+                                lo_budget += add_lo
+                                hi_budget += add_hi
+                                surplus -= add_lo + add_hi
+                                if surplus > 0:
+                                    extra_lo = min(surplus, lo_cap - add_lo)
+                                    lo_budget += extra_lo
+                                    surplus -= extra_lo
+                                if surplus > 0:
+                                    extra_hi = min(surplus, hi_cap - add_hi)
+                                    hi_budget += extra_hi
+                            elif use_lo:
+                                lo_budget += min(surplus, lo_cap)
+                            else:
+                                hi_budget += min(surplus, hi_cap)
+                        mid_cnt = sum(counts[mid_start:mid_end])
+                        if mid_budget >= 1 and mid_cnt > 0.0:
+                            cuts: list[float] = []
+
+                            def push_cut(val: float) -> None:
+                                if not cuts or cuts[-1] < val:
+                                    cuts.append(val)
+
+                            from_distinct = (
+                                GBMRegressor._single_feature_greedy_cuts_from_distinct_values
+                            )
+                            if use_lo:
+                                for cut in from_distinct(
+                                    distinct[:lo_end], counts[:lo_end], lo_budget
+                                ):
+                                    push_cut(cut)
+                                push_cut(
+                                    midpoint_cut(distinct[lo_end - 1], distinct[lo_end])
+                                )
+                            for cut in from_distinct(
+                                distinct[mid_start:mid_end],
+                                counts[mid_start:mid_end],
+                                mid_budget,
+                            ):
+                                push_cut(cut)
+                            if use_hi:
+                                push_cut(
+                                    midpoint_cut(
+                                        distinct[hi_start - 1], distinct[hi_start]
+                                    )
+                                )
+                                for cut in from_distinct(
+                                    distinct[hi_start:], counts[hi_start:], hi_budget
+                                ):
+                                    push_cut(cut)
+                            return cuts
+
+        return GBMRegressor._single_feature_greedy_cuts_from_distinct_values(
+            distinct, counts, data_bin_count
+        )
 
     @staticmethod
     def _single_feature_greedy_log_sum_cuts_from_sorted_values(
@@ -894,6 +1132,7 @@ class _QuantizationMixin:
     def _derive_continuous_feature_quantile_cuts(
         rows: Sequence[Sequence[float]],
         max_bins: int,
+        tail_bin_fraction: float = 0.0,
     ) -> list[list[float]]:
         feature_count = len(rows[0])
         columns: list[list[float]] = [[] for _ in range(feature_count)]
@@ -905,7 +1144,9 @@ class _QuantizationMixin:
         data_bin_count = max(max_bins - 1, 0)
         return [
             GBMRegressor._single_feature_quantile_cuts_from_sorted_values(
-                sorted(column), data_bin_count
+                sorted(column),
+                data_bin_count,
+                tail_bin_fraction=tail_bin_fraction,
             )
             for column in columns
         ]
@@ -931,6 +1172,32 @@ class _QuantizationMixin:
                 quantized_row.append(float(clamped))
             quantized.append(quantized_row)
         return quantized
+
+    def _quantize_dense_values_for_prediction(
+        self, flat_values: list[float], row_count: int, feature_count: int
+    ) -> list[float]:
+        """Quantize a flat row-major payload exactly as ``predict`` does."""
+        max_bins = self.continuous_binning_max_bins
+        if self.continuous_binning_strategy == "linear":
+            mins, maxs = self._require_continuous_feature_bounds()
+            rank_flags = self._continuous_feature_linear_rank_flags
+            if rank_flags is not None and any(rank_flags):
+                return self._quantize_dense_values_linear_with_selective_rank(
+                    flat_values, row_count, feature_count, mins, maxs, rank_flags,
+                    self._require_continuous_feature_sorted_values(), max_bins=max_bins,
+                )
+            return self._quantize_dense_values_linear(
+                flat_values, row_count, feature_count, mins, maxs, max_bins=max_bins
+            )
+        if self.continuous_binning_strategy == "rank":
+            return self._quantize_dense_values_rank(
+                flat_values, row_count, feature_count,
+                self._require_continuous_feature_sorted_values(), max_bins=max_bins,
+            )
+        return self._quantize_dense_values_quantile(
+            flat_values, row_count, feature_count,
+            self._require_continuous_feature_quantile_cuts(), max_bins=max_bins,
+        )
 
     def _quantize_rows_for_prediction(
         self, rows: Sequence[Sequence[float]]

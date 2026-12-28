@@ -29,9 +29,10 @@ _MIN_CONTINUOUS_QUANTIZED_BINS = 3
 _VALID_CONTINUOUS_BINNING_STRATEGIES = {"linear", "rank", "quantile"}
 # Per-round boosting strategies.  "standard" is the default v0.7.5
 # behaviour, "goss" (v0.8.0+) is LightGBM-style gradient-based one-side
-# sampling, "dart" (v0.9.0+) is Dropouts-meet-MART.  See
-# crates/core/src/lib.rs::BoostingMode.
-_VALID_BOOSTING_MODES = {"standard", "goss", "dart"}
+# sampling, "dart" (v0.9.0+) is Dropouts-meet-MART, "mvs" is Minimal
+# Variance Sampling (Ibragimov & Gusev, NeurIPS 2019).  See
+# crates/core/src/config.rs::BoostingMode.
+_VALID_BOOSTING_MODES = {"standard", "goss", "dart", "mvs"}
 _LINEAR_TAIL_RANK_ENV_VAR = "ALLOYGBM_EXPERIMENT_LINEAR_TAIL_RANK"
 _LINEAR_TAIL_CORE_SPAN_RATIO_ENV_VAR = "ALLOYGBM_EXPERIMENT_LINEAR_TAIL_CORE_SPAN_RATIO"
 _DEFAULT_LINEAR_TAIL_CORE_SPAN_RATIO_THRESHOLD = 0.10
@@ -61,6 +62,36 @@ def _load_native_predictor_predict_batch_dense():
             "native dense predictor binding is unavailable; build/install the alloygbm extension module"
         ) from exc
     return predictor_predict_batch_dense
+
+
+def _load_native_predictor_predict_raw_dense():
+    try:
+        from alloygbm._alloygbm import predictor_predict_raw_dense
+    except Exception as exc:  # pragma: no cover - exercised via contract tests.
+        raise RuntimeError(
+            "native raw-artifact predictor binding is unavailable; build/install the alloygbm extension module"
+        ) from exc
+    return predictor_predict_raw_dense
+
+
+def _load_native_artifact_feature_binning_strategy():
+    try:
+        from alloygbm._alloygbm import artifact_feature_binning_strategy
+    except Exception as exc:  # pragma: no cover - exercised via contract tests.
+        raise RuntimeError(
+            "native artifact inspection binding is unavailable; build/install the alloygbm extension module"
+        ) from exc
+    return artifact_feature_binning_strategy
+
+
+def _load_native_artifact_with_feature_binning():
+    try:
+        from alloygbm._alloygbm import artifact_with_feature_binning
+    except Exception as exc:  # pragma: no cover - exercised via contract tests.
+        raise RuntimeError(
+            "native artifact export binding is unavailable; build/install the alloygbm extension module"
+        ) from exc
+    return artifact_with_feature_binning
 
 
 def _load_native_predictor_predict_batch_canonical():
@@ -402,6 +433,7 @@ def _diagnostics_to_dicts(diagnostics):
             "neutralization_effectiveness": _opt(d.neutralization_effectiveness),
             "n_active_rows": int(d.n_active_rows),
             "n_active_features": int(d.n_active_features),
+            "grn_lambda": _opt(getattr(d, "grn_lambda", None)),
         }
         for d in diagnostics
     ]

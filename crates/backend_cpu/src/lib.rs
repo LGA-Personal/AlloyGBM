@@ -5,7 +5,7 @@ use alloygbm_core::{
 };
 use alloygbm_engine::{
     CategoricalFeatureInfo, EngineError, EngineResult, FactorSplitContext, MorphContext,
-    SplitSelectionOptions,
+    SplitNoise, SplitSelectionOptions,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod arena;
 mod backend_ops;
+mod era_split;
 mod factor_split;
 mod morph;
 pub use morph::{MorphGainInputs, SplitSideStats, compute_morph_gain};
@@ -24,6 +25,8 @@ mod pl_histogram;
 pub use pl_histogram::build_linear_histograms_cpu;
 
 mod pl;
+
+mod quantized_hist;
 
 mod split_helpers;
 mod split_scan;
@@ -871,11 +874,30 @@ impl CpuBackend {
         }
         node.validate_bounds(binned_matrix.row_count)?;
 
-        let bin_count = binned_matrix.max_bin as usize + 1;
         // Gathered once per node and shared by every tile, so the cost is paid
         // once instead of once per feature.
         let node_gradients = Self::gather_node_gradients(gradients, &node.row_indices);
-        let node_gradients = node_gradients.as_slice();
+        Self::build_histograms_from_node_gradients(
+            binned_matrix,
+            &node_gradients,
+            node,
+            feature_tiles,
+            parallel_tiles,
+            include_grad_sq,
+        )
+    }
+
+    /// [`Self::build_histograms_internal`] after the gather:
+    /// `node_gradients[i]` is the gradient for `node.row_indices[i]`.
+    pub(crate) fn build_histograms_from_node_gradients(
+        binned_matrix: &BinnedMatrix,
+        node_gradients: &[GradientPair],
+        node: &NodeSlice,
+        feature_tiles: &[FeatureTile],
+        parallel_tiles: bool,
+        include_grad_sq: bool,
+    ) -> EngineResult<HistogramBundle> {
+        let bin_count = binned_matrix.max_bin as usize + 1;
         // Node totals let the kernel skip each sparse feature's dominant bin
         // and fill it in afterwards; only computed when some feature has one.
         let sparse_node = binned_matrix
@@ -893,19 +915,7 @@ impl CpuBackend {
                 }
             });
         let sparse_node = sparse_node.as_ref();
-        // Every tile lands in one bundle sized for the whole node up front,
-        // so appending tiles never reallocates or copies earlier tiles.
-        let total_bins = match binned_matrix.compact_histogram_layout() {
-            Some(layout) if binned_matrix.feature_bundle_map().is_none() => feature_tiles
-                .iter()
-                .flat_map(|tile| tile.start_feature as usize..tile.end_feature as usize)
-                .map(|feature| usize::from(layout.data_bins[feature]) + 1)
-                .sum(),
-            _ => feature_tiles
-                .iter()
-                .map(|tile| (tile.end_feature - tile.start_feature) as usize * bin_count)
-                .sum::<usize>(),
-        };
+        let total_bins = Self::node_bundle_bins(binned_matrix, feature_tiles, bin_count);
         if parallel_tiles {
             let mut per_tile_histograms = feature_tiles
                 .par_iter()
@@ -959,6 +969,27 @@ impl CpuBackend {
             )?;
         }
         Ok(histograms.expect("feature tiles are non-empty"))
+    }
+
+    /// Bins in a node's whole bundle. Every tile lands in one bundle sized
+    /// for the whole node up front, so appending tiles never reallocates or
+    /// copies earlier tiles.
+    pub(crate) fn node_bundle_bins(
+        binned_matrix: &BinnedMatrix,
+        feature_tiles: &[FeatureTile],
+        bin_count: usize,
+    ) -> usize {
+        match binned_matrix.compact_histogram_layout() {
+            Some(layout) if binned_matrix.feature_bundle_map().is_none() => feature_tiles
+                .iter()
+                .flat_map(|tile| tile.start_feature as usize..tile.end_feature as usize)
+                .map(|feature| usize::from(layout.data_bins[feature]) + 1)
+                .sum(),
+            _ => feature_tiles
+                .iter()
+                .map(|tile| (tile.end_feature - tile.start_feature) as usize * bin_count)
+                .sum::<usize>(),
+        }
     }
 
     /// `node_gradients[i]` is the gradient for `node.row_indices[i]` -- see
@@ -2205,6 +2236,7 @@ impl CpuBackend {
         feature_weights: &[f32],
         categorical_features: &[CategoricalFeatureInfo],
         factor_context: Option<&FactorSplitContext<'_>>,
+        noise: Option<SplitNoise>,
     ) -> Option<SplitCandidate> {
         let find_best = |fh: HistogramFeatureView<'_>| -> Option<SplitCandidate> {
             let fi = fh.feature_index() as usize;
@@ -2235,6 +2267,24 @@ impl CpuBackend {
         //
         // Parallelism for this phase comes from the level's node-level
         // `par_iter` and, for histogram construction, from feature tiles.
+        if let Some(noise) = noise {
+            // Same candidates, compared on their noisy weighted gains. The
+            // strict `>` keeps the first feature on ties, like the reduce
+            // below.
+            let mut best: Option<(f32, SplitCandidate)> = None;
+            for candidate in histograms
+                .features()
+                .filter_map(find_best)
+                .filter(|candidate| feature_weight_allows_split(candidate, feature_weights))
+            {
+                let noisy = apply_feature_weight(&candidate, feature_weights)
+                    * noise.gain_multiplier(histograms.node_id, candidate.feature_index);
+                if best.as_ref().is_none_or(|(gain, _)| noisy > *gain) {
+                    best = Some((noisy, candidate));
+                }
+            }
+            return best.map(|(_, candidate)| candidate);
+        }
         {
             histograms
                 .features()

@@ -18,7 +18,7 @@ jobs:
     name: Rust coverage (cargo-llvm-cov)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -39,7 +39,7 @@ jobs:
             --lcov --output-path lcov-rust.info
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v6
+        uses: codecov/codecov-action@v7
         with:
           files: lcov-rust.info
           flags: rust
@@ -53,10 +53,10 @@ jobs:
     name: Python coverage (pytest-cov)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -78,7 +78,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip "maturin>=1.7,<2.0"
           python -m pip install pytest pytest-subtests pytest-cov coverage \
-            numpy scikit-learn pandas
+            numpy scikit-learn pandas optuna
 
       # `maturin develop` requires an active virtualenv that the
       # GitHub-hosted runner doesn't provide.  Build a wheel and
@@ -100,7 +100,7 @@ jobs:
             --cov-report=term-missing
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v6
+        uses: codecov/codecov-action@v7
         with:
           files: coverage-python.xml
           flags: python
