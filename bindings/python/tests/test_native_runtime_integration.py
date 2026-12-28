@@ -8,8 +8,11 @@ import re
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
+
+import numpy as np
 
 FIXTURE_ARTIFACT_HEX = (
     "4147424d010000000200000047000000010000007f00000000000000d000000000000000"
@@ -156,6 +159,12 @@ class NativeRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(info.name, "alloygbm")
         self.assertRegex(info.version, re.compile(r"^\d+\.\d+\.\d+"))
 
+    def test_native_extension_exposes_build_provenance(self) -> None:
+        commit, dirty = self.alloygbm._alloygbm._build_provenance()
+
+        self.assertRegex(commit, r"^[0-9a-f]{40}$")
+        self.assertIs(type(dirty), bool)
+
     def test_runtime_import_exposes_metric_helpers(self) -> None:
         self.assertTrue(callable(self.alloygbm.rmse))
         self.assertTrue(callable(self.alloygbm.mae))
@@ -198,6 +207,25 @@ class NativeRuntimeIntegrationTests(unittest.TestCase):
             ),
             2,
         )
+
+    def test_predict_returns_numpy_array_when_native_path_available(self) -> None:
+        x = np.asarray(
+            [[0.0], [1.0], [2.0], [3.0], [4.0], [5.0], [6.0], [7.0]],
+            dtype=np.float32,
+        )
+        y = np.asarray([-3.0, -2.0, -1.0, 0.0, 0.0, 1.0, 2.0, 3.0], dtype=np.float32)
+        model = self.alloygbm.GBMRegressor(
+            n_estimators=3,
+            deterministic=True,
+            seed=11,
+        )
+        model.fit(x, y)
+
+        pred = model.predict(x)
+
+        self.assertIsInstance(pred, np.ndarray)
+        self.assertEqual(len(pred), 8)
+        self.assertTrue(np.issubdtype(pred.dtype, np.floating))
 
     def test_runtime_native_predictor_entrypoint_executes(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "serialization|artifact|header"):
@@ -268,9 +296,12 @@ class NativeRuntimeIntegrationTests(unittest.TestCase):
                 FIXTURE_ARTIFACT_BYTES, FIXTURE_ROWS
             )
         )
-        bridge_predictions = self.alloygbm.GBMRegressor.predict_from_artifact(
-            FIXTURE_ARTIFACT_BYTES, FIXTURE_ROWS
-        )
+        # The fixture predates 1.1.0, so it has no binning record and rows are
+        # read as bin indices, with a warning.
+        with self.assertWarnsRegex(UserWarning, "before AlloyGBM 1.1.0"):
+            bridge_predictions = self.alloygbm.GBMRegressor.predict_from_artifact(
+                FIXTURE_ARTIFACT_BYTES, FIXTURE_ROWS
+            )
         self.assertEqual(len(bridge_predictions), len(native_predictions))
         for bridge_value, native_value in zip(bridge_predictions, native_predictions):
             self.assertAlmostEqual(bridge_value, native_value, places=6)
@@ -338,6 +369,40 @@ class NativeRuntimeIntegrationTests(unittest.TestCase):
         self.assertGreater(len({round(value, 6) for value in predictions_a}), 1)
         for value_a, value_b in zip(predictions_a, predictions_b):
             self.assertAlmostEqual(value_a, value_b, places=6)
+
+    def test_summary_without_resolved_policy_is_compatible(self) -> None:
+        model = self.alloygbm.GBMRegressor()
+        native_result = SimpleNamespace(
+            artifact_bytes=FIXTURE_ARTIFACT_BYTES,
+            summary=SimpleNamespace(
+                rounds_requested=1,
+                rounds_completed=1,
+                best_validation_round=None,
+                best_validation_loss=None,
+                train_rmse=[1.0],
+                validation_rmse=[],
+                train_loss=[1.0],
+                validation_loss=[],
+                objective="squared_error",
+                stop_reason="CompletedRequestedRounds",
+                bridge_prepare_seconds=0.0,
+                native_train_seconds=0.0,
+            ),
+            continuous_binning_metadata=SimpleNamespace(
+                uses_continuous_binning=False,
+                feature_mins=None,
+                feature_maxs=None,
+                feature_sorted_values=None,
+                feature_quantile_cuts=None,
+                feature_quantile_cut_methods=None,
+                feature_linear_rank_flags=None,
+            ),
+        )
+
+        model._fit_start_time = 0.0
+        model._finalize_training_result(native_result, 0.0, feature_count=2)
+
+        self.assertIsNone(model.resolved_training_policy_)
 
     def test_public_regressor_n_estimators_controls_training_rounds(self) -> None:
         model_short = self.alloygbm.GBMRegressor(
@@ -452,9 +517,10 @@ class NativeRuntimeIntegrationTests(unittest.TestCase):
                 FIXTURE_ARTIFACT_BYTES, FIXTURE_ROWS
             )
         )
-        adapter_predictions = self.alloygbm.GBMRegressor.predict_from_artifact(
-            FIXTURE_ARTIFACT_BYTES, _RuntimePandasLikeFrame(FIXTURE_ROWS)
-        )
+        with self.assertWarnsRegex(UserWarning, "before AlloyGBM 1.1.0"):
+            adapter_predictions = self.alloygbm.GBMRegressor.predict_from_artifact(
+                FIXTURE_ARTIFACT_BYTES, _RuntimePandasLikeFrame(FIXTURE_ROWS)
+            )
         self.assertEqual(len(adapter_predictions), len(native_predictions))
         for adapter_value, native_value in zip(adapter_predictions, native_predictions):
             self.assertAlmostEqual(adapter_value, native_value, places=6)
@@ -731,6 +797,21 @@ class NativeRuntimeIntegrationTests(unittest.TestCase):
         model = self.alloygbm.GBMRegressor()
         with self.assertRaises(ValueError):
             _ = model.artifact_bytes
+
+    def test_load_model_rejects_corrupt_embedded_artifact(self) -> None:
+        model = self.alloygbm.GBMRegressor(n_estimators=2, deterministic=True, seed=19)
+        model.fit(FIT_ROWS, FIT_TARGETS)
+        path = Path(self._tempdir.name) / "corrupt-embedded-artifact.agbm"
+        model.save_model(str(path))
+
+        payload = bytearray(path.read_bytes())
+        metadata_len = int.from_bytes(payload[4:8], "little")
+        artifact_start = 8 + metadata_len
+        payload[artifact_start : artifact_start + 4] = b"BAD!"
+        path.write_bytes(payload)
+
+        with self.assertRaisesRegex(RuntimeError, "native predictor|artifact|serialization"):
+            self.alloygbm.GBMRegressor.load_model(str(path))
 
     def test_save_load_model_preserves_evals_result(self) -> None:
         model = self.alloygbm.GBMRegressor(

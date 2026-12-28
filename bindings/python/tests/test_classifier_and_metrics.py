@@ -29,7 +29,7 @@ class GBMClassifierTests(unittest.TestCase):
         clf = GBMClassifier(n_estimators=10, seed=42)
         clf.fit(X_train, y_train)
         preds = clf.predict(X_train)
-        self.assertIsInstance(preds, list)
+        self.assertIsInstance(preds, np.ndarray)
         self.assertEqual(len(preds), len(y_train))
         self.assertTrue(all(p in (0, 1) for p in preds))
 
@@ -57,14 +57,14 @@ class GBMClassifierTests(unittest.TestCase):
         X_train, y_train, _, _ = self._make_binary_dataset()
         clf = GBMClassifier(n_estimators=5, seed=42)
         clf.fit(X_train, y_train)
-        self.assertEqual(clf.classes_, [0, 1])
+        np.testing.assert_array_equal(clf.classes_, [0, 1])
         self.assertEqual(clf.n_classes_, 2)
         self.assertIsNotNone(clf.n_estimators_)
 
     def test_validates_non_integer_targets(self) -> None:
         X = np.array([[1], [2], [3]], dtype=np.float32)
         clf = GBMClassifier(n_estimators=3, seed=42)
-        with self.assertRaisesRegex(ValueError, "integer class labels"):
+        with self.assertRaisesRegex(ValueError, "Unknown label type: continuous"):
             clf.fit(X, [0.0, 0.5, 1.0])
 
     def test_validates_at_least_two_classes_present(self) -> None:
@@ -75,10 +75,12 @@ class GBMClassifierTests(unittest.TestCase):
 
     def test_early_stopping_with_eval_set(self) -> None:
         X_train, y_train, X_val, y_val = self._make_binary_dataset()
-        clf = GBMClassifier(n_estimators=100, early_stopping_rounds=5, seed=42)
+        # The auto policy's Hessian floor keeps validation loss improving for
+        # ~120 rounds on this fixture, so leave room for early stopping to fire.
+        clf = GBMClassifier(n_estimators=400, early_stopping_rounds=5, seed=42)
         clf.fit(X_train, y_train, eval_set=(X_val, y_val))
         self.assertIsNotNone(clf.best_iteration_)
-        self.assertLess(clf.n_estimators_, 100)
+        self.assertLess(clf.n_estimators_, 400)
 
     def test_pickle_roundtrip(self) -> None:
         X_train, y_train, _, _ = self._make_binary_dataset()
@@ -92,6 +94,24 @@ class GBMClassifierTests(unittest.TestCase):
     def test_objective_name_is_binary_crossentropy(self) -> None:
         clf = GBMClassifier()
         self.assertEqual(clf._objective_name(), "binary_crossentropy")
+
+    def test_rejects_explicit_string_objectives_with_alternative_estimators(self) -> None:
+        X_train, y_train, _, _ = self._make_binary_dataset()
+        for objective in ("quantile", "poisson"):
+            with self.subTest(objective=objective):
+                clf = GBMClassifier(objective=objective)
+                with self.assertRaisesRegex(ValueError, "objective is auto-detected") as cm:
+                    clf.fit(X_train, y_train)
+                message = str(cm.exception)
+                self.assertIn(f"objective={objective!r}", message)
+                self.assertIn(f"GBMRegressor(objective={objective!r})", message)
+                self.assertIn(f"GBMRanker(ranking_objective={objective!r})", message)
+
+                clf = GBMClassifier()
+                clf.set_params(objective=objective)
+                with self.assertRaisesRegex(ValueError, "objective is auto-detected") as cm:
+                    clf.fit(X_train, y_train)
+                self.assertIn(f"GBMRanker(ranking_objective={objective!r})", str(cm.exception))
 
     def test_accuracy_metric(self) -> None:
         self.assertEqual(accuracy([0, 1, 1, 0], [0, 1, 1, 0]), 1.0)
@@ -183,3 +203,47 @@ class TrainingMetricTrackingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ColsampleBynodeMulticlassContractTests(unittest.TestCase):
+    """`colsample_bynode` must not be silently ignored on multiclass.
+
+    The parameter is enforced only by the single-output tree builders; the
+    multiclass round loop passes no colsample context. Before this contract
+    the parameter was accepted on a multiclass fit and produced a
+    byte-identical (unsampled) model, which is the same silent-no-op failure
+    mode as the exclusive-feature-bundling case. Joint `MultiLabelGBMRanker`
+    already rejects kwargs it cannot honour; multiclass now matches.
+    """
+
+    @staticmethod
+    def _data():
+        rng = np.random.default_rng(4)
+        X = rng.standard_normal((300, 6)).astype(np.float32)
+        signal = 2.0 * X[:, 0] + X[:, 1]
+        multiclass = np.digitize(signal, np.quantile(signal, [0.33, 0.66]))
+        binary = (signal > 0).astype(int)
+        return X, binary, multiclass
+
+    def test_multiclass_rejects_colsample_bynode(self) -> None:
+        X, _, multiclass = self._data()
+        with self.assertRaises(ValueError) as caught:
+            GBMClassifier(n_estimators=3, colsample_bynode=0.5).fit(X, multiclass)
+        message = str(caught.exception)
+        self.assertIn("colsample_bynode", message)
+        self.assertIn("multiclass", message)
+
+    def test_multiclass_accepts_the_inert_default(self) -> None:
+        X, _, multiclass = self._data()
+        model = GBMClassifier(n_estimators=3, colsample_bynode=1.0).fit(X, multiclass)
+        self.assertEqual(len(np.asarray(model.predict(X))), len(multiclass))
+
+    def test_binary_still_applies_colsample_bynode(self) -> None:
+        # Guards the other direction: the rejection must not disable the
+        # parameter where it genuinely works.
+        X, binary, _ = self._data()
+        sampled = GBMClassifier(n_estimators=15, seed=3, colsample_bynode=0.3).fit(
+            X, binary
+        )
+        full = GBMClassifier(n_estimators=15, seed=3).fit(X, binary)
+        self.assertNotEqual(sampled.artifact_bytes, full.artifact_bytes)

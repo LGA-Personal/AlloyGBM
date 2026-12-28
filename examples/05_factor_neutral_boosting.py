@@ -84,9 +84,9 @@ def main() -> None:
         f"{effectiveness[-1]:.3f}"
     )
     print(
-        "Note: the neutralized model's RMSE is *expected* to be higher "
-        "on this synthetic target because the factors actually drive most "
-        "of the variance.  The point is the model is factor-orthogonal."
+        "Note: neutralization is judged by factor exposure, not RMSE; "
+        "test RMSE can move either way depending on how much of the "
+        "target the factors explain."
     )
 
 

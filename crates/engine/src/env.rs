@@ -21,15 +21,49 @@ pub(crate) const FORCE_MANUAL_POLICY_ENV_VAR: &str = "ALLOYGBM_EXPERIMENT_FORCE_
 pub(crate) const ENABLE_LEAF_REFINEMENT_ENV_VAR: &str =
     "ALLOYGBM_EXPERIMENT_ENABLE_LEAF_REFINEMENT";
 
+pub(crate) const BINARY_LEAF_NEWTON_STEPS_ENV_VAR: &str =
+    "ALLOYGBM_EXPERIMENT_BINARY_LEAF_NEWTON_STEPS";
+
+/// Extra Newton steps per binary leaf, overriding the auto policy's choice
+/// (`0` turns them off). `None` when the variable is unset or invalid.
+pub(crate) fn experiment_binary_leaf_newton_steps() -> Option<usize> {
+    std::env::var(BINARY_LEAF_NEWTON_STEPS_ENV_VAR)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+}
+
+pub(crate) const SPLIT_NOISE_STRENGTH_ENV_VAR: &str = "ALLOYGBM_EXPERIMENT_SPLIT_NOISE_STRENGTH";
+
+/// Split-score noise strength overriding the auto policy's choice, for any
+/// objective (`0` turns it off). `None` when the variable is unset or invalid.
+pub(crate) fn experiment_split_noise_strength() -> Option<f32> {
+    std::env::var(SPLIT_NOISE_STRENGTH_ENV_VAR)
+        .ok()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
 pub(crate) fn split_selection_options_from_env() -> EngineResult<SplitSelectionOptions> {
     Ok(SplitSelectionOptions {
         l2_lambda: parse_nonnegative_env_f32(SPLIT_L2_ENV_VAR)?,
         l1_alpha: parse_nonnegative_env_f32(SPLIT_L1_ENV_VAR)?,
         min_child_hessian: parse_nonnegative_env_f32(MIN_CHILD_HESS_ENV_VAR)?,
+        min_rows_per_leaf: 1,
         min_leaf_magnitude: parse_nonnegative_env_f32(SPLIT_MIN_LEAF_MAGNITUDE_ENV_VAR)?,
         dro_config: None,
         missing_bin_index: MISSING_BIN_U8 as usize,
     })
+}
+
+/// Restores the auto policy's regression rules from before
+/// `docs/benchmarks/regression_defaults_v1.md` (2-16 row leaf floor from
+/// 1,024 rows, row subsample from 2,048 rows, 96-round cap on small, wide
+/// data), for A/B runs.
+pub(crate) const LEGACY_REGRESSION_POLICY_ENV_VAR: &str =
+    "ALLOYGBM_EXPERIMENT_LEGACY_REGRESSION_POLICY";
+
+pub(crate) fn experiment_legacy_regression_policy() -> bool {
+    env_toggle_enabled(LEGACY_REGRESSION_POLICY_ENV_VAR)
 }
 
 pub(crate) fn experiment_force_manual_policy_enabled() -> bool {
@@ -75,4 +109,12 @@ fn parse_nonnegative_env_f32(env_name: &str) -> EngineResult<f32> {
 
 pub(crate) fn split_l2_env_is_configured() -> bool {
     std::env::var_os(SPLIT_L2_ENV_VAR).is_some()
+}
+
+/// Whether any leaf-regularization experiment override is set. The auto
+/// policy's objective-aware values yield to all three, not just split L2.
+pub(crate) fn leaf_regularization_env_is_configured() -> bool {
+    [SPLIT_L2_ENV_VAR, SPLIT_L1_ENV_VAR, MIN_CHILD_HESS_ENV_VAR]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
 }

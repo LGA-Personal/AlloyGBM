@@ -1,117 +1,79 @@
-# Feature Importances And SHAP
+# Explanations
 
-AlloyGBM exposes SHAP-based explanation methods from the Python API, backed by
-a native Rust TreeSHAP implementation.
+AlloyGBM computes exact TreeSHAP values natively, for every estimator.
 
-## Local Explanations
-
-Use `shap_values(...)` to get per-row, per-feature attributions:
+## SHAP values
 
 ```python
+import numpy as np
 from alloygbm import GBMRegressor
 
-model = GBMRegressor(deterministic=True, seed=7)
-model.fit([[0.0], [1.0], [2.0], [3.0]], [0.0, 1.0, 2.0, 3.0])
+rng = np.random.default_rng(0)
+X = rng.normal(size=(500, 4))
+y = X[:, 0] + X[:, 1] * X[:, 2]
+model = GBMRegressor(seed=7).fit(X, y)
 
-values = model.shap_values([[1.5], [2.5]])
-print(values)
+values = model.shap_values(X[:5])                        # 5 rows x 4 features
+expected, values = model.shap_values(X[:5], include_expected_value=True)
+np.allclose(np.sum(values, axis=1) + expected, model.predict(X[:5]), atol=1e-4)
 ```
 
-If you also want the model expected value:
+For every row, the contributions plus the expected value add up to the model's
+raw output (within about `1e-5 + 1e-4 * |output|`). What "raw output" means
+depends on the model:
+
+| Model | Units of the contributions | Return type |
+| --- | --- | --- |
+| Regression (squared error, quantile), ranking objectives | the prediction | nested list, rows x features |
+| GLM objectives (`poisson`, `gamma`, `tweedie`) | log scale: `exp(sum + expected) == predict` | nested list |
+| Binary `GBMClassifier` | log-odds of the second class | nested list |
+| Multiclass `GBMClassifier` | per-class logits; softmax of the sums gives `predict_proba` | list of one matrix per class (and one expected value per class) |
+| `MultiLabelGBMRanker` (both modes) | per-label scores | list of one NumPy array per label |
+
+Wrap the single-output result in `np.asarray(...)` if you want an array.
+
+## Interaction values
+
+`shap_interaction_values(X, include_expected_value=False)` returns, for each
+row, a features-by-features matrix (per class or label for multi-output
+models):
+
+- symmetric: `values[r][i][j] == values[r][j][i]`;
+- each row of the matrix sums to the SHAP value: `sum_j values[r][i][j] ==
+  shap_values(X)[r][i]`;
+- the whole matrix plus the expected value gives the raw output.
+
+The diagonal is feature `i`'s main effect and the off-diagonal entries are the
+pairwise interaction effects. All estimators support it, including multiclass,
+`MultiLabelGBMRanker` and linear leaves (where the linear part of each leaf is
+credited to the diagonal).
+
+## Feature importances
 
 ```python
-expected_value, values = model.shap_values(
-    [[1.5], [2.5]],
-    include_expected_value=True,
-)
+model.feature_importances(X)        # [("f0", 0.81), ("f2", 0.30), ...]
 ```
 
-## Global Importance
+`feature_importances(X, method="shap")` returns `(feature_name, importance)`
+pairs sorted from most to least important, where importance is the mean
+absolute SHAP value over the rows of `X` (averaged over classes or labels for
+multi-output models). Names come from `feature_names_in_` when the model was
+fit on a DataFrame, and are `f0`, `f1`, ... otherwise. `"shap"` is the only
+method; there is no split-count or gain importance. Multiclass models fold
+per-class categorical encoding columns back into their original feature.
 
-Use `feature_importances(...)` to aggregate SHAP importances across rows:
+## Linear leaves
 
-```python
-importance = model.feature_importances([[0.5], [1.5], [2.5]])
-print(importance)
-```
+With `leaf_model="linear"`, each leaf's constant part is attributed by TreeSHAP
+and the linear part `w_j * (z_j(x) - z_j(baseline))` is credited to the
+regressor features, using a feature baseline stored in the model. The training
+data is not needed, and contributions stay exactly additive.
 
-The current supported method is:
+## How it is computed
 
-- `method="shap"`
-
-## What To Expect
-
-- `shap_values(...)` returns one attribution per feature for each input row.
-- `feature_importances(...)` returns `(feature_name, importance)` tuples.
-- Feature names are captured from training data column names when available
-  (e.g. pandas DataFrames), or auto-generated as `f0`, `f1`, etc.
-
-## TreeSHAP Implementation
-
-AlloyGBM uses the polynomial-time TreeSHAP algorithm for computing exact
-Shapley values. This means:
-
-- There is no practical limit on the number of features.
-- Computation scales with tree complexity, not exponentially with feature count.
-- Results are exact (not approximate).
-
-The previous brute-force SHAP method (limited to 25 features) has been replaced
-by TreeSHAP in `v0.2.0`.
-
-## Supported Estimators
-
-SHAP explanations work with all three estimators:
-
-- `GBMRegressor.shap_values(...)`
-- `GBMClassifier.shap_values(...)`
-- `GBMRanker.shap_values(...)`
-
-## Leaf Model Compatibility
-
-`leaf_model="constant"` artifacts produce exact SHAP attributions satisfying
-`Σ shap_values + expected_value == predict(x)`.
-
-As of v0.7.1, `shap_values(...)` and `feature_importances(...)` also accept
-`leaf_model="linear"` artifacts and return an *interventional* decomposition:
-the path-based TreeSHAP / brute-force machinery attributes each leaf's
-"constant part" (`intercept + Σ wⱼ · μⱼ_global`), then per-leaf row
-deviations `wⱼ · (xⱼ − μⱼ_global)` are credited directly to the regressor
-features along the row's path. Global per-feature means `μⱼ_global` are
-captured at fit time and persisted in a new `FeatureBaseline` artifact
-section, so SHAP is self-contained — the original training data is not
-required at explain time.
-
-As of v0.7.4, strict additivity (`Σ shap_values + expected_value == predict(x)`
-within `atol + rtol·|predict(x)|`, default `1e-5 + 1e-4·|predict(x)|`) also
-holds for `leaf_model="linear"` artifacts on the default predictor-aligned
-binning path. v0.7.3's `BinningContext` aligns the SHAP path walker to the
-predictor's float thresholds; v0.7.4 credits `Σⱼ wⱼ·(xⱼ − μⱼ)` at every
-visited node along the row's path (matching how `predict` accumulates
-`leaf.eval_row(row)` at each visited node). The legacy non-binning
-SHAP path retains a best-effort exemption for linear leaves only.
-
-## SHAP Interaction Values (v0.11.0+)
-
-`GBMRegressor.shap_interaction_values(X)` returns pairwise SHAP
-attributions as an `(n_rows, n_features, n_features)` tensor.
-Implements Lundberg et al. (2020) "From local explanations to global
-understanding with explainable AI for trees" Algorithm 2 in polynomial
-time `O(T · L · D² · M)` where `M` is the feature count.
-
-Invariants (within `atol = 1e-5 + rtol = 1e-4 · |predict(x)|`):
-
-- **Symmetric**: `values[r][i][j] == values[r][j][i]`.
-- **Row-marginal**: `Σ_j values[r][i][j] == shap_values(X)[r][i]`.
-- **Full additivity**: `Σ_i Σ_j values[r][i][j] + expected_value
-  == predict(x)`.
-
-The diagonal `values[r][i][i]` is the "main effect" of feature `i`
-after subtracting all off-diagonal interactions. Pass
-`include_expected_value=True` to receive a `(expected_value,
-interactions)` tuple.
-
-Scope limits:
-
-- `leaf_model="linear"` artifacts are supported. The row-dependent linear deviation terms are attributed directly to the main effect (the diagonal of the interaction matrix) to preserve both row-marginal and full additivity invariants.
-- `GBMClassifier.shap_values(X)` and `GBMClassifier.shap_interaction_values(X)` return a list of `K` arrays — one per class logit (v0.12.6+).
-- `MultiLabelGBMRanker.shap_values(X)` and `MultiLabelGBMRanker.shap_interaction_values(X)` return a list of `n_labels` arrays — one per output (v0.12.6+). Joint mode routes through per-output Rust entry points; independent mode fans out to per-label `GBMRanker` calls.
+Values and interactions use TreeSHAP evaluated by Gauss-Legendre quadrature
+(4 to 32 nodes, chosen from tree depth), which is exact for the polynomials
+involved and much faster than the classic recursive algorithm, especially for
+interactions. Trees whose paths involve more than 64 distinct features fall
+back to the recursive TreeSHAP of Lundberg et al. (2020). There is no limit on the number of features.
+Explanations run outside the Python GIL and are not affected by `n_jobs`.

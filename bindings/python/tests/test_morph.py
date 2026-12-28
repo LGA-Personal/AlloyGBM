@@ -147,6 +147,23 @@ def test_morph_artifact_bytes_identical_for_same_seed():
     assert m1.artifact_bytes == m2.artifact_bytes
 
 
+def test_pl_split_shortlist_is_inactive_for_morph_linear_leaves():
+    X, y = _toy_regression_data(n=240, seed=17)
+    common = dict(
+        n_estimators=12,
+        max_depth=3,
+        leaf_model="linear",
+        training_mode="morph",
+        training_policy="manual",
+        seed=31,
+    )
+
+    compatibility = GBMRegressor(pl_split_candidates=0, **common).fit(X, y)
+    shortlisted = GBMRegressor(pl_split_candidates=8, **common).fit(X, y)
+
+    assert compatibility.artifact_bytes == shortlisted.artifact_bytes
+
+
 def test_morph_warmup_cosine_artifact_deterministic():
     X, y = _toy_regression_data(n=200, seed=3)
     kw = dict(n_estimators=20, max_depth=4, training_mode="morph",
@@ -181,10 +198,13 @@ def test_depth_penalty_base_rejects_zero():
     """The Rust core requires depth_penalty_base in (0, 1]; the Python
     constructor must surface the same constraint at construction time
     rather than letting the user reach fit() with an invalid value."""
-    with pytest.raises(ValueError, match=r"depth_penalty_base must be in \(0\.0, 1\.0\]"):
-        GBMRegressor(depth_penalty_base=0.0)
-    with pytest.raises(ValueError, match=r"depth_penalty_base must be in \(0\.0, 1\.0\]"):
-        GBMRegressor().set_params(depth_penalty_base=0.0)
+    X, y = _toy_regression_data(n=20, seed=1)
+    for model in (
+        GBMRegressor(depth_penalty_base=0.0),
+        GBMRegressor().set_params(depth_penalty_base=0.0),
+    ):
+        with pytest.raises(ValueError, match=r"depth_penalty_base must be in \(0\.0, 1\.0\]"):
+            model.fit(X, y)
     # Strictly positive values within range continue to work.
     GBMRegressor(depth_penalty_base=1e-6)
     GBMRegressor(depth_penalty_base=1.0)
@@ -194,10 +214,13 @@ def test_lr_warmup_frac_rejected_with_constant_schedule():
     """lr_warmup_frac is only meaningful with lr_schedule='warmup_cosine'.
     Python validation must reject non-default values with a constant
     schedule rather than silently dropping the parameter in the bridge."""
-    with pytest.raises(ValueError, match="lr_warmup_frac=.*only valid with lr_schedule='warmup_cosine'"):
-        GBMRegressor(lr_warmup_frac=0.7)  # default lr_schedule='constant'
-    with pytest.raises(ValueError, match="lr_warmup_frac=.*only valid with lr_schedule='warmup_cosine'"):
-        GBMRegressor().set_params(lr_warmup_frac=0.7)
+    X, y = _toy_regression_data(n=20, seed=1)
+    for model in (
+        GBMRegressor(lr_warmup_frac=0.7),
+        GBMRegressor().set_params(lr_warmup_frac=0.7),
+    ):
+        with pytest.raises(ValueError, match="lr_warmup_frac=.*only valid with lr_schedule='warmup_cosine'"):
+            model.fit(X, y)
     # lr_warmup_frac with warmup_cosine is fine.
     GBMRegressor(lr_schedule="warmup_cosine", lr_warmup_frac=0.7)
 

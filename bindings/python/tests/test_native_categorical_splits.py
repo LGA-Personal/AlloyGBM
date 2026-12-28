@@ -14,6 +14,7 @@ import tempfile
 import unittest
 
 import numpy as np
+import pytest
 
 from alloygbm import GBMClassifier, GBMRanker, GBMRegressor
 
@@ -112,6 +113,75 @@ class TestNativeCategoricalSplits(unittest.TestCase):
         self.assertGreater(mean_high, 2.0)
         self.assertGreater(mean_high - mean_low, 1.0)
 
+    def test_native_cat_with_topk_linear_leaves_is_finite(self) -> None:
+        X, y, cats = _make_cat_regression_data()
+        model = GBMRegressor(
+            n_estimators=10,
+            max_depth=3,
+            max_cat_threshold=64,
+            categorical_feature_indices=[0],
+            leaf_model="linear",
+            pl_split_candidates=8,
+            training_policy="manual",
+            seed=42,
+        ).fit(X, y, categorical_feature_values_list=[cats])
+
+        self.assertTrue(np.isfinite(np.asarray(model.predict(X))).all())
+
+    def test_monotone_native_categorical_overlap_is_rejected(self) -> None:
+        X, y, cats = _make_cat_regression_data()
+        model = GBMRegressor(
+            n_estimators=5,
+            max_cat_threshold=64,
+            categorical_feature_indices=[0],
+            monotone_constraints=[1, 0],
+            training_policy="manual",
+            seed=42,
+        )
+
+        with pytest.raises(
+            ValueError, match="native categorical.*monotone_constraints"
+        ):
+            model.fit(X, y, categorical_feature_values_list=[cats])
+
+    def test_monotone_native_categorical_non_overlap_is_accepted(self) -> None:
+        X, y, cats = _make_cat_regression_data()
+        model = GBMRegressor(
+            n_estimators=5,
+            max_cat_threshold=64,
+            categorical_feature_indices=[0],
+            monotone_constraints=[0, 1],
+            training_policy="manual",
+            seed=42,
+        )
+
+        model.fit(X, y, categorical_feature_values_list=[cats])
+        predictions = np.asarray(model.predict(X))
+        self.assertTrue(np.all(np.isfinite(predictions)))
+
+    def test_monotone_init_model_rejects_retained_native_categorical_split(self) -> None:
+        X, y, cats = _make_cat_regression_data()
+        prior = GBMRegressor(
+            n_estimators=5,
+            max_depth=3,
+            max_cat_threshold=64,
+            categorical_feature_indices=[0],
+            training_policy="manual",
+            seed=42,
+        ).fit(X, y, categorical_feature_values_list=[cats])
+        constrained = GBMRegressor(
+            n_estimators=2,
+            max_depth=3,
+            monotone_constraints=[1, 0],
+            training_policy="manual",
+            seed=42,
+        )
+
+        with pytest.raises(
+            ValueError, match="native categorical.*monotone_constraints"
+        ):
+            constrained.fit(X, y, init_model=prior)
+
     # 2. Native vs target encoding comparison
     def test_native_cat_regression_vs_target_encoding(self) -> None:
         """Native splits should be at least as good as target encoding."""
@@ -205,6 +275,25 @@ class TestNativeCategoricalSplits(unittest.TestCase):
         )
         preds = ranker.predict(X)
         self.assertEqual(len(preds), len(y))
+
+    def test_ranker_preserves_inferred_categorical_dataframe_path(self) -> None:
+        """Ranker validation must not coerce categorical DataFrames to numeric."""
+        pd = pytest.importorskip("pandas")
+        X, y, group, cats = _make_cat_ranking_data()
+        frame = pd.DataFrame(
+            {
+                "category": pd.Categorical(cats),
+                "numeric": X[:, 1],
+            }
+        )
+        ranker = GBMRanker(
+            n_estimators=3,
+            max_cat_threshold=64,
+            training_policy="manual",
+            seed=42,
+        ).fit(frame, y, group=group)
+
+        self.assertEqual(ranker.predict(frame).shape, (len(y),))
 
     # 6. Early stopping with categorical features
     def test_native_cat_early_stopping(self) -> None:
@@ -434,7 +523,7 @@ class TestNativeCategoricalSplits(unittest.TestCase):
         m2 = pickle.loads(data)
 
         preds_after = m2.predict(X[:10])
-        self.assertEqual(preds_before, preds_after)
+        np.testing.assert_allclose(preds_before, preds_after, rtol=0.0, atol=0.0)
 
         # Verify mappings are preserved
         self.assertEqual(m._native_cat_mappings_, m2._native_cat_mappings_)
@@ -460,7 +549,7 @@ class TestNativeCategoricalSplits(unittest.TestCase):
         m2 = GBMRegressor.load_model(path)
 
         preds_after = m2.predict(X[:10])
-        self.assertEqual(preds_before, preds_after)
+        np.testing.assert_allclose(preds_before, preds_after, rtol=0.0, atol=0.0)
 
         # Verify mappings and params are preserved
         self.assertEqual(m._native_cat_mappings_, m2._native_cat_mappings_)
@@ -546,3 +635,51 @@ class TestNativeCategoricalSplits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# Multiclass: native categorical bitsets must survive the artifact
+# ---------------------------------------------------------------------------
+
+
+def _make_nominal_multiclass(n: int = 1200, seed: int = 0):
+    """Class is decided by a nominal category; category order carries no signal."""
+    import pandas as pd
+
+    rng = np.random.default_rng(seed)
+    levels = 12
+    # Assign classes to categories in an order unrelated to their codes or names.
+    class_of_level = rng.permutation(np.arange(levels) % 3)
+    cat = rng.integers(0, levels, n)
+    y = class_of_level[cat]
+    noise = rng.random(n) < 0.05
+    y = np.where(noise, rng.integers(0, 3, n), y)
+    X = pd.DataFrame({"x0": rng.normal(size=n), "c": pd.Categorical([f"lvl{v}" for v in cat])})
+    return X, y
+
+
+def test_multiclass_native_categorical_predictions_use_split_bitsets():
+    X, y = _make_nominal_multiclass()
+    model = GBMClassifier(
+        n_estimators=40, learning_rate=0.2, max_depth=3, max_cat_threshold=32, seed=0
+    ).fit(X, y)
+    assert model._native_cat_mappings_, "the category column should use native splits"
+    accuracy = float(np.mean(model.predict(X) == y))
+    # Before the fix the multiclass artifact dropped the category sets, so
+    # predictions ignored the category and stayed near chance (~0.33).
+    assert accuracy > 0.9
+
+
+def test_multiclass_native_categorical_survives_pickle_and_save_load():
+    X, y = _make_nominal_multiclass(seed=1)
+    model = GBMClassifier(
+        n_estimators=20, learning_rate=0.2, max_depth=3, max_cat_threshold=32, seed=0
+    ).fit(X, y)
+    expected = model.predict_proba(X)
+    restored = pickle.loads(pickle.dumps(model))
+    np.testing.assert_allclose(restored.predict_proba(X), expected, rtol=1e-6, atol=1e-7)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = f"{tmp}/model.alloy"
+        model.save_model(path)
+        loaded = GBMClassifier.load_model(path)
+        np.testing.assert_allclose(loaded.predict_proba(X), expected, rtol=1e-6, atol=1e-7)

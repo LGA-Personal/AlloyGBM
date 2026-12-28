@@ -5,6 +5,8 @@ v0.10.0 shipped the Rust joint trainer (`fit_joint_multi_output`) and the
 routed every fit to the independent-per-label fallback.  v0.10.1 wires
 `multi_label_mode='joint'` through to the joint trainer.
 """
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -29,12 +31,162 @@ def test_joint_mode_fits_and_predicts_with_correct_shape():
     assert np.all(np.isfinite(preds))
 
 
+def test_joint_mode_ranking_sigma_changes_ranking_fit():
+    X, y, group = _toy_ranking(n_queries=10, items_per_query=6, n_labels=2, seed=17)
+
+    default = MultiLabelGBMRanker(
+        n_estimators=5,
+        multi_label_mode="joint",
+        ranking_objective="rank:pairwise",
+        ranking_sigma=1.0,
+        seed=17,
+    )
+    sharp = MultiLabelGBMRanker(
+        n_estimators=5,
+        multi_label_mode="joint",
+        ranking_objective="rank:pairwise",
+        ranking_sigma=2.0,
+        seed=17,
+    )
+
+    default.fit(X, y, group=group)
+    sharp.fit(X, y, group=group)
+
+    assert default.get_params()["ranking_sigma"] == 1.0
+    np.testing.assert_raises(
+        AssertionError,
+        np.testing.assert_allclose,
+        default.predict(X),
+        sharp.predict(X),
+        rtol=1e-7,
+        atol=1e-7,
+    )
+
+
+def test_joint_mode_ranking_sigma_validation():
+    X, y, group = _toy_ranking(n_labels=2)
+    m = MultiLabelGBMRanker(
+        n_estimators=2,
+        multi_label_mode="joint",
+        ranking_objective="rank:ndcg",
+        ranking_sigma=0.0,
+    )
+
+    with pytest.raises(ValueError, match="ranking_sigma"):
+        m.fit(X, y, group=group)
+
+
+def test_joint_mode_lambdarank_truncation_level_changes_ndcg_fit():
+    X, y, group = _toy_ranking(n_queries=10, items_per_query=6, n_labels=2, seed=23)
+
+    full = MultiLabelGBMRanker(
+        n_estimators=5,
+        multi_label_mode="joint",
+        ranking_objective="rank:ndcg",
+        seed=23,
+    )
+    top2 = MultiLabelGBMRanker(
+        n_estimators=5,
+        multi_label_mode="joint",
+        ranking_objective="rank:ndcg",
+        lambdarank_truncation_level=2,
+        seed=23,
+    )
+
+    full.fit(X, y, group=group)
+    top2.fit(X, y, group=group)
+
+    assert top2.get_params()["lambdarank_truncation_level"] == 2
+    np.testing.assert_raises(
+        AssertionError,
+        np.testing.assert_allclose,
+        full.predict(X),
+        top2.predict(X),
+        rtol=1e-7,
+        atol=1e-7,
+    )
+
+
+def test_joint_mode_lambdarank_normalize_changes_ndcg_fit():
+    X, y, group = _toy_ranking(n_queries=10, items_per_query=6, n_labels=2, seed=31)
+
+    # `lambdarank_normalize` defaults to True since v1.0.0, so the
+    # unnormalized arm opts out explicitly.
+    unnormalized = MultiLabelGBMRanker(
+        n_estimators=5,
+        multi_label_mode="joint",
+        ranking_objective="rank:ndcg",
+        lambdarank_normalize=False,
+        seed=31,
+    )
+    normalized = MultiLabelGBMRanker(
+        n_estimators=5,
+        multi_label_mode="joint",
+        ranking_objective="rank:ndcg",
+        lambdarank_normalize=True,
+        seed=31,
+    )
+
+    unnormalized.fit(X, y, group=group)
+    normalized.fit(X, y, group=group)
+
+    assert normalized.get_params()["lambdarank_normalize"] is True
+    np.testing.assert_raises(
+        AssertionError,
+        np.testing.assert_allclose,
+        unnormalized.predict(X),
+        normalized.predict(X),
+        rtol=1e-7,
+        atol=1e-7,
+    )
+
+
 def test_default_multi_label_mode_is_independent():
     """Backward compatibility: callers that don't pass multi_label_mode must
     still hit the v0.7.1 independent-per-label fallback (which uses
     GBMRanker under the hood)."""
     m = MultiLabelGBMRanker(n_estimators=2)
     assert m.multi_label_mode == "independent"
+
+
+def test_default_continuous_binning_strategy_is_quantile():
+    m = MultiLabelGBMRanker(n_estimators=2)
+    assert m.continuous_binning_strategy == "quantile"
+
+
+@pytest.mark.parametrize("strategy", ["quantile", "linear"])
+def test_joint_train_predict_binning_is_consistent(strategy):
+    # Guards against a train/predict binning mismatch: the joint trainer must
+    # bin training features with the SAME strategy the prediction path
+    # quantizes with. When they diverged (training hardcoded linear while
+    # prediction quantized by quantile) in-sample correlation collapsed from
+    # ~0.92 to ~0.5. Use a skewed (exponential) feature distribution so
+    # quantile and equal-width bins differ substantially.
+    rng = np.random.default_rng(0)
+    n = 4000
+    x = rng.exponential(scale=2.0, size=(n, 3)).astype(np.float32)
+    y = np.stack(
+        [
+            0.8 * x[:, 0] - 0.5 * x[:, 1] + 0.3 * x[:, 2],
+            0.2 * x[:, 0] + 0.6 * x[:, 2],
+        ],
+        axis=1,
+    ).astype(np.float32)
+    group = np.repeat(np.arange(n // 4), 4)[:n]
+
+    m = MultiLabelGBMRanker(
+        n_estimators=40,
+        max_depth=5,
+        learning_rate=0.1,
+        multi_label_mode="joint",
+        continuous_binning_strategy=strategy,
+        seed=1,
+    )
+    m.fit(x, y, group=group)
+    preds = m.predict(x)
+    for col in range(y.shape[1]):
+        corr = np.corrcoef(preds[:, col], y[:, col])[0, 1]
+        assert corr > 0.8, f"{strategy} label {col} corr={corr:.4f}"
 
 
 def test_invalid_multi_label_mode_rejected():
@@ -68,6 +220,51 @@ def test_joint_mode_save_load_round_trip(tmp_path):
     np.testing.assert_allclose(p1, p2, rtol=1e-6)
     assert restored.multi_label_mode == "joint"
     assert restored.n_labels_ == y.shape[1]
+
+
+def test_joint_quantile_sketch_reuses_native_cuts_and_persists(monkeypatch, tmp_path):
+    X, y, group = _toy_ranking(n_queries=12, items_per_query=5, n_features=3)
+
+    def reject_python_cut_derivation(*_args, **_kwargs):
+        raise AssertionError("joint fit re-derived quantile cuts in Python")
+
+    monkeypatch.setattr(
+        MultiLabelGBMRanker,
+        "_derive_continuous_feature_quantile_cuts",
+        reject_python_cut_derivation,
+    )
+    model = MultiLabelGBMRanker(
+        n_estimators=4,
+        max_depth=3,
+        multi_label_mode="joint",
+        quantile_sketch_max_rows=16,
+    ).fit(X, y, group=group)
+
+    assert model.feature_quantile_cut_methods_ == ["sketch"] * X.shape[1]
+    assert all(len(cuts) <= 15 for cuts in model._continuous_feature_quantile_cuts)
+    predictions = model.predict(X)
+
+    path = tmp_path / "joint-sketch.alloy"
+    model.save_model(path)
+    restored = MultiLabelGBMRanker.load_model(path)
+    assert restored.quantile_sketch_max_rows == 16
+    assert restored.feature_quantile_cut_methods_ == ["sketch"] * X.shape[1]
+    assert (
+        restored._continuous_feature_quantile_cuts
+        == model._continuous_feature_quantile_cuts
+    )
+    np.testing.assert_array_equal(restored.predict(X), predictions)
+
+
+def test_joint_quantile_sketch_limit_at_row_count_stays_exact():
+    X, y, group = _toy_ranking(n_queries=4, items_per_query=5, n_features=3)
+    model = MultiLabelGBMRanker(
+        n_estimators=2,
+        multi_label_mode="joint",
+        quantile_sketch_max_rows=len(X),
+    ).fit(X, y, group=group)
+
+    assert model.feature_quantile_cut_methods_ == ["exact"] * X.shape[1]
 
 
 def test_v1_bundle_still_loads_as_independent(tmp_path):
@@ -347,6 +544,123 @@ def test_joint_mode_accepts_dart():
     assert np.isfinite(preds).all()
 
 
+@pytest.mark.parametrize("explicit", [None, 0.23])
+def test_joint_dart_forwards_dart_skip_drop(monkeypatch, explicit):
+    import alloygbm._alloygbm as native
+
+    captured = {}
+
+    def fake_train(*args, **kwargs):
+        captured.update(kwargs)
+        return b"fake-artifact", [0.0, 0.0], 1, 1, SimpleNamespace()
+
+    class FakeHandle:
+        def __init__(self, artifact, baselines, feature_count):
+            del artifact, baselines, feature_count
+
+    monkeypatch.setattr(native, "train_joint_multi_label_ranker", fake_train)
+    monkeypatch.setattr(native, "JointPredictorHandle", FakeHandle)
+
+    kwargs = {
+        "n_estimators": 1,
+        "multi_label_mode": "joint",
+        "boosting_mode": "dart",
+    }
+    if explicit is not None:
+        kwargs["dart_skip_drop"] = explicit
+    model = MultiLabelGBMRanker(**kwargs)
+    assert "dart_skip_drop" in model._JOINT_SUPPORTED_KWARGS
+    model.fit(
+        np.asarray([[0.0], [1.0]], dtype=np.float32),
+        np.asarray([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32),
+        group=[2],
+    )
+
+    assert captured["dart_skip_drop"] == (0.5 if explicit is None else explicit)
+
+
+def test_joint_standard_does_not_forward_dart_skip_drop(monkeypatch):
+    import alloygbm._alloygbm as native
+
+    captured = {}
+
+    def fake_train(*args, **kwargs):
+        captured.update(kwargs)
+        return b"fake-artifact", [0.0, 0.0], 1, 1, SimpleNamespace()
+
+    class FakeHandle:
+        def __init__(self, artifact, baselines, feature_count):
+            del artifact, baselines, feature_count
+
+    monkeypatch.setattr(native, "train_joint_multi_label_ranker", fake_train)
+    monkeypatch.setattr(native, "JointPredictorHandle", FakeHandle)
+
+    model = MultiLabelGBMRanker(
+        n_estimators=1,
+        multi_label_mode="joint",
+        boosting_mode="standard",
+        dart_skip_drop=0.23,
+    )
+    model.fit(
+        np.asarray([[0.0], [1.0]], dtype=np.float32),
+        np.asarray([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32),
+        group=[2],
+    )
+
+    assert captured["dart_skip_drop"] is None
+
+
+def test_independent_multilabel_dart_omission_inherits_ranker_default():
+    rng = np.random.default_rng(1374)
+    n = 96
+    groups = np.repeat(np.arange(12), 8).astype(np.int64)
+    X = rng.normal(size=(n, 3)).astype(np.float32)
+    y = np.column_stack(
+        [
+            (X[:, 0] + 0.1 * rng.normal(size=n)).astype(np.float32),
+            (X[:, 1] + 0.1 * rng.normal(size=n)).astype(np.float32),
+        ]
+    )
+    model = MultiLabelGBMRanker(
+        n_estimators=4,
+        boosting_mode="dart",
+        dart_drop_rate=0.2,
+        seed=1374,
+    ).fit(X, y, group=groups)
+
+    assert "dart_max_drop" not in model.get_params()
+    assert [ranker.dart_max_drop for ranker in model._sub_rankers] == [5, 5]
+
+
+def test_joint_multilabel_explicit_50_reaches_native_kwargs(monkeypatch):
+    from alloygbm import _alloygbm as native
+
+    rng = np.random.default_rng(1375)
+    n = 48
+    groups = np.repeat(np.arange(6), 8).astype(np.int64)
+    X = rng.normal(size=(n, 2)).astype(np.float32)
+    y = rng.normal(size=(n, 2)).astype(np.float32)
+    captured = {}
+    original = native.train_joint_multi_label_ranker
+
+    def wrapped(*args, **kwargs):
+        captured.update(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(native, "train_joint_multi_label_ranker", wrapped)
+    MultiLabelGBMRanker(
+        n_estimators=3,
+        multi_label_mode="joint",
+        ranking_objective="squared_error",
+        boosting_mode="dart",
+        dart_drop_rate=0.2,
+        dart_max_drop=50,
+        seed=1375,
+    ).fit(X, y, group=groups)
+
+    assert captured["dart_max_drop"] == 50
+
+
 def test_joint_dart_save_load_round_trip(tmp_path):
     """v0.10.3: a DART-trained joint model must round-trip via
     save_model/load_model with bit-identical predictions (the DART
@@ -371,6 +685,7 @@ def test_joint_dart_save_load_round_trip(tmp_path):
         dart_max_drop=2,
         dart_normalize_type="tree",
         dart_sample_type="uniform",
+        continuous_binning_strategy="linear",
         seed=11,
     )
     m.fit(X, y, group=groups)
@@ -450,6 +765,7 @@ def test_joint_warm_start_dart_matches_fresh_fit():
         dart_max_drop=2,
         dart_normalize_type="tree",
         dart_sample_type="uniform",
+        continuous_binning_strategy="linear",
         seed=11,
     )
     fresh = MultiLabelGBMRanker(n_estimators=10, **common)
@@ -491,6 +807,31 @@ def test_joint_native_categorical_rejects_non_dense_ids():
         max_cat_threshold=40,
     )
     with pytest.raises(Exception, match="dense"):
+        m.fit(X, y, group=groups)
+
+
+def test_joint_native_categorical_rejects_more_than_64_categories():
+    """The joint native-categorical split path uses a u64 bitset. Reject
+    wider categorical columns before training instead of silently disabling
+    native categorical splits in Rust."""
+    n_categories = 65
+    rows_per_category = 2
+    n = n_categories * rows_per_category
+    groups = np.repeat(np.arange(n // 10), 10).astype(np.int64)
+    cat = np.repeat(np.arange(n_categories), rows_per_category).astype(np.float32)
+    X = np.column_stack([cat, np.zeros(n, dtype=np.float32)])
+    y = np.column_stack([
+        (cat % 5).astype(np.float32),
+        (cat % 7).astype(np.float32),
+    ])
+    m = MultiLabelGBMRanker(
+        n_estimators=2,
+        multi_label_mode="joint",
+        ranking_objective="squared_error",
+        categorical_feature_indices=[0],
+        max_cat_threshold=128,
+    )
+    with pytest.raises(ValueError, match="at most 64 categories"):
         m.fit(X, y, group=groups)
 
 
@@ -796,6 +1137,106 @@ def test_joint_dro_works_with_morphboost():
     assert np.isfinite(p).all()
 
 
+# ── review 3.3: opt-in joint-DRO robust split-gain ──────────────────────────
+
+
+def _joint_dro_fixture():
+    """Shared fixture for the robust-split-gain tests below: mirrors
+    `test_joint_dro_changes_predictions_vs_standard`'s shape/seed."""
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(64, 4)).astype(np.float32)
+    y = np.column_stack(
+        [
+            rng.integers(0, 2, size=64),
+            rng.integers(0, 2, size=64),
+        ]
+    ).astype(np.float32)
+    group = np.array([8] * 8, dtype=np.int64)  # 8 groups of 8 rows
+    return X, y, group
+
+
+def test_joint_dro_robust_split_default_off_byte_identical():
+    """`dro_robust_split` defaults to False and must be byte-identical to
+    not passing it at all (the pre-existing DRO-leaf-only path)."""
+    X, y, group = _joint_dro_fixture()
+    common = dict(
+        n_estimators=5,
+        learning_rate=0.3,
+        max_depth=3,
+        seed=11,
+        multi_label_mode="joint",
+        leaf_solver="dro",
+        dro_radius=0.5,
+        dro_metric="wasserstein",
+    )
+
+    base = MultiLabelGBMRanker(**common)
+    base.fit(X, y, group=group)
+    p_base = np.asarray(base.predict(X))
+
+    off = MultiLabelGBMRanker(**common, dro_robust_split=False)
+    off.fit(X, y, group=group)
+    p_off = np.asarray(off.predict(X))
+
+    np.testing.assert_array_equal(p_base, p_off)
+
+
+def test_joint_dro_robust_split_on_changes_and_finite():
+    """`dro_robust_split=True` must change predictions vs. the flag-off /
+    default fit, while keeping every prediction finite."""
+    X, y, group = _joint_dro_fixture()
+    common = dict(
+        n_estimators=5,
+        learning_rate=0.3,
+        max_depth=3,
+        seed=11,
+        multi_label_mode="joint",
+        leaf_solver="dro",
+        dro_radius=0.5,
+        dro_metric="wasserstein",
+    )
+
+    off = MultiLabelGBMRanker(**common)
+    off.fit(X, y, group=group)
+    p_off = np.asarray(off.predict(X))
+
+    on = MultiLabelGBMRanker(**common, dro_robust_split=True)
+    on.fit(X, y, group=group)
+    p_on = np.asarray(on.predict(X))
+
+    assert not np.array_equal(p_off, p_on), (
+        "dro_robust_split=True should change joint DRO predictions vs. the "
+        "flag-off / default fit"
+    )
+    assert np.all(np.isfinite(p_on))
+
+
+def test_joint_dro_robust_split_rejected_without_dro():
+    """`dro_robust_split=True` without an active DRO leaf solver is a no-op
+    (mirrors `dro_radius` being inert without `leaf_solver='dro'`): the
+    engine's `effective_dro_config` gate collapses it to standard behavior,
+    so predictions are byte-identical to not passing it at all."""
+    X, y, group = _joint_dro_fixture()
+    common = dict(
+        n_estimators=5,
+        learning_rate=0.3,
+        max_depth=3,
+        seed=11,
+        multi_label_mode="joint",
+        leaf_solver="standard",
+    )
+
+    standard = MultiLabelGBMRanker(**common)
+    standard.fit(X, y, group=group)
+    p_standard = np.asarray(standard.predict(X))
+
+    robust_without_dro = MultiLabelGBMRanker(**common, dro_robust_split=True)
+    robust_without_dro.fit(X, y, group=group)
+    p_robust_without_dro = np.asarray(robust_without_dro.predict(X))
+
+    np.testing.assert_array_equal(p_standard, p_robust_without_dro)
+
+
 # ── v0.10.6: joint factor neutralization ────────────────────────────────────
 
 
@@ -892,6 +1333,61 @@ def test_joint_split_penalty_changes_predictions():
         .predict(X)
     )
     assert np.max(np.abs(baseline - neutralized)) > 1e-3
+
+
+def test_joint_split_penalty_defaults_to_standardized_exposures():
+    rng = np.random.default_rng(620)
+    X = rng.standard_normal((36, 3)).astype(np.float32)
+    y = rng.standard_normal((36, 2)).astype(np.float32)
+    fe = X[:, 0:1] * np.float32(20.0) + np.float32(100.0)
+    m = MultiLabelGBMRanker(
+        n_estimators=3,
+        multi_label_mode="joint",
+        ranking_objective="squared_error",
+        neutralization="split_penalty",
+        factor_penalty=0.5,
+    )
+    m.fit(X, y, factor_exposures=fe)
+
+    diagnostics = m.factor_exposure_diagnostics_
+    assert diagnostics is not None
+    assert diagnostics["transform"] == "standardize"
+    assert diagnostics["means"][0] == pytest.approx(float(np.mean(fe[:, 0])))
+    assert diagnostics["stds"][0] == pytest.approx(float(np.std(fe[:, 0])))
+
+
+def test_joint_factor_diagnostics_report_post_fit_prediction_exposure():
+    """Joint neutralization diagnostics include F^T prediction exposure per label."""
+    rng = np.random.default_rng(621)
+    X = rng.standard_normal((36, 3)).astype(np.float32)
+    y = rng.standard_normal((36, 2)).astype(np.float32)
+    fe = X[:, 0:1] + np.float32(5.0)
+    m = MultiLabelGBMRanker(
+        n_estimators=3,
+        multi_label_mode="joint",
+        ranking_objective="squared_error",
+        neutralization="per_round_gradient",
+        factor_exposure_transform="center",
+    )
+    m.fit(X, y, factor_exposures=fe)
+
+    diagnostics = m.factor_exposure_diagnostics_
+    assert diagnostics is not None
+    preds = m.predict(X)
+    transformed_fe = fe - np.mean(fe, axis=0, dtype=np.float32)
+    expected = transformed_fe.T @ preds
+    assert "prediction_exposure_dot" in diagnostics
+    assert "prediction_exposure_abs" in diagnostics
+    assert "prediction_exposure_l2" in diagnostics
+    np.testing.assert_allclose(
+        diagnostics["prediction_exposure_dot"], expected, rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        diagnostics["prediction_exposure_abs"], np.abs(expected), rtol=1e-5, atol=1e-5
+    )
+    assert diagnostics["prediction_exposure_l2"] == pytest.approx(
+        float(np.linalg.norm(expected.astype(np.float64))), rel=1e-5, abs=1e-5
+    )
 
 
 def test_joint_pre_target_rejects_ranking_objectives():
@@ -1000,6 +1496,40 @@ def test_joint_per_round_gradient_with_dart():
     )
     m.fit(X, y, factor_exposures=fe)
     assert m.predict(X).shape == (32, 2)
+
+
+def test_joint_dart_aggregate_leaf_wise_save_load_round_trip(tmp_path):
+    rng = np.random.default_rng(74)
+    n = 144
+    X = rng.standard_normal((n, 4)).astype(np.float32)
+    y = np.column_stack(
+        [
+            (X[:, 0] - X[:, 1] + rng.normal(0, 0.05, n)),
+            (X[:, 2] + 0.5 * X[:, 3] + rng.normal(0, 0.05, n)),
+        ]
+    ).astype(np.float32)
+    group = np.repeat(np.arange(n // 12), 12).astype(np.int64)
+    model = MultiLabelGBMRanker(
+        n_estimators=8,
+        learning_rate=0.1,
+        multi_label_mode="joint",
+        ranking_objective="squared_error",
+        boosting_mode="dart",
+        dart_drop_rate=0.65,
+        dart_max_drop=4,
+        tree_growth="leaf",
+        max_leaves=6,
+        min_data_in_leaf=4,
+        seed=29,
+    )
+    model.fit(X, y, group=group)
+    predictions = model.predict(X)
+    assert predictions.shape == (n, 2)
+    assert np.isfinite(predictions).all()
+    path = tmp_path / "joint_dart_aggregate.alloy"
+    model.save_model(str(path))
+    restored = MultiLabelGBMRanker.load_model(str(path))
+    np.testing.assert_allclose(restored.predict(X), predictions, rtol=1e-5, atol=1e-5)
 
 
 def test_joint_per_round_gradient_with_warm_start():
