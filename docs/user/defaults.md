@@ -77,6 +77,10 @@ Pass `n_estimators=100, learning_rate=0.1` for the old fixed behaviour.
 `get_params()["max_depth"]` returns the string `"auto"`; the depth used is in
 `max_depth_`.
 
+Whatever `max_depth` says, trees stop at depth 16, the deepest the model format
+can store (node ids are heap-indexed and capped at 65,536 slots). Leaf-wise
+growth (`tree_growth="leaf"`) is the only mode likely to get that deep.
+
 ## Training policy
 
 `training_policy="auto"` (the default) adjusts leaf size, subsampling and leaf

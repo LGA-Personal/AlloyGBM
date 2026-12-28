@@ -33,6 +33,16 @@
 
 ### Fixed
 
+- **Deep trees stop at depth 16 instead of failing the fit.** Node ids are
+  heap-indexed, so a tree can store splits down to depth 16. With
+  `tree_growth="leaf"` and a large `max_depth` (for example 64, LightGBM-style
+  unlimited), a branch could grow past that and the fit failed partway through
+  with "local node_id ... exceeds supported tree-node slot limit 65536". Every
+  tree builder (standard, vector-leaf multiclass and the joint multi-label
+  ranker) now caps the depth at 16, so such a fit trains exactly like
+  `max_depth=16`. Models whose trees stay within depth 16 are unchanged. The
+  joint ranker previously had no check at all.
+
 - **`best_iteration_` and `best_score_` follow a custom `eval_metric`.** When
   an `eval_metric` callable drove early stopping, the model was cut back to the
   metric's best round, but `best_iteration_` and `best_score_` still described

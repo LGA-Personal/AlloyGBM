@@ -902,7 +902,7 @@ fn propose_level_node<B: BackendOps>(
     split.left_stats = left_stats;
     split.right_stats = right_stats;
 
-    let (partition, children) = if context.depth + 1 < context.params.max_depth as usize {
+    let (partition, children) = if context.depth + 1 < context.params.tree_depth_limit() {
         let left_local_node_id = left_child_node_id(local_node_id)?;
         let right_local_node_id = right_child_node_id(local_node_id)?;
         let left_node_id = encode_tree_node_id(context.round_index, left_local_node_id)?;
@@ -1065,7 +1065,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
         monotone_bounds: MonotoneBounds::root(controls.max_abs_leaf_value)?,
     }];
 
-    for depth in 0..(params.max_depth as usize) {
+    for depth in 0..params.tree_depth_limit() {
         if active_nodes.is_empty() {
             break;
         }
@@ -1318,7 +1318,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
     colsample_bynode: Option<ColsampleBynode>,
 ) -> EngineResult<(Vec<TrainedStump>, IterationStopReason)> {
     let max_leaves = controls.max_leaves.unwrap_or(usize::MAX);
-    let max_depth = params.max_depth as usize;
+    let max_depth = params.tree_depth_limit();
     let feature_scaler = LinearFeatureScaler::from_raw_matrix(
         raw_feature_values,
         binned_matrix.row_count,

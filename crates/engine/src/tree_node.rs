@@ -15,9 +15,9 @@ pub(crate) fn encode_tree_node_id(tree_index: usize, local_node_id: u32) -> Engi
     // Guard against trees that would need more heap-style node slots than the
     // predictor is willing to allocate at load time. Enforcing the same shared
     // limit here keeps the contract symmetric: a model that trains always
-    // loads. Reaching this requires an unusually deep tree (~depth 16+); the
-    // fit fails fast with a clear error instead of producing an unloadable
-    // artifact.
+    // loads. Builders cap depth at `MAX_TREE_DEPTH`, so this is a backstop:
+    // if it ever fires, the fit fails with a clear error instead of producing
+    // an unloadable artifact.
     if local_node_id as usize >= alloygbm_core::MAX_TREE_NODE_SLOTS {
         return Err(EngineError::ContractViolation(format!(
             "local node_id {local_node_id} exceeds supported tree-node slot limit {}",

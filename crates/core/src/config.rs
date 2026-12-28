@@ -7,8 +7,9 @@ use crate::training_mode::MorphConfig;
 /// occupy, shared by the trainer and the predictor so the contract is
 /// symmetric: any model the trainer emits (local node id `< MAX_TREE_NODE_SLOTS`)
 /// is guaranteed to load, and any artifact the predictor accepts could have been
-/// trained.  The trainer enforces this via `encode_tree_node_id` (a split whose
-/// child would land at slot `>= MAX_TREE_NODE_SLOTS` fails fit); the predictor
+/// trained.  Tree builders stay within it by capping depth at
+/// [`MAX_TREE_DEPTH`], and `encode_tree_node_id` still rejects any id at slot
+/// `>= MAX_TREE_NODE_SLOTS` as a backstop; the predictor
 /// enforces it before allocating the per-tree `nodes_by_local_id` array, so a
 /// crafted/corrupt artifact cannot force an oversized allocation.
 ///
@@ -18,6 +19,17 @@ use crate::training_mode::MorphConfig;
 /// stride (`1 << 20`), which remains the multiplier separating per-tree id
 /// ranges.
 pub const MAX_TREE_NODE_SLOTS: usize = 1 << 16;
+
+/// Deepest tree the node-id scheme can hold: a split at depth `d` has a
+/// heap-style local id of at most `2^(d + 1) - 2`, so splits at depths
+/// `0..MAX_TREE_DEPTH` stay below [`MAX_TREE_NODE_SLOTS`]. Tree builders cap
+/// `max_depth` here (see [`TrainParams::tree_depth_limit`]) and stop growing a
+/// branch that reaches it, rather than failing the fit, so a LightGBM-style
+/// "unlimited" `max_depth` with leaf-wise growth still trains.
+pub const MAX_TREE_DEPTH: usize = MAX_TREE_NODE_SLOTS.ilog2() as usize;
+
+const _: () = assert!((1_usize << (MAX_TREE_DEPTH + 1)) - 2 >= MAX_TREE_NODE_SLOTS);
+const _: () = assert!((1_usize << MAX_TREE_DEPTH) - 2 < MAX_TREE_NODE_SLOTS);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TreeGrowth {
@@ -480,6 +492,14 @@ pub struct TrainParams {
     /// Optional era-aware split selection config (DeLise, arXiv:2309.14496).
     /// `None` (default) uses standard pooled split scoring.
     pub era_split_config: Option<EraSplitConfig>,
+}
+
+impl TrainParams {
+    /// `max_depth` capped at [`MAX_TREE_DEPTH`], the deepest tree whose node
+    /// ids fit. Every tree builder grows to this depth at most.
+    pub fn tree_depth_limit(&self) -> usize {
+        usize::from(self.max_depth).min(MAX_TREE_DEPTH)
+    }
 }
 
 impl Default for TrainParams {
