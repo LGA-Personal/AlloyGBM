@@ -22,6 +22,15 @@
   Where missing values are as common in training as at prediction the effect
   is neutral. The idea comes from hboost.
 
+### Performance
+
+- **Large nodes are partitioned in parallel.** A node of 50k rows or more
+  used to sum its children's gradient statistics in parallel and then sort
+  every row left or right on one thread. Each 4,096-row chunk now does both
+  at once, in parallel, and the chunks are joined in order. Fits at 500k to
+  1M rows are about 5-11% faster on 4 cores; trained models are bit-identical
+  to before at any thread count. The idea comes from hboost's row splitting.
+
 ### Fixed
 
 - **`best_iteration_` and `best_score_` follow a custom `eval_metric`.** When
