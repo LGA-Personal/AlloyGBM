@@ -78,6 +78,10 @@ def _validate_multiclass_hessian(value: object) -> str:
 # they mostly lost (waveform +5%, nursery +3 to +6%, okcupid +1 to +2%).
 # Below 1k rows they lost even with many classes (led24 +3%, and collins,
 # soybean and micro-mass in the PMLB suite).
+# Deepest tree the model format can store: node ids are heap-indexed and
+# capped at 65,536 slots. Mirrors ``alloygbm_core::MAX_TREE_DEPTH``.
+_MAX_TREE_DEPTH = 16
+
 _AUTO_VECTOR_MIN_CLASSES = 10
 _AUTO_VECTOR_MIN_ROWS = 1000
 
@@ -3089,7 +3093,9 @@ class _GBMEstimatorCore(
 
         # Resolve morph-mode training profile.
         _effective_max_depth = self._resolved_max_depth()
-        self.max_depth_ = _effective_max_depth
+        # The engine stops every tree at depth 16 (``MAX_TREE_DEPTH`` in
+        # alloygbm-core), so report the depth that is actually used.
+        self.max_depth_ = min(_effective_max_depth, _MAX_TREE_DEPTH)
         self._morph_config_: dict | None = None
         if self.training_mode == "morph":
             from alloygbm._morph import build_morph_config_dict, compute_morph_fingerprint

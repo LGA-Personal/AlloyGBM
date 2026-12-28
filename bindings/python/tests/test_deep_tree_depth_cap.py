@@ -53,6 +53,16 @@ def test_leaf_wise_regressor_with_unlimited_depth_trains_like_the_cap():
     assert np.isfinite(deep.predict(X)).all()
 
 
+def test_max_depth_attribute_reports_the_depth_used():
+    X, y = _data(n=2000)
+    params = dict(LEAF_WISE, n_estimators=3)
+    assert GBMRegressor(max_depth=64, **params).fit(X, y).max_depth_ == DEPTH_CAP
+    assert GBMRegressor(max_depth=DEPTH_CAP, **params).fit(X, y).max_depth_ == DEPTH_CAP
+    assert GBMRegressor(max_depth=7, **params).fit(X, y).max_depth_ == 7
+    labels = (y > 0).astype(int)
+    assert GBMClassifier(max_depth=40, **params).fit(X, labels).max_depth_ == DEPTH_CAP
+
+
 def test_leaf_wise_classifier_with_unlimited_depth_trains_like_the_cap():
     X, y = _data()
     labels = (y > 0).astype(int)
