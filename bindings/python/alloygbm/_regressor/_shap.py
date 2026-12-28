@@ -2,8 +2,21 @@
 
 from __future__ import annotations
 
+from .._sklearn_compat import _NotFittedError
 from . import _base
 from ._base import _max_data_bin_for_max_bins
+
+
+def _require_fitted_estimator(estimator: object) -> None:
+    require_fitted = getattr(estimator, "_require_fitted", None)
+    if callable(require_fitted):
+        require_fitted()
+        return
+    if not getattr(estimator, "_is_fitted", False):
+        raise _NotFittedError(
+            f"This {type(estimator).__name__} instance is not fitted yet. Call "
+            "'fit' with appropriate arguments before using this estimator."
+        )
 
 
 class _ShapMixin:
@@ -91,10 +104,10 @@ class _ShapMixin:
 
         For ``leaf_model="linear"`` (piecewise-linear) artifacts this is an
         *interventional* decomposition: the path-based attribution acts on
-        each leaf's "constant part" ``intercept + Σ wj·μj_global`` and
-        per-feature deviations ``wj · (xj − μj_global)`` are credited
-        directly to each regressor at every visited node along the row's
-        path through each tree.
+        each leaf's "constant part" in standardized PL coordinates and
+        per-feature deviations ``wj · (zj(x) − zj(baseline))`` are credited
+        directly to each regressor at every visited node along the row's path
+        through each tree.  NaN regressor values contribute ``zj = 0``.
 
         As of v0.7.4, ``Σ shap_values + expected_value == predict(x)``
         holds within ``atol + rtol · |predict(x)|`` (default
@@ -108,10 +121,14 @@ class _ShapMixin:
         The legacy non-binning path retains the best-effort exemption
         for linear leaves only.
         """
-        if not self._is_fitted:
-            raise RuntimeError("GBMRegressor must be fit before shap_values")
+        _require_fitted_estimator(self)
         if self._artifact_bytes is None:
             raise RuntimeError("GBMRegressor native artifact is not available")
+        # Same categorical mapping as predict(), so attributions add up to it.
+        # (MultiLabelGBMRanker reuses this mixin without categorical support.)
+        apply_mappings = getattr(self, "_apply_native_cat_mappings_for_predict", None)
+        if apply_mappings is not None:
+            X = apply_mappings(X)
 
         # v0.7.3+: when we have a `BinningContext` available (continuous
         # features under linear, quantile, or — as of v0.8.0 — mixed
@@ -227,17 +244,19 @@ class _ShapMixin:
         - ``Σ_i Σ_j values[row][i][j] + expected_value == predict(x)``
           (full additivity, mod f32 round-off).
 
-        For linear-leaf (``leaf_model="linear"``) artifacts, the linear deviation
-        ``wj · (xj − μj)`` is attributed strictly to the regressor feature's main
-        effect (the diagonal of the interaction matrix), ensuring both row-marginal
-        and full additivity are preserved.
+        For linear-leaf (``leaf_model="linear"``) artifacts, the standardized
+        linear deviation ``wj · (zj(x) − zj(baseline))`` is attributed strictly
+        to the regressor feature's main effect (the diagonal of the interaction
+        matrix), ensuring both row-marginal and full additivity are preserved.
         """
-        if not self._is_fitted:
-            raise RuntimeError(
-                "GBMRegressor must be fit before shap_interaction_values"
-            )
+        _require_fitted_estimator(self)
         if self._artifact_bytes is None:
             raise RuntimeError("GBMRegressor native artifact is not available")
+        # Same categorical mapping as predict(), so attributions add up to it.
+        # (MultiLabelGBMRanker reuses this mixin without categorical support.)
+        apply_mappings = getattr(self, "_apply_native_cat_mappings_for_predict", None)
+        if apply_mappings is not None:
+            X = apply_mappings(X)
 
         binning_kwargs = self._shap_binning_kwargs()
         if binning_kwargs is not None:
@@ -339,10 +358,14 @@ class _ShapMixin:
         """Return feature importances for the provided rows."""
         if method != "shap":
             raise ValueError("unsupported feature importance method; expected 'shap'")
-        if not self._is_fitted:
-            raise RuntimeError("GBMRegressor must be fit before feature_importances")
+        _require_fitted_estimator(self)
         if self._artifact_bytes is None:
             raise RuntimeError("GBMRegressor native artifact is not available")
+        # Same categorical mapping as predict(), so attributions add up to it.
+        # (MultiLabelGBMRanker reuses this mixin without categorical support.)
+        apply_mappings = getattr(self, "_apply_native_cat_mappings_for_predict", None)
+        if apply_mappings is not None:
+            X = apply_mappings(X)
 
         binning_kwargs = self._shap_binning_kwargs()
         if binning_kwargs is not None:
@@ -407,11 +430,16 @@ class _ShapMixin:
             shap_global_importance = _base._load_native_shap_global_importance()
             importance = shap_global_importance(self._artifact_bytes, rows)
         result = [(str(name), float(value)) for name, value in importance]
-        if self.feature_names_in_ is not None and len(result) == len(
-            self.feature_names_in_
-        ):
-            result = [
-                (self.feature_names_in_[i], score)
-                for i, (_name, score) in enumerate(result)
-            ]
+        feature_names = getattr(self, "feature_names_in_", None)
+        if feature_names is not None and len(result) == len(feature_names):
+            # Native results are sorted by score and named ``f{index}``; map
+            # each name back through its index, not its position in the list.
+            def input_name(name: str) -> str:
+                if name.startswith("f") and name[1:].isdigit():
+                    index = int(name[1:])
+                    if index < len(feature_names):
+                        return str(feature_names[index])
+                return name
+
+            result = [(input_name(name), score) for name, score in result]
         return result

@@ -17,6 +17,98 @@ fn validates_default_train_params() {
 }
 
 #[test]
+fn split_noise_strength_accepts_none_and_non_negative_finite_values() {
+    for strength in [None, Some(0.0), Some(1.0), Some(5.0)] {
+        let params = TrainParams {
+            split_noise_strength: strength,
+            ..TrainParams::default()
+        };
+        assert!(validate_train_params(&params).is_ok(), "{strength:?}");
+    }
+    for strength in [-0.5, f32::NAN, f32::INFINITY] {
+        let params = TrainParams {
+            split_noise_strength: Some(strength),
+            ..TrainParams::default()
+        };
+        let error = validate_train_params(&params).expect_err("invalid strength must fail");
+        assert!(error.to_string().contains("split_noise_strength"));
+    }
+}
+
+#[test]
+fn quantized_grad_bits_accepts_two_to_eight_and_rejects_unsupported_modes() {
+    for bits in [None, Some(2), Some(4), Some(8)] {
+        let params = TrainParams {
+            quantized_grad_bits: bits,
+            ..TrainParams::default()
+        };
+        assert!(validate_train_params(&params).is_ok(), "{bits:?}");
+    }
+    for bits in [0, 1, 9] {
+        let params = TrainParams {
+            quantized_grad_bits: Some(bits),
+            ..TrainParams::default()
+        };
+        let error = validate_train_params(&params).expect_err("bad width must fail");
+        assert!(error.to_string().contains("quantized_grad_bits"));
+    }
+    let unsupported = [
+        TrainParams {
+            leaf_solver: LeafSolverKind::Dro,
+            dro_config: Some(DroConfig {
+                radius: 0.1,
+                metric: DroMetric::Wasserstein,
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            leaf_model: LeafModelKind::Linear,
+            ..TrainParams::default()
+        },
+        TrainParams {
+            morph_config: Some(MorphConfig::default()),
+            ..TrainParams::default()
+        },
+    ];
+    for params in unsupported {
+        assert!(validate_train_params(&params).is_ok());
+        let params = TrainParams {
+            quantized_grad_bits: Some(4),
+            ..params
+        };
+        let error = validate_train_params(&params).expect_err("unsupported mode must fail");
+        assert!(error.to_string().contains("quantized gradients"), "{error}");
+    }
+}
+
+#[test]
+fn pl_split_candidates_defaults_to_compatibility_mode() {
+    assert_eq!(TrainParams::default().pl_split_candidates, 0);
+}
+
+#[test]
+fn pl_split_candidates_rejects_values_above_native_bridge_limit() {
+    if usize::BITS <= u32::BITS {
+        return;
+    }
+    let params = TrainParams {
+        pl_split_candidates: u32::MAX as usize + 1,
+        ..TrainParams::default()
+    };
+    let error = validate_train_params(&params).expect_err("oversized shortlist must fail");
+    assert!(error.to_string().contains("pl_split_candidates"));
+}
+
+#[test]
+fn dense_shape_rejects_element_count_overflow() {
+    let err = checked_dense_element_count(usize::MAX, 2).expect_err("shape must overflow");
+    assert!(err.to_string().contains("row_count * feature_count"));
+
+    let err = checked_dense_element_count(1, 0).expect_err("zero features must fail");
+    assert!(err.to_string().contains("feature_count"));
+}
+
+#[test]
 fn train_params_default_has_no_neutralization_config() {
     let params = TrainParams::default();
     assert!(params.neutralization_config.is_none());
@@ -212,15 +304,156 @@ fn binned_matrix_rejects_bin_above_max() {
         feature_count: 2,
         max_bin: 7,
         nan_bin_index: MISSING_BIN_U8 as u16,
-        bins: vec![3, 8],
-        bins_col: vec![3, 8],
+        storage_feature_count: 2,
+        storage_max_bin: 7,
+        feature_bundle_map: None,
         bins_adaptive: BinStorage::U8(vec![3, 8]),
         bins_col_adaptive: BinStorage::U8(vec![3, 8]),
+        compact_layout: Default::default(),
+        sparse_columns: Default::default(),
     };
     assert!(matches!(
         validate_binned_matrix(&matrix),
         Err(CoreError::Validation(_))
     ));
+}
+
+#[test]
+fn binned_matrix_accessors_preserve_u8_bins_and_missing_sentinel() {
+    let matrix = BinnedMatrix::new(2, 3, 254, vec![0, 254, MISSING_BIN_U8, 17, 1, 253])
+        .expect("u8 matrix should be valid");
+
+    assert_eq!(
+        (0..6)
+            .map(|index| matrix.row_bin(index))
+            .collect::<Vec<_>>(),
+        vec![0, 254, 255, 17, 1, 253]
+    );
+    assert_eq!(
+        (0..6)
+            .map(|index| matrix.col_bin(index))
+            .collect::<Vec<_>>(),
+        vec![0, 17, 254, 1, 255, 253]
+    );
+    assert_eq!(matrix.missing_bin(), u16::from(MISSING_BIN_U8));
+}
+
+#[test]
+fn binned_matrix_accessors_preserve_u16_bins_and_missing_sentinel() {
+    let matrix = BinnedMatrix::new_u16(
+        2,
+        3,
+        65_534,
+        MISSING_BIN_U16,
+        vec![0, 65_534, MISSING_BIN_U16, 300, 1, 65_533],
+    )
+    .expect("u16 matrix should be valid");
+
+    assert_eq!(
+        (0..6)
+            .map(|index| matrix.row_bin(index))
+            .collect::<Vec<_>>(),
+        vec![0, 65_534, 65_535, 300, 1, 65_533]
+    );
+    assert_eq!(
+        (0..6)
+            .map(|index| matrix.col_bin(index))
+            .collect::<Vec<_>>(),
+        vec![0, 300, 65_534, 1, 65_535, 65_533]
+    );
+    assert_eq!(matrix.missing_bin(), MISSING_BIN_U16);
+}
+
+#[test]
+fn column_major_layout_stores_one_u8_payload_and_supports_row_access() {
+    let matrix = BinnedMatrix::new_with_layout(
+        2,
+        3,
+        254,
+        vec![0, 2, MISSING_BIN_U8, 1, 3, 4],
+        BinnedLayout::ColumnMajor,
+    )
+    .expect("column-major u8 matrix should be valid");
+
+    assert_eq!(matrix.layout(), BinnedLayout::ColumnMajor);
+    assert!(!matrix.has_row_major());
+    assert!(matrix.has_col_major());
+    assert_eq!(matrix.storage_bytes(), 6);
+    assert_eq!(matrix.row_bin(2), u16::from(MISSING_BIN_U8));
+    assert_eq!(matrix.row_bin(4), 3);
+}
+
+#[test]
+fn column_major_layout_stores_one_u16_payload_and_supports_row_access() {
+    let matrix = BinnedMatrix::new_u16_with_layout(
+        2,
+        2,
+        1_024,
+        1_025,
+        vec![0, 1_024, 300, 1_025],
+        BinnedLayout::ColumnMajor,
+    )
+    .expect("column-major u16 matrix should be valid");
+
+    assert_eq!(matrix.layout(), BinnedLayout::ColumnMajor);
+    assert!(!matrix.has_row_major());
+    assert_eq!(matrix.storage_bytes(), 8);
+    assert_eq!(matrix.row_bin(1), 1_024);
+    assert_eq!(matrix.row_bin(3), 1_025);
+}
+
+#[test]
+fn column_major_constructor_accepts_native_u8_storage_order() {
+    let matrix = BinnedMatrix::new_from_column_major(2, 3, 7, vec![0, 3, 1, 4, 2, 5])
+        .expect("column-major u8 matrix should be valid");
+
+    assert_eq!(matrix.layout(), BinnedLayout::ColumnMajor);
+    assert_eq!(matrix.storage_bytes(), 6);
+    assert_eq!(
+        (0..6)
+            .map(|index| matrix.row_bin(index))
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4, 5]
+    );
+}
+
+#[test]
+fn column_major_constructor_accepts_native_u16_storage_order() {
+    let matrix =
+        BinnedMatrix::new_u16_from_column_major(2, 3, 512, 513, vec![0, 300, 1, 400, 2, 500])
+            .expect("column-major u16 matrix should be valid");
+
+    assert_eq!(matrix.layout(), BinnedLayout::ColumnMajor);
+    assert_eq!(matrix.storage_bytes(), 12);
+    assert_eq!(
+        (0..6)
+            .map(|index| matrix.row_bin(index))
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 300, 400, 500]
+    );
+}
+
+#[test]
+fn dual_layout_stores_both_adaptive_payloads() {
+    let matrix = BinnedMatrix::new_with_layout(2, 2, 4, vec![0, 1, 2, 4], BinnedLayout::Dual)
+        .expect("dual matrix should be valid");
+
+    assert_eq!(matrix.layout(), BinnedLayout::Dual);
+    assert!(matrix.has_row_major());
+    assert_eq!(matrix.storage_bytes(), 8);
+}
+
+#[test]
+fn column_major_set_bin_updates_both_access_patterns() {
+    let mut matrix =
+        BinnedMatrix::new_with_layout(2, 2, 7, vec![0, 1, 2, 3], BinnedLayout::ColumnMajor)
+            .expect("column-major matrix should be valid");
+
+    matrix.set_bin(1, 0, 7);
+
+    assert_eq!(matrix.row_bin(2), 7);
+    assert_eq!(matrix.col_bin(1), 7);
+    assert!(!matrix.has_row_major());
 }
 
 #[test]
@@ -257,6 +490,207 @@ fn metadata_json_roundtrip() {
     let json = serialize_metadata_json(&metadata);
     let decoded = deserialize_metadata_json(&json).expect("metadata should decode");
     assert_eq!(decoded, metadata);
+}
+
+#[test]
+fn metadata_json_decodes_fields_independent_of_key_order() {
+    let json = concat!(
+        "{",
+        "\"trained_device\":\"cpu\",",
+        "\"num_classes\":3,",
+        "\"objective\":\"multiclass_softmax\",",
+        "\"feature_names\":[\"f0\",\"f1\"],",
+        "\"format_version\":1",
+        "}"
+    );
+
+    let decoded = deserialize_metadata_json(json).expect("metadata should decode");
+
+    assert_eq!(
+        decoded,
+        ModelMetadata {
+            format_version: MODEL_FORMAT_V1,
+            feature_names: vec!["f0".to_string(), "f1".to_string()],
+            trained_device: Device::Cpu,
+            objective: "multiclass_softmax".to_string(),
+            num_classes: Some(3),
+        }
+    );
+}
+
+#[test]
+fn metadata_json_decodes_standard_unicode_escapes() {
+    let json = concat!(
+        "{",
+        "\"format_version\":1,",
+        "\"feature_names\":[\"f\\u0030\",\"ticker\\u0022id\"],",
+        "\"trained_device\":\"cpu\"",
+        "}"
+    );
+
+    let decoded = deserialize_metadata_json(json).expect("metadata should decode");
+
+    assert_eq!(
+        decoded.feature_names,
+        vec!["f0".to_string(), "ticker\"id".to_string()]
+    );
+    assert_eq!(decoded.objective, "squared_error");
+}
+
+#[test]
+fn metadata_json_decodes_standard_control_escapes() {
+    let json = concat!(
+        "{",
+        "\"format_version\":1,",
+        "\"feature_names\":[\"backspace\\b\",\"formfeed\\f\"],",
+        "\"trained_device\":\"cpu\"",
+        "}"
+    );
+
+    let decoded = deserialize_metadata_json(json).expect("metadata should decode");
+
+    assert_eq!(
+        decoded.feature_names,
+        vec![
+            "backspace\u{0008}".to_string(),
+            "formfeed\u{000c}".to_string()
+        ]
+    );
+}
+
+#[test]
+fn metadata_json_rejects_duplicate_known_fields() {
+    let json = concat!(
+        "{",
+        "\"format_version\":1,",
+        "\"feature_names\":[\"f0\"],",
+        "\"format_version\":2,",
+        "\"trained_device\":\"cpu\"",
+        "}"
+    );
+
+    assert!(matches!(
+        deserialize_metadata_json(json),
+        Err(CoreError::Serialization(_))
+    ));
+}
+
+#[test]
+fn linear_leaf_scaled_eval_uses_standardized_coordinates_and_mean_imputes_nan() {
+    let leaf = LinearLeaf::scaled(1.0, vec![2.0], vec![1], vec![10.0], vec![0.5]);
+
+    let row = vec![0.0_f32, 14.0_f32];
+    assert!((leaf.eval(&row, 0) - 5.0).abs() < 1e-6);
+
+    let row_with_nan = vec![0.0_f32, f32::NAN];
+    assert!((leaf.eval(&row_with_nan, 0) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn linear_leaf_coefficients_v1_decode_uses_identity_scaling() {
+    let payload = LinearLeafCoefficientsPayload {
+        entries: vec![LinearLeafEntry {
+            stump_idx: 0,
+            left_leaf: Some(LinearLeaf::identity_scaled(0.25, vec![0.5], vec![2])),
+            right_leaf: None,
+        }],
+    };
+    let mut bytes = encode_linear_leaf_coefficients_payload(&payload);
+    bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
+    bytes.truncate(8 + 4 + 1 + 1 + 4 + 4 + 4);
+
+    let decoded = decode_linear_leaf_coefficients_payload(&bytes).expect("decode v1");
+    let leaf = decoded.entries[0].left_leaf.as_ref().expect("left leaf");
+    assert_eq!(leaf.feature_means, vec![0.0]);
+    assert_eq!(leaf.feature_inv_stds, vec![1.0]);
+    assert!((leaf.eval(&[0.0, 0.0, 3.0], 0) - 1.75).abs() < 1e-6);
+}
+
+#[test]
+fn linear_leaf_coefficients_v2_roundtrip_preserves_scaled_metadata() {
+    let payload = LinearLeafCoefficientsPayload {
+        entries: vec![LinearLeafEntry {
+            stump_idx: 7,
+            left_leaf: Some(LinearLeaf::scaled(
+                0.5,
+                vec![1.5, -0.25],
+                vec![1, 3],
+                vec![10.0, -2.0],
+                vec![0.5, 4.0],
+            )),
+            right_leaf: Some(LinearLeaf::scaled(
+                -0.75,
+                vec![0.4],
+                vec![0],
+                vec![1.25],
+                vec![2.0],
+            )),
+        }],
+    };
+
+    let bytes = encode_linear_leaf_coefficients_payload(&payload);
+    let decoded = decode_linear_leaf_coefficients_payload(&bytes).expect("decode v2");
+
+    assert_eq!(decoded, payload);
+
+    let left_leaf = decoded.entries[0].left_leaf.as_ref().expect("left leaf");
+    assert!((left_leaf.eval(&[0.0, 14.0, 0.0, -1.5], 0) - 3.0).abs() < 1e-6);
+
+    let right_leaf = decoded.entries[0].right_leaf.as_ref().expect("right leaf");
+    assert!((right_leaf.eval(&[2.25], 0) - 0.05).abs() < 1e-6);
+}
+
+#[test]
+fn linear_leaf_decoder_rejects_entry_count_that_cannot_fit_payload() {
+    let mut bytes = 2_u32.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&1_000_u32.to_le_bytes());
+
+    let err = decode_linear_leaf_coefficients_payload(&bytes)
+        .expect_err("entry count must be checked before allocation");
+    assert!(err.to_string().contains("entry count 1000 does not fit"));
+}
+
+#[test]
+fn linear_leaf_decoder_rejects_trailing_bytes() {
+    let payload = LinearLeafCoefficientsPayload {
+        entries: vec![LinearLeafEntry {
+            stump_idx: 0,
+            left_leaf: Some(LinearLeaf::identity_scaled(0.25, vec![0.5], vec![0])),
+            right_leaf: None,
+        }],
+    };
+    let mut bytes = encode_linear_leaf_coefficients_payload(&payload);
+    bytes.push(0);
+
+    let err = decode_linear_leaf_coefficients_payload(&bytes)
+        .expect_err("trailing linear-leaf bytes must be rejected");
+    assert!(err.to_string().contains("trailing"));
+}
+
+#[test]
+fn metadata_json_ignores_unknown_future_fields() {
+    let json = concat!(
+        "{",
+        "\"format_version\":1,",
+        "\"future_schema\":{\"revision\":2,\"flags\":[true,false,null],\"label\":\"v2\"},",
+        "\"feature_names\":[\"f0\"],",
+        "\"trained_device\":\"cpu\",",
+        "\"objective\":\"squared_error\"",
+        "}"
+    );
+
+    let decoded = deserialize_metadata_json(json).expect("metadata should decode");
+
+    assert_eq!(
+        decoded,
+        ModelMetadata {
+            format_version: MODEL_FORMAT_V1,
+            feature_names: vec!["f0".to_string()],
+            trained_device: Device::Cpu,
+            objective: "squared_error".to_string(),
+            num_classes: None,
+        }
+    );
 }
 
 #[test]
@@ -427,6 +861,143 @@ fn model_artifact_deserialize_rejects_truncated_payload() {
 }
 
 #[test]
+fn model_artifact_deserialize_rejects_excessive_section_count_before_descriptor_parse() {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(
+        &ModelBinaryHeader::new((artifact_format::MAX_MODEL_ARTIFACT_SECTIONS + 1) as u32, 0)
+            .encode(),
+    );
+
+    let err = deserialize_model_artifact_v1(&bytes)
+        .expect_err("excessive section count should be rejected before descriptor parsing");
+    match err {
+        CoreError::Serialization(message) => {
+            assert!(message.contains("section_count"));
+            assert!(message.contains("exceeds"));
+        }
+        other => panic!("expected serialization error, got {other:?}"),
+    }
+}
+
+#[test]
+fn model_artifact_deserialize_rejects_excessive_section_length_before_payload_copy() {
+    let metadata = sample_metadata();
+    let sections = vec![(ModelSectionKind::Trees, vec![1_u8, 2, 3, 4])];
+    let mut bytes = serialize_model_artifact_v1(&metadata, &sections).expect("artifact encodes");
+
+    let length_offset = MODEL_BINARY_HEADER_LEN + 4 + 8;
+    bytes[length_offset..length_offset + 8]
+        .copy_from_slice(&(artifact_format::MAX_MODEL_SECTION_PAYLOAD_BYTES + 1).to_le_bytes());
+
+    let err = deserialize_model_artifact_v1(&bytes)
+        .expect_err("excessive section length should be rejected before payload copy");
+    match err {
+        CoreError::Serialization(message) => {
+            assert!(message.contains("section length"));
+            assert!(message.contains("exceeds"));
+        }
+        other => panic!("expected serialization error, got {other:?}"),
+    }
+}
+
+#[test]
+fn model_artifact_deserialize_rejects_excessive_metadata_before_json_decode() {
+    let bytes = ModelBinaryHeader::new(0, (MAX_MODEL_METADATA_BYTES + 1) as u32)
+        .encode()
+        .to_vec();
+
+    let err = deserialize_model_artifact_v1(&bytes)
+        .expect_err("excessive metadata should be rejected before JSON decode");
+    match err {
+        CoreError::Serialization(message) => {
+            assert!(message.contains("metadata json length"));
+            assert!(message.contains("exceeds"));
+        }
+        other => panic!("expected serialization error, got {other:?}"),
+    }
+}
+
+#[test]
+fn model_metadata_rejects_invalid_resource_and_class_contracts() {
+    let cases = [
+        ModelMetadata {
+            feature_names: Vec::new(),
+            ..sample_metadata()
+        },
+        ModelMetadata {
+            feature_names: vec!["x".repeat(MAX_MODEL_FEATURE_NAME_BYTES + 1)],
+            ..sample_metadata()
+        },
+        ModelMetadata {
+            objective: String::new(),
+            ..sample_metadata()
+        },
+        ModelMetadata {
+            objective: "x".repeat(MAX_MODEL_OBJECTIVE_BYTES + 1),
+            ..sample_metadata()
+        },
+        ModelMetadata {
+            num_classes: Some(1),
+            ..sample_metadata()
+        },
+        ModelMetadata {
+            objective: "multiclass_softmax".to_string(),
+            num_classes: None,
+            ..sample_metadata()
+        },
+    ];
+
+    for metadata in cases {
+        assert!(
+            validate_model_metadata(&metadata).is_err(),
+            "metadata should be rejected: {metadata:?}"
+        );
+    }
+}
+
+#[test]
+fn model_contract_rejects_aggregate_artifact_over_budget() {
+    let metadata = sample_metadata();
+    let metadata_json_len = serialize_metadata_json(&metadata).len() as u32;
+    let payload_start = (MODEL_BINARY_HEADER_LEN + 2 * MODEL_SECTION_DESCRIPTOR_LEN) as u64
+        + metadata_json_len as u64;
+    let contract = ModelIoContractV1 {
+        header: ModelBinaryHeader::new(2, metadata_json_len),
+        sections: vec![
+            ModelSectionDescriptor {
+                kind: ModelSectionKind::Trees,
+                offset: payload_start,
+                length: artifact_format::MAX_MODEL_SECTION_PAYLOAD_BYTES,
+            },
+            ModelSectionDescriptor {
+                kind: ModelSectionKind::PredictorLayout,
+                offset: payload_start + artifact_format::MAX_MODEL_SECTION_PAYLOAD_BYTES,
+                length: artifact_format::MAX_MODEL_SECTION_PAYLOAD_BYTES,
+            },
+        ],
+        metadata,
+    };
+
+    let err = validate_model_contract_v1(&contract)
+        .expect_err("aggregate artifact larger than the budget must fail");
+    assert!(err.to_string().contains("artifact length"));
+    assert!(err.to_string().contains("exceeds"));
+}
+
+#[test]
+fn model_contract_rejects_metadata_over_budget() {
+    let contract = ModelIoContractV1 {
+        header: ModelBinaryHeader::new(0, (MAX_MODEL_METADATA_BYTES + 1) as u32),
+        sections: Vec::new(),
+        metadata: sample_metadata(),
+    };
+
+    let err = validate_model_contract_v1(&contract)
+        .expect_err("metadata larger than the budget must fail");
+    assert!(err.to_string().contains("metadata_json_len"));
+}
+
+#[test]
 fn categorical_state_payload_roundtrip() {
     let payload = CategoricalStatePayloadV1 {
         format_version: CATEGORICAL_STATE_FORMAT_V1,
@@ -463,6 +1034,45 @@ fn categorical_state_payload_decode_rejects_unknown_flags() {
         decode_categorical_state_payload_v1(&bytes),
         Err(CoreError::Serialization(_))
     ));
+}
+
+#[test]
+fn native_categorical_decoder_rejects_stump_count_that_cannot_fit_payload() {
+    let mut bytes = 0_u32.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&1_000_u32.to_le_bytes());
+
+    let err = decode_native_categorical_splits_payload(&bytes)
+        .expect_err("stump count must be checked before allocation");
+    assert!(err.to_string().contains("stump count 1000 does not fit"));
+}
+
+#[test]
+fn native_categorical_decoder_rejects_trailing_bytes() {
+    let payload = NativeCategoricalSplitsPayload {
+        native_categorical_feature_indices: vec![0],
+        stump_bitsets: vec![(0, vec![1])],
+    };
+    let mut bytes = encode_native_categorical_splits_payload(&payload).expect("payload encodes");
+    bytes.push(0);
+
+    let err = decode_native_categorical_splits_payload(&bytes)
+        .expect_err("trailing native-categorical bytes must be rejected");
+    assert!(err.to_string().contains("trailing"));
+}
+
+#[test]
+fn native_categorical_encoder_rejects_invalid_reference_layout() {
+    let unsorted_features = NativeCategoricalSplitsPayload {
+        native_categorical_feature_indices: vec![2, 1],
+        stump_bitsets: vec![(0, vec![1])],
+    };
+    assert!(encode_native_categorical_splits_payload(&unsorted_features).is_err());
+
+    let duplicate_stumps = NativeCategoricalSplitsPayload {
+        native_categorical_feature_indices: vec![1],
+        stump_bitsets: vec![(0, vec![1]), (0, vec![2])],
+    };
+    assert!(encode_native_categorical_splits_payload(&duplicate_stumps).is_err());
 }
 
 #[test]
@@ -624,7 +1234,7 @@ fn morph_config_default_matches_paper() {
     assert_eq!(cfg.morph_rate, 0.1);
     assert_eq!(cfg.evolution_pressure, 0.2);
     assert_eq!(cfg.morph_warmup_iters, 5);
-    assert_eq!(cfg.info_score_weight, 0.3);
+    assert_eq!(cfg.info_score_weight, 0.1);
     assert_eq!(cfg.depth_penalty_base, 0.9);
     assert!(cfg.balance_penalty);
     assert_eq!(cfg.lr_schedule, LrSchedule::Constant);
@@ -685,6 +1295,21 @@ fn dro_leaf_gain_uses_same_effective_gradient_as_leaf_solve() {
     let gain = leaf_gain_term(10.0, 6.0, 120.0, 8, 0.1, 0.3, Some(&cfg));
     let expected = 0.5 * effective * effective / (6.0 + 0.3 + 1e-6);
     assert!((gain - expected).abs() < 1e-6);
+}
+
+#[test]
+fn dro_metadata_rejects_trailing_bytes() {
+    let mut bytes = encode_dro_metadata_payload(&DroMetadataPayload {
+        config: DroConfig {
+            radius: 0.25,
+            metric: DroMetric::Wasserstein,
+        },
+    });
+    bytes.push(0);
+
+    let err = decode_dro_metadata_payload(&bytes)
+        .expect_err("fixed-size DRO metadata must reject trailing bytes");
+    assert!(err.to_string().contains("length"));
 }
 
 #[test]
@@ -837,6 +1462,22 @@ fn morph_metadata_decode_rejects_unknown_lr_kind() {
 }
 
 #[test]
+fn morph_metadata_decode_rejects_trailing_bytes() {
+    let payload = MorphMetadataPayload {
+        config: MorphConfig::default(),
+        final_iteration: 1,
+        final_total: 2,
+        ema_stats: Vec::new(),
+    };
+    let mut bytes = encode_morph_metadata_payload(&payload);
+    bytes.push(0);
+
+    let err = decode_optional_morph_metadata_section(&bytes)
+        .expect_err("trailing morph metadata bytes must be rejected");
+    assert!(err.to_string().contains("length"));
+}
+
+#[test]
 fn morph_metadata_artifact_round_trip() {
     let metadata = sample_metadata();
     let morph_payload = MorphMetadataPayload {
@@ -975,6 +1616,20 @@ fn feature_baseline_payload_rejects_short_buffer() {
 }
 
 #[test]
+fn feature_baseline_payload_rejects_trailing_and_non_finite_values() {
+    let mut trailing = encode_feature_baseline_payload(&FeatureBaselinePayload {
+        feature_means: vec![1.0],
+    });
+    trailing.push(0);
+    assert!(decode_feature_baseline_payload(&trailing).is_err());
+
+    let non_finite = encode_feature_baseline_payload(&FeatureBaselinePayload {
+        feature_means: vec![f32::NAN],
+    });
+    assert!(decode_feature_baseline_payload(&non_finite).is_err());
+}
+
+#[test]
 fn feature_baseline_section_kind_round_trips() {
     // Variant-id stability is part of the on-disk contract; if this test
     // fails, an existing artifact's section was renumbered.
@@ -1048,6 +1703,23 @@ fn multi_output_leaf_values_bad_version_errors() {
 }
 
 #[test]
+fn multi_output_leaf_values_reject_impossible_count_and_zero_outputs() {
+    let mut impossible = 1_u32.to_le_bytes().to_vec();
+    impossible.extend_from_slice(&1_u32.to_le_bytes());
+    impossible.extend_from_slice(&1_000_u32.to_le_bytes());
+    let err = decode_multi_output_leaf_values_payload(&impossible)
+        .expect_err("stump count must fit payload before allocation");
+    assert!(err.to_string().contains("stump count 1000 does not fit"));
+
+    let zero_outputs = MultiOutputLeafValuesPayload {
+        n_outputs: 0,
+        per_stump_leaf_values: Vec::new(),
+    };
+    let bytes = encode_multi_output_leaf_values_payload(&zero_outputs);
+    assert!(decode_multi_output_leaf_values_payload(&bytes).is_err());
+}
+
+#[test]
 fn dart_tree_weights_payload_empty_round_trips() {
     let payload = DartTreeWeightsPayload { weights: vec![] };
     let bytes = encode_dart_tree_weights_payload(&payload);
@@ -1082,6 +1754,16 @@ fn dart_tree_weights_payload_length_mismatch_errors() {
 }
 
 #[test]
+fn dart_tree_weights_payload_rejects_non_finite_weights() {
+    let bytes = encode_dart_tree_weights_payload(&DartTreeWeightsPayload {
+        weights: vec![f32::NAN],
+    });
+    let err = decode_dart_tree_weights_payload(&bytes)
+        .expect_err("non-finite DART weights must be rejected");
+    assert!(err.to_string().contains("finite"));
+}
+
+#[test]
 fn dart_tree_weights_section_kind_round_trips() {
     // Variant-id stability is part of the on-disk contract.
     assert_eq!(ModelSectionKind::DartTreeWeights.to_u32(), 12);
@@ -1105,6 +1787,8 @@ fn neutralization_metadata_roundtrips_all_kinds() {
                 ridge_lambda: 1.5e-3,
                 split_penalty: 0.25,
             },
+            per_era: false,
+            feature_only: false,
         };
         let bytes = encode_neutralization_metadata_payload(&payload);
         let decoded = decode_neutralization_metadata_payload(&bytes).unwrap();
@@ -1120,6 +1804,8 @@ fn neutralization_metadata_rejects_bad_version() {
             ridge_lambda: 1e-6,
             split_penalty: 0.0,
         },
+        per_era: false,
+        feature_only: false,
     });
     bytes[0] = 2; // bump version byte
     assert!(decode_neutralization_metadata_payload(&bytes).is_err());
@@ -1127,13 +1813,684 @@ fn neutralization_metadata_rejects_bad_version() {
 
 #[test]
 fn neutralization_metadata_rejects_bad_kind() {
+    for bad_kind in [4_u8, 99_u8] {
+        let mut bytes = encode_neutralization_metadata_payload(&NeutralizationMetadataPayload {
+            config: FactorNeutralizationConfig {
+                kind: NeutralizationKind::PerRoundGradient,
+                ridge_lambda: 1e-6,
+                split_penalty: 0.0,
+            },
+            per_era: false,
+            feature_only: false,
+        });
+        bytes[2] = bad_kind;
+        assert!(
+            decode_neutralization_metadata_payload(&bytes).is_err(),
+            "kind byte {bad_kind} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn neutralization_metadata_rejects_trailing_bytes() {
     let mut bytes = encode_neutralization_metadata_payload(&NeutralizationMetadataPayload {
         config: FactorNeutralizationConfig {
-            kind: NeutralizationKind::PerRoundGradient,
+            kind: NeutralizationKind::SplitPenalty,
             ridge_lambda: 1e-6,
-            split_penalty: 0.0,
+            split_penalty: 0.1,
         },
+        per_era: false,
+        feature_only: false,
     });
-    bytes[2] = 99; // bogus kind byte
-    assert!(decode_neutralization_metadata_payload(&bytes).is_err());
+    bytes.push(0);
+
+    let err = decode_neutralization_metadata_payload(&bytes)
+        .expect_err("fixed-size neutralization metadata must reject trailing bytes");
+    assert!(err.to_string().contains("length"));
+}
+
+#[test]
+fn exact_feature_bundles_are_deterministic_and_reduce_storage() {
+    let matrix = BinnedMatrix::new(
+        4,
+        5,
+        1,
+        vec![
+            1, 0, 0, 0, 1, //
+            0, 1, 0, 0, 1, //
+            0, 0, 1, 0, 1, //
+            0, 0, 0, 0, 1,
+        ],
+    )
+    .expect("fixture");
+    let excluded = vec![false, false, false, false, true];
+
+    let first = discover_exact_feature_bundles(&matrix, &excluded).expect("bundle map");
+    let second = discover_exact_feature_bundles(&matrix, &excluded).expect("bundle map");
+
+    assert_eq!(first, second);
+    assert_eq!(first.original_feature_count(), 5);
+    assert_eq!(first.effective_feature_count(), 3);
+    assert_eq!(first.bundle_count(), 1);
+    assert_eq!(first.bundled_feature_count(), 3);
+    assert_eq!(first.skipped_feature_count(), 2);
+    assert_eq!(first.bundle_members(0), Some(&[0, 1, 2][..]));
+
+    let bundled = matrix
+        .clone()
+        .with_exact_feature_bundles(first)
+        .expect("bundled matrix");
+    assert_eq!(bundled.feature_count, 5);
+    assert_eq!(bundled.effective_feature_count(), 3);
+    assert!(bundled.storage_bytes() < matrix.storage_bytes());
+    for row in 0..matrix.row_count {
+        for feature in 0..matrix.feature_count {
+            assert_eq!(
+                bundled.bin_at(row, feature),
+                matrix.bin_at(row, feature),
+                "logical bin mismatch at row {row}, feature {feature}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_feature_bundles_use_stable_density_first_order() {
+    let matrix = BinnedMatrix::new(
+        8,
+        3,
+        1,
+        vec![
+            0, 1, 0, //
+            1, 0, 0, //
+            0, 1, 0, //
+            0, 0, 1, //
+            0, 0, 0, 0, 0, 0, //
+            0, 0, 0, //
+            0, 0, 0,
+        ],
+    )
+    .expect("fixture");
+
+    let map = discover_exact_feature_bundles(&matrix, &[false; 3]).expect("bundle map");
+
+    assert_eq!(map.bundle_members(0), Some(&[1, 0, 2][..]));
+}
+
+#[test]
+fn exact_feature_bundles_separate_conflicting_features() {
+    let matrix = BinnedMatrix::new(
+        8,
+        3,
+        1,
+        vec![
+            1, 1, 0, //
+            0, 0, 1, //
+            0, 0, 0, //
+            0, 0, 0, //
+            0, 0, 0, //
+            0, 0, 0, //
+            0, 0, 0, //
+            0, 0, 0,
+        ],
+    )
+    .expect("fixture");
+
+    let map = discover_exact_feature_bundles(&matrix, &[false; 3]).expect("bundle map");
+
+    assert_eq!(map.bundle_count(), 0);
+    assert_ne!(
+        map.assignment(0).expect("feature 0").storage_feature,
+        map.assignment(1).expect("feature 1").storage_feature
+    );
+    assert!(map.observed_conflict_count() > 0);
+}
+
+#[test]
+fn exact_feature_bundles_skip_nan_and_all_zero_columns() {
+    let matrix = BinnedMatrix::new(
+        8,
+        4,
+        1,
+        vec![
+            1,
+            0,
+            MISSING_BIN_U8,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+    .expect("fixture");
+
+    let map = discover_exact_feature_bundles(&matrix, &[false; 4]).expect("bundle map");
+
+    assert_eq!(map.bundle_count(), 1);
+    assert_eq!(map.bundled_feature_count(), 2);
+    assert_eq!(map.skipped_feature_count(), 2);
+    assert!(!map.assignment(2).expect("NaN feature").is_bundled());
+    assert!(!map.assignment(3).expect("zero feature").is_bundled());
+}
+
+#[test]
+fn exact_feature_bundles_skip_features_above_quarter_occupancy() {
+    let matrix = BinnedMatrix::new_from_column_major(
+        4,
+        3,
+        1,
+        vec![
+            1, 1, 1, 0, // Too dense for the sparse-bundle contract.
+            0, 0, 0, 1, // Sparse candidates remain eligible.
+            1, 0, 0, 0,
+        ],
+    )
+    .expect("matrix");
+
+    let map = discover_exact_feature_bundles(&matrix, &[false; 3]).expect("bundle map");
+
+    assert!(!map.assignment(0).expect("dense assignment").is_bundled());
+    assert_eq!(map.skipped_feature_count(), 1);
+    assert_eq!(map.bundle_count(), 1);
+}
+
+#[test]
+fn exact_feature_bundles_enforce_quarter_occupancy_on_small_inputs() {
+    let matrix = BinnedMatrix::new(4, 2, 1, vec![1, 0, 1, 0, 0, 1, 0, 1]).expect("matrix");
+
+    let map = discover_exact_feature_bundles(&matrix, &[false; 2]).expect("bundle map");
+
+    assert_eq!(map.bundle_count(), 0);
+    assert_eq!(map.skipped_feature_count(), 2);
+}
+
+#[test]
+fn exact_feature_bundles_reject_noncontiguous_candidate_groups() {
+    let matrix = BinnedMatrix::new(
+        4,
+        3,
+        1,
+        vec![
+            1, 1, 0, //
+            0, 1, 0, //
+            0, 1, 1, //
+            0, 1, 0,
+        ],
+    )
+    .expect("matrix");
+
+    let map = discover_exact_feature_bundles(&matrix, &[false, true, false]).expect("bundle map");
+
+    assert_eq!(map.bundle_count(), 0);
+}
+
+#[test]
+fn exact_feature_bundle_compatibility_detects_validation_conflicts() {
+    let training = BinnedMatrix::new(
+        8,
+        2,
+        1,
+        vec![1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .expect("training");
+    let validation = BinnedMatrix::new(2, 2, 1, vec![1, 1, 0, 0]).expect("validation");
+    let map = discover_exact_feature_bundles(&training, &[false; 2]).expect("bundle map");
+
+    assert_eq!(
+        count_exact_feature_bundle_conflicts(&training, &map).expect("training check"),
+        0
+    );
+    assert_eq!(
+        count_exact_feature_bundle_conflicts(&validation, &map).expect("validation check"),
+        1
+    );
+}
+
+#[test]
+fn exact_feature_bundle_compatibility_detects_bins_beyond_training_span() {
+    let training = BinnedMatrix::new(4, 2, 1, vec![1, 0, 0, 1, 0, 0, 0, 0]).expect("training");
+    let validation = BinnedMatrix::new(2, 2, 2, vec![2, 0, 0, 1]).expect("validation");
+    let map = discover_exact_feature_bundles(&training, &[false; 2]).expect("bundle map");
+
+    assert_eq!(
+        count_exact_feature_bundle_conflicts(&validation, &map).expect("validation check"),
+        1
+    );
+}
+
+#[test]
+fn exact_feature_bundles_decline_exhausted_u16_storage() {
+    let matrix = BinnedMatrix::new_u16_from_column_major(
+        4,
+        2,
+        u16::MAX,
+        u16::MAX - 1,
+        vec![1, 0, 0, 0, 0, 1, 0, 0],
+    )
+    .expect("matrix");
+
+    let map = discover_exact_feature_bundles(&matrix, &[false; 2]).expect("bundle map");
+
+    assert_eq!(map.bundle_count(), 0);
+}
+
+fn histogram_subtraction_pair(include_grad_sq: bool) -> (HistogramBundle, HistogramBundle) {
+    let parent = HistogramBundle::from_soa(
+        4,
+        vec![3, 7],
+        2,
+        vec![10.0, 20.0, 30.0, 40.0],
+        vec![1.0, 2.0, 3.0, 4.0],
+        include_grad_sq.then_some(vec![100.0, 200.0, 300.0, 400.0]),
+        vec![5, 6, 7, 8],
+    )
+    .expect("valid parent histogram");
+    let child = HistogramBundle::from_soa(
+        8,
+        vec![3, 7],
+        2,
+        vec![1.0, 2.0, 3.0, 4.0],
+        vec![0.1, 0.2, 0.3, 0.4],
+        include_grad_sq.then_some(vec![10.0, 20.0, 30.0, 40.0]),
+        vec![1, 2, 3, 4],
+    )
+    .expect("valid child histogram");
+    (parent, child)
+}
+
+fn histogram_soa_pointers(
+    bundle: &HistogramBundle,
+) -> (*const f32, *const f32, Option<*const f32>, *const u32) {
+    let feature = bundle.feature(0).expect("first histogram feature");
+    (
+        feature.grad_sums().as_ptr(),
+        feature.hess_sums().as_ptr(),
+        feature.grad_sq_sums().map(<[f32]>::as_ptr),
+        feature.counts().as_ptr(),
+    )
+}
+
+#[test]
+fn subtract_child_in_place_matches_allocating_subtraction_without_grad_sq() {
+    let (mut parent, child) = histogram_subtraction_pair(false);
+    let soa_pointers = histogram_soa_pointers(&parent);
+    let expected = {
+        let mut dest = HistogramBundle::new_zeroed_with_grad_sq(
+            parent.feature_indices(),
+            parent.bin_count(),
+            parent.has_grad_sq_sums(),
+        );
+        dest.subtract_into(&parent, &child, 9).unwrap();
+        dest
+    };
+    parent.subtract_child_in_place(&child, 9).unwrap();
+    assert_eq!(parent, expected);
+    assert_eq!(histogram_soa_pointers(&parent), soa_pointers);
+}
+
+#[test]
+fn subtract_child_in_place_matches_allocating_subtraction_with_grad_sq() {
+    let (mut parent, child) = histogram_subtraction_pair(true);
+    let soa_pointers = histogram_soa_pointers(&parent);
+    let expected = {
+        let mut dest = HistogramBundle::new_zeroed_with_grad_sq(
+            parent.feature_indices(),
+            parent.bin_count(),
+            parent.has_grad_sq_sums(),
+        );
+        dest.subtract_into(&parent, &child, 9).unwrap();
+        dest
+    };
+    parent.subtract_child_in_place(&child, 9).unwrap();
+    assert_eq!(parent, expected);
+    assert_eq!(histogram_soa_pointers(&parent), soa_pointers);
+}
+
+#[test]
+fn subtract_child_in_place_rejects_excess_counts_atomically() {
+    let (mut parent, _) = histogram_subtraction_pair(true);
+    let child = HistogramBundle::from_soa(
+        8,
+        vec![3, 7],
+        2,
+        vec![1.0, 2.0, 3.0, 4.0],
+        vec![0.1, 0.2, 0.3, 0.4],
+        Some(vec![10.0, 20.0, 30.0, 40.0]),
+        vec![1, 2, 8, 4],
+    )
+    .expect("valid child histogram");
+    let original = parent.clone();
+
+    let error = parent
+        .subtract_child_in_place(&child, 9)
+        .expect_err("child count must not exceed parent count");
+
+    assert!(
+        matches!(error, CoreError::Validation(message) if message == "child histogram count exceeds parent")
+    );
+    assert_eq!(parent, original);
+}
+
+#[test]
+fn subtract_child_in_place_rejects_layout_mismatch_atomically() {
+    let (mut parent, _) = histogram_subtraction_pair(true);
+    let child = HistogramBundle::from_soa(
+        8,
+        vec![3, 8],
+        2,
+        vec![1.0, 2.0, 3.0, 4.0],
+        vec![0.1, 0.2, 0.3, 0.4],
+        Some(vec![10.0, 20.0, 30.0, 40.0]),
+        vec![1, 2, 3, 4],
+    )
+    .expect("valid child histogram");
+    let original = parent.clone();
+
+    let error = parent
+        .subtract_child_in_place(&child, 9)
+        .expect_err("histogram layouts must match");
+
+    assert!(
+        matches!(error, CoreError::Validation(message) if message == "histogram subtraction requires identical layouts")
+    );
+    assert_eq!(parent, original);
+    assert_eq!(parent.node_id, 4);
+}
+
+#[test]
+fn compact_layout_cache_does_not_affect_matrix_equality() {
+    let bins = vec![0_u8, 1, 1, 0, 2, 1];
+    let left = BinnedMatrix::new(3, 2, 254, bins.clone()).expect("matrix");
+    let right = BinnedMatrix::new(3, 2, 254, bins).expect("matrix");
+    assert!(left.compact_histogram_layout().is_some());
+    assert_eq!(left, right);
+    assert_eq!(left.clone(), right);
+}
+
+#[test]
+fn filtering_a_compact_bundle_recomputes_its_widest_feature() {
+    // Feature 7 has 4 slots, feature 9 has 2.
+    let bundle = HistogramBundle::from_soa_compact(
+        0,
+        vec![7, 9],
+        vec![0, 4, 6],
+        254,
+        vec![0.0; 6],
+        vec![0.0; 6],
+        None,
+        vec![0; 6],
+    )
+    .expect("bundle");
+    assert_eq!(bundle.bin_count(), 4);
+    assert_eq!(bundle.filtered(|feature| feature == 9).bin_count(), 2);
+    assert_eq!(bundle.filtered(|_| false).bin_count(), 0);
+    assert_eq!(bundle.filtered(|_| true).bin_count(), 4);
+}
+
+#[test]
+fn set_max_bin_recomputes_the_compact_layout() {
+    // Bins 0 and 1 in a 4-bin matrix: compact, with the uniform scan limit
+    // following `max_bin`.
+    let mut matrix = BinnedMatrix::new(4, 1, 3, vec![0_u8, 1, 0, 1]).expect("matrix");
+    assert_eq!(
+        matrix
+            .compact_histogram_layout()
+            .expect("compact")
+            .edge_limit,
+        4
+    );
+    matrix.set_max_bin(7);
+    assert_eq!(
+        matrix
+            .compact_histogram_layout()
+            .expect("compact")
+            .edge_limit,
+        8
+    );
+}
+
+#[test]
+fn append_parts_matches_append() {
+    let first = HistogramBundle::from_soa(
+        0,
+        vec![0, 1],
+        2,
+        vec![1.0, 2.0, 3.0, 4.0],
+        vec![1.0, 1.0, 1.0, 1.0],
+        None,
+        vec![1, 1, 1, 1],
+    )
+    .expect("first");
+    let second = HistogramBundle::from_soa(
+        0,
+        vec![2],
+        2,
+        vec![5.0, 6.0],
+        vec![2.0, 2.0],
+        None,
+        vec![2, 3],
+    )
+    .expect("second");
+    let mut appended = first.clone();
+    appended.append(second).expect("append");
+    let mut from_parts = first;
+    from_parts.reserve_bins(2);
+    from_parts
+        .append_parts(
+            [2],
+            &[0, 2],
+            2,
+            None,
+            &[5.0, 6.0],
+            &[2.0, 2.0],
+            None,
+            &[2, 3],
+        )
+        .expect("append parts");
+    assert_eq!(from_parts, appended);
+    assert!(
+        from_parts
+            .clone()
+            .append_parts(
+                [3, 4],
+                &[0, 2],
+                2,
+                None,
+                &[0.0, 0.0],
+                &[0.0, 0.0],
+                None,
+                &[0, 0]
+            )
+            .is_err(),
+        "two features need three offsets"
+    );
+}
+
+#[test]
+fn exposure_penalty_metadata_round_trips_every_flag_combination() {
+    for (per_era, feature_only) in [(false, false), (true, false), (false, true), (true, true)] {
+        let payload = NeutralizationMetadataPayload {
+            config: FactorNeutralizationConfig {
+                kind: NeutralizationKind::ExposurePenalty,
+                ridge_lambda: 1e-6,
+                split_penalty: 7.5,
+            },
+            per_era,
+            feature_only,
+        };
+        let (kind, bytes) = encode_any_neutralization_metadata_section(&payload);
+        assert_eq!(kind, ModelSectionKind::ExposurePenaltyMetadata);
+        assert_eq!(kind.to_u32(), 15);
+        assert_eq!(ModelSectionKind::from_u32(15), kind);
+        assert_eq!(bytes, encode_exposure_penalty_metadata_payload(&payload));
+        assert_eq!(
+            decode_exposure_penalty_metadata_payload(&bytes).unwrap(),
+            payload
+        );
+    }
+}
+
+#[test]
+fn non_exposure_neutralization_still_uses_kind_14() {
+    let payload = NeutralizationMetadataPayload::from_config(FactorNeutralizationConfig {
+        kind: NeutralizationKind::PerRoundGradient,
+        ridge_lambda: 1e-3,
+        split_penalty: 0.0,
+    });
+    let (kind, bytes) = encode_any_neutralization_metadata_section(&payload);
+    assert_eq!(kind, ModelSectionKind::NeutralizationMetadata);
+    assert_eq!(bytes, encode_neutralization_metadata_payload(&payload));
+}
+
+#[test]
+fn exposure_penalty_metadata_rejects_malformed_payloads() {
+    let good = encode_exposure_penalty_metadata_payload(&NeutralizationMetadataPayload {
+        config: FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda: 1e-6,
+            split_penalty: 2.0,
+        },
+        per_era: true,
+        feature_only: false,
+    });
+    let mut bad_version = good.clone();
+    bad_version[0] = 2;
+    assert!(decode_exposure_penalty_metadata_payload(&bad_version).is_err());
+    let mut bad_flags = good.clone();
+    bad_flags[2] = 0b100;
+    assert!(decode_exposure_penalty_metadata_payload(&bad_flags).is_err());
+    let mut negative_penalty = good.clone();
+    negative_penalty[3..7].copy_from_slice(&(-1.0_f32).to_le_bytes());
+    assert!(decode_exposure_penalty_metadata_payload(&negative_penalty).is_err());
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert!(decode_exposure_penalty_metadata_payload(&trailing).is_err());
+    assert!(decode_exposure_penalty_metadata_payload(&good[..10]).is_err());
+}
+
+#[test]
+fn feature_binning_section_attaches_replaces_and_decodes() {
+    let metadata = sample_metadata();
+    let sections = vec![
+        (ModelSectionKind::Trees, vec![1_u8, 2, 3, 4]),
+        (ModelSectionKind::PredictorLayout, vec![9_u8, 8, 7]),
+    ];
+    let bytes = serialize_model_artifact_v1(&metadata, &sections).expect("artifact encodes");
+    let parsed = deserialize_model_artifact_v1(&bytes).expect("artifact decodes");
+    assert_eq!(
+        decode_optional_feature_binning_section(&parsed.sections).expect("decodes"),
+        None
+    );
+
+    let quantile = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1,
+        strategy: "quantile".to_string(),
+        max_data_bin: None,
+        cuts: Some(vec![vec![0.5, 1.5], vec![]]),
+        mins: None,
+        maxs: None,
+        categorical_features: Vec::new(),
+        unsupported_reason: None,
+    };
+    let with_binning =
+        artifact_with_feature_binning_section(&bytes, &quantile).expect("section attaches");
+    let parsed = deserialize_model_artifact_v1(&with_binning).expect("artifact decodes");
+    assert_eq!(parsed.contract.metadata, metadata);
+    assert_eq!(parsed.sections.len(), 3);
+    assert_eq!(parsed.sections[0].payload, vec![1_u8, 2, 3, 4]);
+    assert_eq!(
+        decode_optional_feature_binning_section(&parsed.sections).expect("decodes"),
+        Some(quantile)
+    );
+
+    // Attaching again replaces the section instead of adding a second one.
+    let linear = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1,
+        strategy: "linear".to_string(),
+        max_data_bin: Some(254),
+        cuts: None,
+        mins: Some(vec![0.0, -1.0]),
+        maxs: Some(vec![1.0, 1.0]),
+        categorical_features: vec![1],
+        unsupported_reason: None,
+    };
+    let replaced =
+        artifact_with_feature_binning_section(&with_binning, &linear).expect("section replaces");
+    let parsed = deserialize_model_artifact_v1(&replaced).expect("artifact decodes");
+    assert_eq!(parsed.sections.len(), 3);
+    assert_eq!(
+        decode_optional_feature_binning_section(&parsed.sections).expect("decodes"),
+        Some(linear)
+    );
+    assert_eq!(
+        ModelSectionKind::from_u32(16),
+        ModelSectionKind::FeatureBinning
+    );
+    assert_eq!(ModelSectionKind::FeatureBinning.to_u32(), 16);
+}
+
+#[test]
+fn feature_binning_payload_rejects_unknown_format_version() {
+    let payload = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1 + 1,
+        strategy: "prebinned".to_string(),
+        max_data_bin: None,
+        cuts: None,
+        mins: None,
+        maxs: None,
+        categorical_features: Vec::new(),
+        unsupported_reason: None,
+    };
+    let encoded = encode_feature_binning_payload(&payload);
+    assert!(decode_feature_binning_payload(&encoded).is_err());
+}
+
+#[test]
+fn feature_binning_section_rejects_non_finite_values() {
+    let metadata = sample_metadata();
+    let bytes = serialize_model_artifact_v1(
+        &metadata,
+        &[
+            (ModelSectionKind::Trees, vec![1_u8, 2, 3, 4]),
+            (ModelSectionKind::PredictorLayout, vec![9_u8, 8, 7]),
+        ],
+    )
+    .expect("artifact encodes");
+    let payload = FeatureBinningPayload {
+        format_version: FEATURE_BINNING_FORMAT_V1,
+        strategy: "linear".to_string(),
+        max_data_bin: Some(254),
+        cuts: None,
+        mins: Some(vec![0.0, f32::INFINITY]),
+        maxs: Some(vec![1.0, f32::NEG_INFINITY]),
+        categorical_features: Vec::new(),
+        unsupported_reason: None,
+    };
+    assert!(validate_feature_binning_payload(&payload).is_err());
+    assert!(artifact_with_feature_binning_section(&bytes, &payload).is_err());
 }

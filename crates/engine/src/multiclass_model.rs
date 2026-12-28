@@ -1,19 +1,31 @@
 use alloygbm_core::{
-    CategoricalStatePayloadV1, Device, DroMetadataPayload, LeafValue,
-    LinearLeafCoefficientsPayload, LinearLeafEntry, MODEL_FORMAT_V1, ModelMetadata,
-    ModelSectionKind, MorphMetadataPayload, NodeStats, SplitCandidate,
-    decode_optional_categorical_state_section_v1, decode_optional_dro_metadata_artifact_section,
+    CategoricalStatePayloadV1, DartTreeWeightsPayload, Device, DroMetadataPayload, LeafValue,
+    LinearLeafCoefficientsPayload, LinearLeafEntry, MAX_MODEL_CLASSES, MAX_MODEL_FEATURES,
+    MAX_MODEL_STUMPS, MODEL_FORMAT_V1, ModelMetadata, ModelSectionKind, MorphMetadataPayload,
+    NativeCategoricalSplitsPayload, NeutralizationMetadataPayload, NodeStats, SplitCandidate,
+    decode_optional_any_neutralization_metadata_artifact_section,
+    decode_optional_categorical_state_section_v1, decode_optional_dart_tree_weights_section,
+    decode_optional_dro_metadata_artifact_section,
     decode_optional_linear_leaf_coefficients_section,
-    decode_optional_morph_metadata_artifact_section, deserialize_model_artifact_v1,
-    encode_categorical_state_payload_v1, encode_dro_metadata_payload,
+    decode_optional_morph_metadata_artifact_section,
+    decode_optional_native_categorical_splits_section, deserialize_model_artifact_v1,
+    encode_any_neutralization_metadata_section, encode_categorical_state_payload_v1,
+    encode_dart_tree_weights_payload, encode_dro_metadata_payload,
     encode_linear_leaf_coefficients_payload, encode_morph_metadata_payload,
-    serialize_model_artifact_v1, validate_categorical_state_payload_v1,
+    encode_native_categorical_splits_payload, serialize_model_artifact_v1,
+    validate_categorical_state_payload_v1,
 };
 
-use crate::artifact::{read_f32_le, read_u16_le, read_u32_le, required_single_section};
+use crate::artifact::{
+    decode_predictor_layout_payload, read_f32_le, read_u16_le, read_u32_le, required_single_section,
+};
 use crate::error::{EngineError, EngineResult};
 use crate::tree_node::TREE_NODE_STRIDE;
-use crate::{IterationDiagnostics, IterationStopReason, TrainedStump};
+use crate::{IterationDiagnostics, IterationStopReason, ResolvedTrainingPolicy, TrainedStump};
+
+/// Error for continuing or re-saving a multiclass model whose native
+/// categorical splits lost their category sets (saved before they were kept).
+pub const LEGACY_MULTICLASS_CATEGORICAL_MESSAGE: &str = "this multiclass model has native categorical splits but was saved before AlloyGBM kept their category sets; it predicts as it was saved, but re-saving or continuing training (init_model / warm_start) needs a retrain";
 
 /// Trained multi-class model: K tree sequences (one per class).
 #[derive(Debug, Clone, PartialEq)]
@@ -28,22 +40,32 @@ pub struct MultiClassTrainedModel {
     pub morph_metadata: Option<MorphMetadataPayload>,
     /// DRO leaf-solver metadata (None for standard leaf solving).
     pub dro_metadata: Option<DroMetadataPayload>,
+    /// Training-time `exposure_penalty` record (None unless that penalty was
+    /// active). Metadata only; prediction never reads it.
+    pub neutralization_metadata: Option<NeutralizationMetadataPayload>,
 }
 
 impl MultiClassTrainedModel {
     pub fn rounds_completed(&self) -> usize {
-        if self.class_stumps.is_empty() || self.class_stumps[0].is_empty() {
-            return 0;
-        }
-        // Count unique tree IDs in class 0's stumps
-        let mut max_tree_id = 0_u32;
-        for stump in &self.class_stumps[0] {
-            let tree_id = stump.split.node_id / TREE_NODE_STRIDE;
-            if tree_id > max_tree_id {
-                max_tree_id = tree_id;
-            }
-        }
-        max_tree_id as usize + 1
+        self.class_stumps
+            .iter()
+            .flat_map(|stumps| stumps.iter())
+            .map(|stump| stump.split.node_id / TREE_NODE_STRIDE)
+            .max()
+            .map(|max_tree_id| max_tree_id as usize + 1)
+            .unwrap_or(0)
+    }
+
+    /// Whether a native categorical split lost its category set: artifacts
+    /// written before multiclass models saved the `NativeCategoricalSplits`
+    /// section decode with categorical stumps that carry no bitset. Such a
+    /// model still predicts as it was saved, but it cannot be re-saved or
+    /// continued without retraining.
+    pub fn has_categorical_splits_without_bitsets(&self) -> bool {
+        self.class_stumps
+            .iter()
+            .flatten()
+            .any(|stump| stump.split.is_categorical && stump.split.categorical_bitset.is_none())
     }
 
     pub fn with_categorical_state(
@@ -58,6 +80,7 @@ impl MultiClassTrainedModel {
     }
 
     pub fn to_artifact_bytes(&self) -> EngineResult<Vec<u8>> {
+        validate_multiclass_model_for_serialization(self)?;
         let feature_count_u32 = u32::try_from(self.feature_count).map_err(|_| {
             EngineError::ContractViolation("feature_count exceeds u32::MAX".to_string())
         })?;
@@ -125,6 +148,57 @@ impl MultiClassTrainedModel {
             let categorical_payload = encode_categorical_state_payload_v1(categorical_state)?;
             sections.push((ModelSectionKind::CategoricalState, categorical_payload));
         }
+        if self.has_categorical_splits_without_bitsets() {
+            return Err(EngineError::ContractViolation(
+                LEGACY_MULTICLASS_CATEGORICAL_MESSAGE.to_string(),
+            ));
+        }
+        // Native categorical split bitsets. Stump indices are global over the
+        // class-major flattening, which is what the predictor reads. Without
+        // this section a categorical split loses its left-category set and
+        // routes every row by the bare threshold bin.
+        if self
+            .class_stumps
+            .iter()
+            .flatten()
+            .any(|s| s.split.is_categorical)
+        {
+            let mut native_categorical_feature_indices: Vec<u32> = self
+                .class_stumps
+                .iter()
+                .flatten()
+                .filter(|s| s.split.is_categorical)
+                .map(|s| s.split.feature_index)
+                .collect();
+            native_categorical_feature_indices.sort_unstable();
+            native_categorical_feature_indices.dedup();
+            let stump_bitsets: Vec<(u32, Vec<u8>)> = self
+                .class_stumps
+                .iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, s)| s.split.is_categorical)
+                .map(|(i, s)| {
+                    let index = u32::try_from(i).map_err(|_| {
+                        EngineError::ContractViolation(
+                            "multiclass stump index exceeds u32::MAX".to_string(),
+                        )
+                    })?;
+                    Ok((
+                        index,
+                        s.split.categorical_bitset.clone().unwrap_or_default(),
+                    ))
+                })
+                .collect::<EngineResult<_>>()?;
+            let payload = NativeCategoricalSplitsPayload {
+                native_categorical_feature_indices,
+                stump_bitsets,
+            };
+            sections.push((
+                ModelSectionKind::NativeCategoricalSplits,
+                encode_native_categorical_splits_payload(&payload)?,
+            ));
+        }
         // Morph metadata section (optional — only for morph-trained artifacts)
         if let Some(morph) = self.morph_metadata.as_ref() {
             sections.push((
@@ -138,6 +212,10 @@ impl MultiClassTrainedModel {
                 ModelSectionKind::DroMetadata,
                 encode_dro_metadata_payload(dro),
             ));
+        }
+        // Exposure-penalty neutralization record (optional — metadata only).
+        if let Some(neut) = self.neutralization_metadata.as_ref() {
+            sections.push(encode_any_neutralization_metadata_section(neut));
         }
         // Linear leaf coefficients section (optional — only for pl-tree artifacts)
         // Multi-class linear leaf serialization: use prefix-sum offsets so each class
@@ -188,12 +266,39 @@ impl MultiClassTrainedModel {
                 ));
             }
         }
+        // Reuse the optional per-stump DART overlay. Multiclass stump payloads
+        // are class-major, so the weights use the same class-major flattening.
+        if self
+            .class_stumps
+            .iter()
+            .flatten()
+            .any(|stump| (stump.tree_weight - 1.0).abs() > f32::EPSILON)
+        {
+            sections.push((
+                ModelSectionKind::DartTreeWeights,
+                encode_dart_tree_weights_payload(&DartTreeWeightsPayload {
+                    weights: self
+                        .class_stumps
+                        .iter()
+                        .flatten()
+                        .map(|stump| stump.tree_weight)
+                        .collect(),
+                }),
+            ));
+        }
 
         serialize_model_artifact_v1(&metadata, &sections).map_err(EngineError::from)
     }
 
     pub fn from_artifact_bytes(bytes: &[u8]) -> EngineResult<Self> {
         let parsed = deserialize_model_artifact_v1(bytes).map_err(EngineError::from)?;
+
+        if parsed.contract.metadata.objective != "multiclass_softmax" {
+            return Err(EngineError::ContractViolation(format!(
+                "MultiClassTrees requires objective multiclass_softmax, found {:?}",
+                parsed.contract.metadata.objective
+            )));
+        }
 
         let mc_section =
             required_single_section(&parsed.sections, ModelSectionKind::MultiClassTrees)?;
@@ -215,8 +320,45 @@ impl MultiClassTrainedModel {
         let num_classes = read_u32_le(payload, 4)? as usize;
         let feature_count = read_u32_le(payload, 8)? as usize;
 
+        if !(2..=MAX_MODEL_CLASSES).contains(&num_classes) {
+            return Err(EngineError::ContractViolation(format!(
+                "multiclass payload num_classes {num_classes} must be in [2, {MAX_MODEL_CLASSES}]"
+            )));
+        }
+        if feature_count == 0 || feature_count > MAX_MODEL_FEATURES {
+            return Err(EngineError::ContractViolation(format!(
+                "multiclass payload feature_count {feature_count} must be in [1, {MAX_MODEL_FEATURES}]"
+            )));
+        }
+        if parsed.contract.metadata.num_classes != Some(num_classes as u32) {
+            return Err(EngineError::ContractViolation(format!(
+                "metadata num_classes {:?} does not match multiclass payload num_classes {num_classes}",
+                parsed.contract.metadata.num_classes
+            )));
+        }
+        let metadata_feature_count = parsed.contract.metadata.feature_names.len();
+        if feature_count != metadata_feature_count {
+            return Err(EngineError::ContractViolation(format!(
+                "multiclass payload feature_count {feature_count} does not match metadata feature count {metadata_feature_count}"
+            )));
+        }
+        let layout_section =
+            required_single_section(&parsed.sections, ModelSectionKind::PredictorLayout)?;
+        let predictor_layout = decode_predictor_layout_payload(&layout_section.payload)?;
+        if predictor_layout.feature_count != feature_count {
+            return Err(EngineError::ContractViolation(format!(
+                "predictor layout feature_count {} does not match multiclass payload feature_count {feature_count}",
+                predictor_layout.feature_count
+            )));
+        }
+
         let baselines_start = MC_HEADER_SIZE;
-        let baselines_end = baselines_start + num_classes * 4;
+        let class_bytes = num_classes.checked_mul(4).ok_or_else(|| {
+            EngineError::ContractViolation("multiclass class table length overflow".to_string())
+        })?;
+        let baselines_end = baselines_start.checked_add(class_bytes).ok_or_else(|| {
+            EngineError::ContractViolation("multiclass baseline offset overflow".to_string())
+        })?;
         if payload.len() < baselines_end {
             return Err(EngineError::ContractViolation(
                 "multiclass trees payload too small for baselines".to_string(),
@@ -224,11 +366,19 @@ impl MultiClassTrainedModel {
         }
         let mut baseline_predictions = Vec::with_capacity(num_classes);
         for k in 0..num_classes {
-            baseline_predictions.push(read_f32_le(payload, baselines_start + k * 4)?);
+            let baseline = read_f32_le(payload, baselines_start + k * 4)?;
+            if !baseline.is_finite() {
+                return Err(EngineError::ContractViolation(format!(
+                    "multiclass baseline {k} must be finite"
+                )));
+            }
+            baseline_predictions.push(baseline);
         }
 
         let counts_start = baselines_end;
-        let counts_end = counts_start + num_classes * 4;
+        let counts_end = counts_start.checked_add(class_bytes).ok_or_else(|| {
+            EngineError::ContractViolation("multiclass stump count offset overflow".to_string())
+        })?;
         if payload.len() < counts_end {
             return Err(EngineError::ContractViolation(
                 "multiclass trees payload too small for stump counts".to_string(),
@@ -240,9 +390,23 @@ impl MultiClassTrainedModel {
         }
 
         const STUMP_SIZE: usize = 32;
-        let total_stumps: usize = stump_counts.iter().sum();
+        let total_stumps = stump_counts.iter().try_fold(0usize, |total, &count| {
+            total.checked_add(count).ok_or_else(|| {
+                EngineError::ContractViolation("multiclass stump count overflow".to_string())
+            })
+        })?;
+        if total_stumps > MAX_MODEL_STUMPS {
+            return Err(EngineError::ContractViolation(format!(
+                "multiclass stump count {total_stumps} exceeds maximum {MAX_MODEL_STUMPS}"
+            )));
+        }
         let stumps_start = counts_end;
-        let expected_len = stumps_start + total_stumps * STUMP_SIZE;
+        let stump_bytes = total_stumps.checked_mul(STUMP_SIZE).ok_or_else(|| {
+            EngineError::ContractViolation("multiclass stump payload length overflow".to_string())
+        })?;
+        let expected_len = stumps_start.checked_add(stump_bytes).ok_or_else(|| {
+            EngineError::ContractViolation("multiclass payload length overflow".to_string())
+        })?;
         if payload.len() != expected_len {
             return Err(EngineError::ContractViolation(format!(
                 "multiclass trees payload length {} does not match expected {expected_len}",
@@ -259,6 +423,11 @@ impl MultiClassTrainedModel {
                 let feature_index = read_u32_le(payload, offset + 4)?;
                 let threshold_bin = read_u16_le(payload, offset + 8)?;
                 let flags = read_u16_le(payload, offset + 10)?;
+                if flags & !3 != 0 {
+                    return Err(EngineError::ContractViolation(format!(
+                        "multiclass stump contains unsupported flags {flags:#x}"
+                    )));
+                }
                 let default_left = (flags & 1) != 0;
                 let is_categorical = (flags & 2) != 0;
                 let gain = read_f32_le(payload, offset + 12)?;
@@ -266,6 +435,20 @@ impl MultiClassTrainedModel {
                 let right_leaf_value = read_f32_le(payload, offset + 20)?;
                 let left_count = read_u32_le(payload, offset + 24)?;
                 let right_count = read_u32_le(payload, offset + 28)?;
+
+                if feature_index as usize >= feature_count {
+                    return Err(EngineError::ContractViolation(format!(
+                        "multiclass stump split feature_index {feature_index} exceeds model feature_count {feature_count}"
+                    )));
+                }
+                if !gain.is_finite()
+                    || !left_leaf_value.is_finite()
+                    || !right_leaf_value.is_finite()
+                {
+                    return Err(EngineError::ContractViolation(
+                        "multiclass stump contains non-finite gain or leaf value".to_string(),
+                    ));
+                }
 
                 stumps.push(TrainedStump {
                     split: SplitCandidate {
@@ -302,10 +485,52 @@ impl MultiClassTrainedModel {
         let categorical_state =
             decode_optional_categorical_state_section_v1(&parsed.sections, feature_count)?;
 
+        if let Some(cat_payload) =
+            decode_optional_native_categorical_splits_section(&parsed.sections)
+                .map_err(EngineError::from)?
+        {
+            let mut bitsets: std::collections::HashMap<u32, Vec<u8>> =
+                cat_payload.stump_bitsets.into_iter().collect();
+            if let Some(&stump_index) = bitsets.keys().find(|&&i| i as usize >= total_stumps) {
+                return Err(EngineError::ContractViolation(format!(
+                    "native categorical stump index {stump_index} exceeds multiclass stump count {total_stumps}"
+                )));
+            }
+            for (index, stump) in class_stumps.iter_mut().flatten().enumerate() {
+                if let Some(bitset) = bitsets.remove(&(index as u32)) {
+                    if !stump.split.is_categorical {
+                        return Err(EngineError::ContractViolation(format!(
+                            "native categorical stump index {index} targets a non-categorical split"
+                        )));
+                    }
+                    stump.split.categorical_bitset = Some(bitset);
+                }
+            }
+        }
+
         let morph_metadata = decode_optional_morph_metadata_artifact_section(&parsed.sections)
             .map_err(EngineError::from)?;
         let dro_metadata = decode_optional_dro_metadata_artifact_section(&parsed.sections)
             .map_err(EngineError::from)?;
+        let neutralization_metadata =
+            decode_optional_any_neutralization_metadata_artifact_section(&parsed.sections)
+                .map_err(EngineError::from)?;
+
+        // Pre-DART multiclass artifacts have no overlay and retain the 1.0
+        // defaults assigned while decoding MultiClassTrees.
+        if let Some(dart_payload) = decode_optional_dart_tree_weights_section(&parsed.sections)
+            .map_err(EngineError::from)?
+        {
+            if dart_payload.weights.len() != total_stumps {
+                return Err(EngineError::ContractViolation(format!(
+                    "multiclass DartTreeWeights length {} != flattened stump count {total_stumps}",
+                    dart_payload.weights.len(),
+                )));
+            }
+            for (stump, &weight) in class_stumps.iter_mut().flatten().zip(&dart_payload.weights) {
+                stump.tree_weight = weight;
+            }
+        }
 
         // Decode optional linear leaf coefficients and backfill class_stumps.
         // Global stump index uses prefix-sum offsets (same encoding as serialization).
@@ -318,19 +543,29 @@ impl MultiClassTrainedModel {
             }
             for entry in ll_payload.entries {
                 let global_idx = entry.stump_idx as usize;
+                if global_idx >= total_stumps {
+                    return Err(EngineError::ContractViolation(format!(
+                        "linear leaf stump index {} exceeds multiclass stump count {total_stumps}",
+                        entry.stump_idx
+                    )));
+                }
                 let class_idx = prefix[1..].partition_point(|&p| p <= global_idx);
-                if class_idx < class_stumps.len() {
-                    let stump_idx = global_idx - prefix[class_idx];
-                    if stump_idx < class_stumps[class_idx].len() {
-                        if let Some(ll) = entry.left_leaf {
-                            class_stumps[class_idx][stump_idx].left_leaf_value =
-                                LeafValue::Linear(ll);
-                        }
-                        if let Some(rl) = entry.right_leaf {
-                            class_stumps[class_idx][stump_idx].right_leaf_value =
-                                LeafValue::Linear(rl);
-                        }
-                    }
+                let stump_idx = global_idx - prefix[class_idx];
+                if let Some(ll) = entry.left_leaf {
+                    validate_multiclass_linear_leaf_features(
+                        &ll.regressor_features,
+                        feature_count,
+                        entry.stump_idx,
+                    )?;
+                    class_stumps[class_idx][stump_idx].left_leaf_value = LeafValue::Linear(ll);
+                }
+                if let Some(rl) = entry.right_leaf {
+                    validate_multiclass_linear_leaf_features(
+                        &rl.regressor_features,
+                        feature_count,
+                        entry.stump_idx,
+                    )?;
+                    class_stumps[class_idx][stump_idx].right_leaf_value = LeafValue::Linear(rl);
                 }
             }
         }
@@ -344,8 +579,109 @@ impl MultiClassTrainedModel {
             objective: parsed.contract.metadata.objective.clone(),
             morph_metadata,
             dro_metadata,
+            neutralization_metadata,
         })
     }
+}
+
+fn validate_multiclass_linear_leaf_features(
+    regressor_features: &[u32],
+    feature_count: usize,
+    stump_index: u32,
+) -> EngineResult<()> {
+    for &feature_index in regressor_features {
+        if feature_index as usize >= feature_count {
+            return Err(EngineError::ContractViolation(format!(
+                "linear leaf stump index {stump_index} regressor feature_index {feature_index} exceeds model feature_count {feature_count}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_multiclass_model_for_serialization(model: &MultiClassTrainedModel) -> EngineResult<()> {
+    if model.objective != "multiclass_softmax" {
+        return Err(EngineError::ContractViolation(format!(
+            "MultiClassTrees requires objective multiclass_softmax, found {:?}",
+            model.objective
+        )));
+    }
+    if !(2..=MAX_MODEL_CLASSES).contains(&model.num_classes) {
+        return Err(EngineError::ContractViolation(format!(
+            "num_classes {} must be in [2, {MAX_MODEL_CLASSES}]",
+            model.num_classes
+        )));
+    }
+    if model.feature_count == 0 || model.feature_count > MAX_MODEL_FEATURES {
+        return Err(EngineError::ContractViolation(format!(
+            "feature_count {} must be in [1, {MAX_MODEL_FEATURES}]",
+            model.feature_count
+        )));
+    }
+    if model.baseline_predictions.len() != model.num_classes
+        || model.class_stumps.len() != model.num_classes
+    {
+        return Err(EngineError::ContractViolation(format!(
+            "num_classes {} must match baseline count {} and class stump table count {}",
+            model.num_classes,
+            model.baseline_predictions.len(),
+            model.class_stumps.len()
+        )));
+    }
+    if model
+        .baseline_predictions
+        .iter()
+        .any(|value| !value.is_finite())
+    {
+        return Err(EngineError::ContractViolation(
+            "multiclass baselines must be finite".to_string(),
+        ));
+    }
+    let total_stumps = model
+        .class_stumps
+        .iter()
+        .try_fold(0usize, |total, stumps| total.checked_add(stumps.len()))
+        .ok_or_else(|| {
+            EngineError::ContractViolation("multiclass stump count overflow".to_string())
+        })?;
+    if total_stumps > MAX_MODEL_STUMPS {
+        return Err(EngineError::ContractViolation(format!(
+            "multiclass stump count {total_stumps} exceeds maximum {MAX_MODEL_STUMPS}"
+        )));
+    }
+    for (stump_index, stump) in model.class_stumps.iter().flatten().enumerate() {
+        if stump.split.feature_index as usize >= model.feature_count {
+            return Err(EngineError::ContractViolation(format!(
+                "stump {stump_index} split feature_index {} exceeds model feature_count {}",
+                stump.split.feature_index, model.feature_count
+            )));
+        }
+        if !stump.split.gain.is_finite()
+            || !stump.left_leaf_value.as_scalar().is_finite()
+            || !stump.right_leaf_value.as_scalar().is_finite()
+            || !stump.tree_weight.is_finite()
+            || stump.tree_weight < 0.0
+        {
+            return Err(EngineError::ContractViolation(format!(
+                "stump {stump_index} contains invalid gain, leaf value, or tree weight"
+            )));
+        }
+        if let LeafValue::Linear(leaf) = &stump.left_leaf_value {
+            validate_multiclass_linear_leaf_features(
+                &leaf.regressor_features,
+                model.feature_count,
+                stump_index as u32,
+            )?;
+        }
+        if let LeafValue::Linear(leaf) = &stump.right_leaf_value {
+            validate_multiclass_linear_leaf_features(
+                &leaf.regressor_features,
+                model.feature_count,
+                stump_index as u32,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Summary from a multi-class training run.
@@ -354,6 +690,7 @@ pub struct MultiClassIterationRunSummary {
     pub model: MultiClassTrainedModel,
     pub rounds_requested: usize,
     pub effective_round_cap: usize,
+    pub resolved_training_policy: ResolvedTrainingPolicy,
     pub rounds_completed: usize,
     pub stop_reason: IterationStopReason,
     pub initial_loss: f32,

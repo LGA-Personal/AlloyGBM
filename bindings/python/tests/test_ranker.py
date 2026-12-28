@@ -37,6 +37,7 @@ class GBMRankerObjectiveTests(unittest.TestCase):
         "rank:xendcg",
         "queryrmse",
         "yetirank",
+        "rank:ndcg_smoothed",
     ]
 
     def test_all_objectives_train_without_error(self) -> None:
@@ -52,8 +53,9 @@ class GBMRankerObjectiveTests(unittest.TestCase):
                 )
                 ranker.fit(X, y, group=group)
                 preds = ranker.predict(X)
+                self.assertIsInstance(preds, np.ndarray)
                 self.assertEqual(len(preds), len(y))
-                self.assertTrue(all(isinstance(p, float) for p in preds))
+                self.assertTrue(np.issubdtype(preds.dtype, np.floating))
 
     def test_objective_name_mapping(self) -> None:
         self.assertEqual(GBMRanker(ranking_objective="rank:ndcg")._objective_name(), "rank_ndcg")
@@ -61,10 +63,44 @@ class GBMRankerObjectiveTests(unittest.TestCase):
         self.assertEqual(GBMRanker(ranking_objective="rank:xendcg")._objective_name(), "rank_xendcg")
         self.assertEqual(GBMRanker(ranking_objective="queryrmse")._objective_name(), "queryrmse")
         self.assertEqual(GBMRanker(ranking_objective="yetirank")._objective_name(), "yetirank")
+        self.assertEqual(
+            GBMRanker(ranking_objective="rank:ndcg_smoothed")._objective_name(),
+            "rank_ndcg_smoothed",
+        )
+
+    def test_yetirank_differs_from_ndcg_smoothed_and_learns(self) -> None:
+        # "yetirank" was LambdaMART on noise-smoothed scores up to v1.0.0; that
+        # objective is now "rank:ndcg_smoothed" and "yetirank" is the published
+        # YetiRank, so the two train different models.
+        X, y, group = _make_ranking_dataset(n_queries=30)
+        preds = {}
+        for obj in ("yetirank", "rank:ndcg_smoothed"):
+            ranker = GBMRanker(
+                ranking_objective=obj,
+                n_estimators=20,
+                seed=7,
+                training_policy="manual",
+                min_split_gain=0.0,
+            )
+            ranker.fit(X, y, group=group)
+            preds[obj] = ranker.predict(X)
+            self.assertGreater(ndcg(y, preds[obj], group=group, k=10), 0.9)
+        self.assertFalse(np.allclose(preds["yetirank"], preds["rank:ndcg_smoothed"]))
+
+    def test_yetirank_is_reproducible_for_a_seed(self) -> None:
+        X, y, group = _make_ranking_dataset()
+        runs = []
+        for _ in range(2):
+            ranker = GBMRanker(ranking_objective="yetirank", n_estimators=10, seed=3)
+            ranker.fit(X, y, group=group)
+            runs.append(ranker.predict(X))
+        np.testing.assert_array_equal(runs[0], runs[1])
 
     def test_invalid_objective_raises(self) -> None:
+        X, y, group = _make_ranking_dataset()
+        ranker = GBMRanker(ranking_objective="invalid")
         with self.assertRaisesRegex(ValueError, "ranking_objective"):
-            GBMRanker(ranking_objective="invalid")
+            ranker.fit(X, y, group=group)
 
     def test_group_required(self) -> None:
         X, y, _group = _make_ranking_dataset()
@@ -93,6 +129,18 @@ class GBMRankerObjectiveTests(unittest.TestCase):
         ranker.fit(X_shuffled, y_shuffled, group=group_shuffled)
         preds = ranker.predict(X_shuffled)
         self.assertEqual(len(preds), len(y))
+
+    def test_predict_returns_numpy_array(self) -> None:
+        x = np.asarray([[0.0], [1.0], [2.0], [3.0]], dtype=np.float32)
+        y = np.asarray([0.0, 1.0, 0.0, 1.0], dtype=np.float32)
+        group = [0, 0, 1, 1]
+        model = GBMRanker(n_estimators=3, max_depth=2).fit(x, y, group=group)
+
+        predictions = model.predict(x)
+
+        self.assertIsInstance(predictions, np.ndarray)
+        self.assertEqual(predictions.shape, (4,))
+        self.assertTrue(np.issubdtype(predictions.dtype, np.floating))
 
 
 class GBMRankerEarlyStoppingTests(unittest.TestCase):
@@ -179,6 +227,65 @@ class GBMRankerSerializationTests(unittest.TestCase):
         params = ranker.get_params()
         self.assertEqual(params["ranking_objective"], "yetirank")
 
+    def test_ranking_sigma_param_roundtrip(self) -> None:
+        import inspect
+
+        ranker = GBMRanker(ranking_sigma=0.75)
+
+        self.assertEqual(ranker.ranking_sigma, 0.75)
+        self.assertEqual(ranker.get_params()["ranking_sigma"], 0.75)
+        self.assertIn("ranking_sigma", inspect.signature(GBMRanker.__init__).parameters)
+        self.assertIn("ranking_sigma=0.75", repr(ranker))
+
+        ranker.set_params(ranking_sigma=1.5)
+        self.assertEqual(ranker.ranking_sigma, 1.5)
+
+    def test_lambdarank_truncation_level_param_roundtrip(self) -> None:
+        import inspect
+
+        ranker = GBMRanker(lambdarank_truncation_level=3, lambdarank_normalize=True)
+
+        self.assertEqual(ranker.lambdarank_truncation_level, 3)
+        self.assertTrue(ranker.lambdarank_normalize)
+        self.assertEqual(ranker.get_params()["lambdarank_truncation_level"], 3)
+        self.assertTrue(ranker.get_params()["lambdarank_normalize"])
+        self.assertIn(
+            "lambdarank_truncation_level",
+            inspect.signature(GBMRanker.__init__).parameters,
+        )
+        self.assertIn(
+            "lambdarank_normalize",
+            inspect.signature(GBMRanker.__init__).parameters,
+        )
+        self.assertIn("lambdarank_truncation_level=3", repr(ranker))
+        self.assertIn("lambdarank_normalize=True", repr(ranker))
+
+        ranker.set_params(lambdarank_truncation_level=None)
+        self.assertIsNone(ranker.lambdarank_truncation_level)
+        ranker.set_params(lambdarank_normalize=False)
+        self.assertFalse(ranker.lambdarank_normalize)
+
+    def test_lambdarank_truncation_level_validation(self) -> None:
+        X, y, group = _make_ranking_dataset()
+        for invalid in (0, -1, 1.5, float("inf")):
+            with self.subTest(invalid=invalid):
+                ranker = GBMRanker(lambdarank_truncation_level=invalid)
+                with self.assertRaisesRegex(ValueError, "lambdarank_truncation_level"):
+                    ranker.fit(X, y, group=group)
+        for invalid in (0, 1, "yes"):
+            with self.subTest(invalid=invalid):
+                ranker = GBMRanker(lambdarank_normalize=invalid)
+                with self.assertRaisesRegex(ValueError, "lambdarank_normalize"):
+                    ranker.fit(X, y, group=group)
+
+    def test_ranking_sigma_validation(self) -> None:
+        X, y, group = _make_ranking_dataset()
+        for invalid in (0.0, -1.0, float("inf")):
+            with self.subTest(invalid=invalid):
+                ranker = GBMRanker(ranking_sigma=invalid)
+                with self.assertRaisesRegex(ValueError, "ranking_sigma"):
+                    ranker.fit(X, y, group=group)
+
     def test_set_params_ranking_objective(self) -> None:
         ranker = GBMRanker(ranking_objective="rank:ndcg")
         ranker.set_params(ranking_objective="rank:pairwise")
@@ -189,6 +296,57 @@ class GBMRankerSerializationTests(unittest.TestCase):
         r = repr(ranker)
         self.assertIn("GBMRanker(", r)
         self.assertIn("ranking_objective='rank:ndcg'", r)
+
+    def test_ranking_sigma_changes_pairwise_fit(self) -> None:
+        X, y, group = _make_ranking_dataset(n_queries=6, docs_per_query=5, seed=11)
+        common = dict(
+            ranking_objective="rank:pairwise",
+            n_estimators=6,
+            learning_rate=0.2,
+            max_depth=3,
+            training_policy="manual",
+            seed=11,
+        )
+        low_sigma = GBMRanker(**common, ranking_sigma=0.5).fit(X, y, group=group)
+        high_sigma = GBMRanker(**common, ranking_sigma=2.0).fit(X, y, group=group)
+
+        diff = np.abs(np.asarray(low_sigma.predict(X)) - np.asarray(high_sigma.predict(X)))
+        self.assertGreater(float(diff.mean()), 1e-6)
+
+    def test_lambdarank_truncation_level_changes_ndcg_fit(self) -> None:
+        X, y, group = _make_ranking_dataset(n_queries=8, docs_per_query=6, seed=9)
+        common = dict(
+            ranking_objective="rank:ndcg",
+            n_estimators=8,
+            learning_rate=0.2,
+            max_depth=3,
+            training_policy="manual",
+            seed=9,
+        )
+        full = GBMRanker(**common).fit(X, y, group=group)
+        top2 = GBMRanker(**common, lambdarank_truncation_level=2).fit(X, y, group=group)
+
+        diff = np.abs(np.asarray(full.predict(X)) - np.asarray(top2.predict(X)))
+        self.assertGreater(float(diff.mean()), 1e-6)
+
+    def test_lambdarank_normalize_changes_ndcg_fit(self) -> None:
+        X, y, group = _make_ranking_dataset(n_queries=8, docs_per_query=6, seed=11)
+        common = dict(
+            ranking_objective="rank:ndcg",
+            n_estimators=8,
+            learning_rate=0.2,
+            max_depth=3,
+            training_policy="manual",
+            seed=11,
+        )
+        # `lambdarank_normalize` defaults to True since v1.0.0, so the
+        # unnormalized arm has to opt out explicitly for this to compare the
+        # two objectives rather than a model against itself.
+        unnormalized = GBMRanker(**common, lambdarank_normalize=False).fit(X, y, group=group)
+        normalized = GBMRanker(**common, lambdarank_normalize=True).fit(X, y, group=group)
+
+        diff = np.abs(np.asarray(unnormalized.predict(X)) - np.asarray(normalized.predict(X)))
+        self.assertGreater(float(diff.mean()), 1e-6)
 
 
 class GBMRankerAutoPolicyRegressionTests(unittest.TestCase):

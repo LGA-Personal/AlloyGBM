@@ -1,40 +1,60 @@
-use crate::callbacks::{CustomPythonMetricCallback, CustomPythonObjective};
+use crate::callbacks::{CustomPythonMetricCallback, CustomPythonObjective, PythonRoundObserver};
 use crate::categorical_bridge::{
-    apply_bridge_pre_target_neutralization, apply_categorical_encoding_to_training_matrices_multi,
+    TargetEncodedFeatureBins, apply_bridge_pre_target_neutralization,
+    apply_categorical_encoding_to_training_matrices_multi,
     apply_categorical_encoding_to_validation_matrices_multi, flatten_rows,
     resolve_categorical_spec, resolve_categorical_specs_from_params,
     validate_bridge_pre_target_neutralization_support,
 };
 use crate::errors::engine_error_to_pyerr;
 use crate::params::{
-    build_train_params, parse_boosting_mode, parse_dro_config, parse_factor_exposure_matrix,
-    parse_leaf_model, parse_leaf_solver, parse_morph_config_from_pydict,
-    parse_neutralization_config, parse_training_policy, parse_tree_growth,
-    validate_neutralization_leaf_model,
+    build_train_params, parse_boosting_mode, parse_dro_config, parse_era_split_config,
+    parse_factor_exposure_matrix, parse_leaf_model, parse_leaf_solver,
+    parse_morph_config_from_pydict, parse_multiclass_hessian, parse_multiclass_sketch,
+    parse_multiclass_strategy, parse_neutralization_config, parse_training_policy,
+    parse_tree_growth, validate_neutralization_leaf_model,
 };
-use crate::pyclasses::{NativeTrainingResult, NativeTrainingSummary, diagnostics_to_native};
+use crate::pyclasses::{
+    NativeFeatureBundlingDiagnostics, NativeResolvedTrainingPolicy, NativeTrainingResult,
+    NativeTrainingSummary, diagnostics_to_native,
+};
 use crate::quantization::{
     ContinuousBinningStrategy, parse_continuous_binning_strategy,
     prepare_training_matrices_from_dense_values, prepare_validation_matrices_from_dense_values,
 };
+use crate::threading::{FitThreadCount, install_in_fit_pool};
 use crate::{DEFAULT_TRAIN_ROUNDS, MAX_SUPPORTED_TRAIN_ROUNDS};
 
 use alloygbm_backend_cpu::CpuBackend;
 use alloygbm_core::{
-    DatasetMatrix, FactorExposureMatrix, NeutralizationKind, TrainParams, TreeGrowth,
+    BinnedLayout, BinnedMatrix, DatasetMatrix, FactorExposureMatrix, FeatureBundleMap,
+    NeutralizationKind, TrainParams, TreeGrowth, count_exact_feature_bundle_conflicts,
+    discover_exact_feature_bundles,
 };
 use alloygbm_engine::{
     BinaryCrossEntropyObjective, CategoricalFeatureInfo, CategoricalTargetEncodingSpec,
     EngineError, GammaObjective, IterationRunSummary, LambdaMARTObjective,
     MultiClassIterationRunSummary, MultiClassSoftmaxObjective, MultiClassTrainedModel,
-    MultiClassWarmStartState, ObjectiveOps, PairwiseRankingObjective, PerRoundMetricCallback,
-    PoissonObjective, QuantileObjective, QueryRMSEObjective, SquaredErrorObjective, TrainedModel,
-    Trainer, TrainingPolicyMode, TweedieObjective, WarmStartState, XeNDCGObjective,
-    YetiRankObjective,
+    MultiClassWarmStartState, ObjectiveFamily, PairwiseRankingObjective, PerRoundMetricCallback,
+    PoissonObjective, QuantileObjective, QueryRMSEObjective, SmoothedNdcgObjective,
+    SquaredErrorObjective, TrainedModel, Trainer, TrainingPolicyMode, TweedieObjective,
+    WarmStartState, XeNDCGObjective, YETIRANK_DEFAULT_PERMUTATIONS, YetiRankObjective,
 };
+use numpy::{PyArray2, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use std::time::Instant;
+
+fn replace_with_exact_feature_bundles(
+    matrix: &mut BinnedMatrix,
+    map: FeatureBundleMap,
+) -> Result<(), EngineError> {
+    let placeholder = BinnedMatrix::new_from_column_major(1, 1, 1, vec![0])?;
+    let unbundled = std::mem::replace(matrix, placeholder);
+    *matrix = unbundled.with_exact_feature_bundles(map)?;
+    Ok(())
+}
 
 fn build_native_training_summary_from_multiclass(
     summary: &MultiClassIterationRunSummary,
@@ -68,6 +88,9 @@ fn build_native_training_summary_from_multiclass(
         custom_metric_values: summary.custom_metric_per_round.clone(),
         custom_metric_name: summary.custom_metric_name.clone(),
         diagnostics_per_round: diagnostics_to_native(&summary.diagnostics_per_round),
+        resolved_training_policy: NativeResolvedTrainingPolicy::from(
+            &summary.resolved_training_policy,
+        ),
     }
 }
 
@@ -103,7 +126,63 @@ fn build_native_training_summary(
         custom_metric_values: summary.custom_metric_per_round.clone(),
         custom_metric_name: summary.custom_metric_name.clone(),
         diagnostics_per_round: diagnostics_to_native(&summary.diagnostics_per_round),
+        resolved_training_policy: NativeResolvedTrainingPolicy::from(
+            &summary.resolved_training_policy,
+        ),
     }
+}
+
+fn multiclass_warm_start_dart_weights(
+    model: &MultiClassTrainedModel,
+) -> Result<Option<Vec<f32>>, EngineError> {
+    if !model
+        .class_stumps
+        .iter()
+        .flatten()
+        .any(|stump| (stump.tree_weight - 1.0).abs() > f32::EPSILON)
+    {
+        return Ok(None);
+    }
+
+    let round_count = model.rounds_completed();
+    let class_count = model.num_classes;
+    let mut weights = vec![1.0_f32; round_count * class_count];
+    const TREE_NODE_STRIDE: u32 = 1 << 20;
+
+    for (class_k, stumps) in model.class_stumps.iter().enumerate() {
+        let mut start = 0_usize;
+        let mut previous_tree_id = None;
+        while start < stumps.len() {
+            let tree_id = (stumps[start].split.node_id / TREE_NODE_STRIDE) as usize;
+            if tree_id >= round_count {
+                return Err(EngineError::ContractViolation(format!(
+                    "multiclass warm-start class {class_k} tree_id {tree_id} is outside round count {round_count}"
+                )));
+            }
+            if previous_tree_id.is_some_and(|previous| tree_id <= previous) {
+                return Err(EngineError::ContractViolation(format!(
+                    "multiclass warm-start class {class_k} tree ids must be strictly increasing"
+                )));
+            }
+            let tree_weight = stumps[start].tree_weight;
+            let mut end = start + 1;
+            while end < stumps.len()
+                && (stumps[end].split.node_id / TREE_NODE_STRIDE) as usize == tree_id
+            {
+                if (stumps[end].tree_weight - tree_weight).abs() > f32::EPSILON {
+                    return Err(EngineError::ContractViolation(format!(
+                        "multiclass warm-start class {class_k} tree {tree_id} has inconsistent stump weights"
+                    )));
+                }
+                end += 1;
+            }
+            weights[tree_id * class_count + class_k] = tree_weight;
+            previous_tree_id = Some(tree_id);
+            start = end;
+        }
+    }
+
+    Ok(Some(weights))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -130,14 +209,39 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     store_node_debug_stats: bool,
     continuous_binning_strategy: ContinuousBinningStrategy,
     continuous_binning_max_bins: usize,
+    quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
+    feature_bundling: &str,
     objective: &str,
+    ranking_sigma: f32,
+    lambdarank_truncation_level: Option<usize>,
+    lambdarank_normalize: bool,
     init_artifact_bytes: Option<&[u8]>,
     num_classes: Option<usize>,
     custom_objective_fn: Option<Py<PyAny>>,
     custom_loss_fn: Option<Py<PyAny>>,
     custom_metric_fn: Option<Py<PyAny>>,
     max_cat_threshold: usize,
+    init_continuous_feature_quantile_cuts: Option<&[Vec<f32>]>,
+    max_fit_seconds: Option<f64>,
+    eras: Option<Vec<i64>>,
+    round_observer: Option<std::sync::Arc<dyn alloygbm_engine::RoundObserver>>,
 ) -> Result<NativeTrainingResult, EngineError> {
+    if !matches!(feature_bundling, "off" | "exact") {
+        return Err(EngineError::InvalidConfig(format!(
+            "feature_bundling must be 'off' or 'exact', got '{feature_bundling}'"
+        )));
+    }
+    if let Some(ref era_values) = eras
+        && era_values.len() != row_count
+    {
+        return Err(EngineError::InvalidConfig(format!(
+            "eras length {} does not match row_count {row_count}",
+            era_values.len()
+        )));
+    }
+    let mut feature_bundling_diagnostics =
+        NativeFeatureBundlingDiagnostics::inactive(feature_count);
     let bridge_start = Instant::now();
     // Warm-start with neutralization is supported as of v0.7.1.  The Python
     // wrapper enforces that callers supply the same `factor_exposures`
@@ -148,8 +252,12 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     // exposures — so resumed training sees the same residualized target
     // stream as a fresh fit of `N + M` rounds.
     let is_linear_leaf = params.leaf_model == alloygbm_core::LeafModelKind::Linear;
+    let is_exposure_feature_only = params.neutralization_config.is_some_and(|config| {
+        config.kind == NeutralizationKind::ExposurePenalty && config.split_penalty > 0.0
+    }) && factor_exposures.is_none();
     // Dense float values are needed for categorical target encoding.  For linear-leaf
-    // training we need the raw feature values separately (see post-processing below).
+    // and feature-only exposure_penalty training we need the raw feature values
+    // separately (see post-processing below).
     let need_dense_values = !categorical_specs.is_empty();
     let mut prepared = prepare_training_matrices_from_dense_values(
         values,
@@ -161,16 +269,21 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
         group_id,
         continuous_binning_strategy,
         continuous_binning_max_bins,
+        quantile_sketch_max_rows,
+        tail_bin_fraction,
         need_dense_values,
+        BinnedLayout::ColumnMajor,
+        init_continuous_feature_quantile_cuts,
     )?;
     prepared.dataset.factor_exposures = factor_exposures;
 
-    // For linear-leaf training the engine reads `dataset.matrix.values` as raw (float)
-    // feature values inside `build_linear_histograms_cpu`.  The preparation step above
-    // stores *bin indices* as f32 when `need_dense_values=true` (for categorical
-    // encoding), so we must replace the DatasetMatrix with the original floats here.
-    // Categorical encoding runs afterwards and will overwrite its own columns.
-    if is_linear_leaf {
+    // For linear-leaf and feature-only exposure_penalty training the engine reads
+    // `dataset.matrix.values` as raw (float) feature values.  The preparation step
+    // above stores *bin indices* as f32 when `need_dense_values=true` (for
+    // categorical encoding), so we must replace the DatasetMatrix with the original
+    // floats here.  Categorical encoding runs afterwards and will overwrite its own
+    // columns.
+    if is_linear_leaf || is_exposure_feature_only {
         prepared.dataset.matrix = DatasetMatrix::new(row_count, feature_count, values.to_vec())?;
     }
 
@@ -186,9 +299,6 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
         apply_bridge_pre_target_neutralization(&mut prepared, config)?;
         params.neutralization_config = None;
     }
-
-    let training_targets_for_validation = prepared.dataset.targets.clone();
-    let training_time_index_for_validation = prepared.dataset.time_index.clone();
 
     // Split categorical features into native (low cardinality) and target-encoded (high cardinality).
     let mut native_cat_mappings: std::collections::HashMap<
@@ -234,7 +344,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                 // Update max_bin if categories exceed current max.
                 let cat_max_bin = (num_unique - 1) as u16;
                 if cat_max_bin > prepared.binned_matrix.max_bin {
-                    prepared.binned_matrix.max_bin = cat_max_bin;
+                    prepared.binned_matrix.set_max_bin(cat_max_bin);
                 }
 
                 native_cat_infos.push(CategoricalFeatureInfo {
@@ -252,16 +362,23 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     }
 
     let mut categorical_state = None;
+    let mut target_encoded_bins = Vec::new();
     if !target_encoding_specs.is_empty() {
-        let (encoded_prepared, state) = apply_categorical_encoding_to_training_matrices_multi(
-            prepared,
-            &target_encoding_specs,
-        )?;
+        let (encoded_prepared, state, feature_bins) =
+            apply_categorical_encoding_to_training_matrices_multi(
+                prepared,
+                &target_encoding_specs,
+            )?;
         prepared = encoded_prepared;
         categorical_state = Some(state);
+        target_encoded_bins = feature_bins;
     }
 
-    let validation_prepared = match (validation_values, validation_row_count, validation_targets) {
+    let mut validation_prepared = match (
+        validation_values,
+        validation_row_count,
+        validation_targets,
+    ) {
         (Some(values), Some(row_count), Some(targets)) => {
             if feature_count == 0 {
                 return Err(EngineError::ContractViolation(
@@ -281,6 +398,14 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                 need_dense_values,
                 continuous_binning_max_bins,
             )?;
+            // Mirror the training matrix: linear leaves evaluate raw feature values,
+            // but with `need_dense_values` the prepared matrix holds bin indices.
+            // Without this the in-training validation curve (and so early stopping
+            // and the auto-rounds holdout) scores linear leaves on bin indices.
+            if is_linear_leaf {
+                prepared_validation.dataset.matrix =
+                    DatasetMatrix::new(row_count, feature_count, values.to_vec())?;
+            }
 
             if !categorical_specs.is_empty() {
                 if validation_categorical_values_list.len() != categorical_specs.len() {
@@ -305,7 +430,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                         let num_unique = cat_to_id.len();
                         let cat_max_bin = (num_unique - 1) as u16;
                         if cat_max_bin > prepared_validation.binned_matrix.max_bin {
-                            prepared_validation.binned_matrix.max_bin = cat_max_bin;
+                            prepared_validation.binned_matrix.set_max_bin(cat_max_bin);
                         }
                         for (row_idx, cat_name) in val_cats.iter().enumerate() {
                             if row_idx < val_row_count {
@@ -343,10 +468,8 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                             .collect();
                     prepared_validation = apply_categorical_encoding_to_validation_matrices_multi(
                         prepared_validation,
-                        &target_encoding_specs,
+                        &target_encoded_bins,
                         &validation_te_specs,
-                        &training_targets_for_validation,
-                        training_time_index_for_validation.as_deref(),
                     )?;
                 }
             }
@@ -359,6 +482,57 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
             ));
         }
     };
+
+    if feature_bundling == "exact" {
+        let mut excluded_features = vec![false; feature_count];
+        for spec in &categorical_specs {
+            excluded_features[spec.feature_index] = true;
+        }
+        for (feature, &constraint) in params.monotone_constraints.iter().enumerate() {
+            if constraint != 0 && feature < feature_count {
+                excluded_features[feature] = true;
+            }
+        }
+        for group in &params.interaction_constraints {
+            for &feature in group {
+                let feature = feature as usize;
+                if feature < feature_count {
+                    excluded_features[feature] = true;
+                }
+            }
+        }
+
+        let map = discover_exact_feature_bundles(&prepared.binned_matrix, &excluded_features)?;
+        let validation_conflicts = validation_prepared
+            .as_ref()
+            .map(|validation| count_exact_feature_bundle_conflicts(&validation.binned_matrix, &map))
+            .transpose()?
+            .unwrap_or(0);
+        let active = map.bundle_count() > 0 && validation_conflicts == 0;
+        feature_bundling_diagnostics = NativeFeatureBundlingDiagnostics {
+            active,
+            original_feature_count: feature_count,
+            effective_feature_count: if active {
+                map.effective_feature_count()
+            } else {
+                feature_count
+            },
+            bundle_count: if active { map.bundle_count() } else { 0 },
+            bundled_feature_count: if active {
+                map.bundled_feature_count()
+            } else {
+                0
+            },
+            skipped_feature_count: map.skipped_feature_count(),
+            observed_conflict_count: map.observed_conflict_count() + validation_conflicts,
+        };
+        if active {
+            if let Some(validation) = validation_prepared.as_mut() {
+                replace_with_exact_feature_bundles(&mut validation.binned_matrix, map.clone())?;
+            }
+            replace_with_exact_feature_bundles(&mut prepared.binned_matrix, map)?;
+        }
+    }
 
     // Warm-start: load existing single-output model if init_artifact_bytes is provided.
     // Multiclass warm-start is handled separately in the multiclass_softmax branch
@@ -413,8 +587,30 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     let bridge_prepare_seconds = bridge_start.elapsed().as_secs_f64();
     let user_seed = params.seed;
     let tweedie_variance_power = params.tweedie_variance_power;
+    let poisson_max_delta_step = params.poisson_max_delta_step;
+    let glm_hessian = params.glm_hessian;
     let quantile_alpha = params.quantile_alpha;
-    let trainer = Trainer::new(params)?.with_categorical_features(native_cat_infos.clone());
+    let remaining = max_fit_seconds.map(|limit| limit - bridge_start.elapsed().as_secs_f64());
+    if remaining.is_some_and(|limit| limit <= 0.0) {
+        return Err(EngineError::TimeLimitExceeded);
+    }
+    let mut neutralization_skip_cols: Vec<usize> = categorical_specs
+        .iter()
+        .map(|spec| spec.feature_index)
+        .collect();
+    for cat in &native_cat_infos {
+        if !neutralization_skip_cols.contains(&cat.feature_index) {
+            neutralization_skip_cols.push(cat.feature_index);
+        }
+    }
+    let mut trainer = Trainer::new(params)?
+        .with_categorical_features(native_cat_infos.clone())
+        .with_neutralization_skip_cols(neutralization_skip_cols)
+        .with_fit_time_limit_seconds(remaining)?
+        .with_round_observer(round_observer);
+    if let Some(era_values) = eras {
+        trainer = trainer.with_era_ids(era_values);
+    }
     let backend = CpuBackend;
     let native_start = Instant::now();
 
@@ -428,14 +624,22 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
         .as_ref()
         .map(|cb| cb as &dyn PerRoundMetricCallback);
 
+    let objective_family = match objective {
+        "binary_crossentropy" => ObjectiveFamily::BinaryClassification,
+        "multiclass_softmax" => ObjectiveFamily::MulticlassClassification,
+        "queryrmse" | "rank_pairwise" | "rank_ndcg" | "rank_xendcg" | "rank_ndcg_smoothed"
+        | "yetirank" => ObjectiveFamily::Ranking,
+        _ => ObjectiveFamily::Regression,
+    };
+
     macro_rules! run_training {
         ($obj:expr) => {{
-            let controls = trainer.iteration_controls_for_policy_ext(
+            let controls = trainer.iteration_controls_for_objective_family(
                 &prepared.dataset,
                 &prepared.binned_matrix,
                 rounds,
                 training_policy,
-                $obj.requires_group_id(),
+                objective_family,
             )?;
             if let Some(warm_start) = warm_start_state.clone() {
                 if let Some(validation_prepared) = validation_prepared.as_ref() {
@@ -490,8 +694,11 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     let mut summary = match objective {
         "squared_error" => run_training!(&SquaredErrorObjective),
         "binary_crossentropy" => run_training!(&BinaryCrossEntropyObjective),
-        "poisson" => run_training!(&PoissonObjective),
-        "gamma" => run_training!(&GammaObjective),
+        "poisson" => {
+            let obj = PoissonObjective::new(poisson_max_delta_step).with_glm_hessian(glm_hessian);
+            run_training!(&obj)
+        }
+        "gamma" => run_training!(&GammaObjective::default().with_glm_hessian(glm_hessian)),
         "quantile" => {
             let obj = QuantileObjective {
                 alpha: quantile_alpha,
@@ -499,10 +706,11 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
             run_training!(&obj)
         }
         "tweedie" => {
-            let obj = TweedieObjective::new(tweedie_variance_power)?;
+            let obj = TweedieObjective::new(tweedie_variance_power)?.with_glm_hessian(glm_hessian);
             run_training!(&obj)
         }
-        "queryrmse" | "rank_pairwise" | "rank_ndcg" | "rank_xendcg" | "yetirank" => {
+        "queryrmse" | "rank_pairwise" | "rank_ndcg" | "rank_xendcg" | "rank_ndcg_smoothed"
+        | "yetirank" => {
             let group_id = prepared.dataset.group_id.as_ref().ok_or_else(|| {
                 EngineError::ContractViolation(format!(
                     "objective '{objective}' requires group_id to be provided"
@@ -520,14 +728,20 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                     run_training!(&obj)
                 }
                 "rank_pairwise" => {
-                    let mut obj = PairwiseRankingObjective::new(group_id);
+                    let mut obj =
+                        PairwiseRankingObjective::new_with_sigma(group_id, ranking_sigma)?;
                     if let Some(vg) = val_group_id {
                         obj = obj.with_validation_group(vg);
                     }
                     run_training!(&obj)
                 }
                 "rank_ndcg" => {
-                    let mut obj = LambdaMARTObjective::new(group_id);
+                    let mut obj = LambdaMARTObjective::new_with_options(
+                        group_id,
+                        ranking_sigma,
+                        lambdarank_truncation_level,
+                        lambdarank_normalize,
+                    )?;
                     if let Some(vg) = val_group_id {
                         obj = obj.with_validation_group(vg);
                     }
@@ -540,8 +754,25 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                     }
                     run_training!(&obj)
                 }
+                "rank_ndcg_smoothed" => {
+                    let mut obj = SmoothedNdcgObjective::new_with_sigma(
+                        group_id,
+                        10,
+                        user_seed,
+                        ranking_sigma,
+                    )?;
+                    if let Some(vg) = val_group_id {
+                        obj = obj.with_validation_group(vg);
+                    }
+                    run_training!(&obj)
+                }
                 "yetirank" => {
-                    let mut obj = YetiRankObjective::new(group_id, 10, user_seed);
+                    let mut obj = YetiRankObjective::new_with_sigma(
+                        group_id,
+                        YETIRANK_DEFAULT_PERMUTATIONS,
+                        user_seed,
+                        ranking_sigma,
+                    )?;
                     if let Some(vg) = val_group_id {
                         obj = obj.with_validation_group(vg);
                     }
@@ -562,16 +793,22 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                 )));
             }
             let mc_obj = MultiClassSoftmaxObjective::new(k)?;
-            let controls = trainer.iteration_controls_for_policy(
+            let controls = trainer.iteration_controls_for_objective_family(
                 &prepared.dataset,
                 &prepared.binned_matrix,
                 rounds,
                 training_policy,
+                ObjectiveFamily::MulticlassClassification,
             )?;
 
             // Build multiclass warm-start state from init_artifact_bytes if available
             let mc_warm_start = if let Some(init_bytes) = init_artifact_bytes {
                 let init_mc_model = MultiClassTrainedModel::from_artifact_bytes(init_bytes)?;
+                if init_mc_model.has_categorical_splits_without_bitsets() {
+                    return Err(EngineError::ContractViolation(
+                        alloygbm_engine::LEGACY_MULTICLASS_CATEGORICAL_MESSAGE.to_string(),
+                    ));
+                }
                 if init_mc_model.feature_count != feature_count {
                     return Err(EngineError::ContractViolation(format!(
                         "init_model feature_count {} does not match training data feature_count {}",
@@ -595,76 +832,10 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                     .as_ref()
                     .filter(|m| !m.ema_stats.is_empty())
                     .map(|m| m.ema_stats.clone());
-                // v0.10.1: capture multiclass DART tree_weights from
-                // the prior fit, if any.  Flat layout: round-major ×
-                // class-k (matches
-                // `MultiClassWarmStartState::initial_dart_tree_weights`).
-                //
-                // PR review follow-up: each class's stumps are stored
-                // FLAT across all rounds (a level-wise tree with
-                // depth>=2 contributes multiple stumps per round), so
-                // `class_stumps[class_k][r]` is the r-th *stump* —
-                // NOT the r-th *tree*. Walk each class's stump list
-                // grouping by `tree_id` (decoded from
-                // `stump.split.node_id`) to recover one weight per
-                // (round, class) tree.  This mirrors the engine-side
-                // warm-start reconstruction in
-                // `fit_multiclass_iterations_impl` so the flat
-                // `r * K + class_k` indexing the engine consumes
-                // stays consistent.
-                let k_for_warm = init_mc_model.num_classes;
-                const TREE_NODE_STRIDE: u32 = 1 << 20;
-                let any_dart_weight = init_mc_model
-                    .class_stumps
-                    .iter()
-                    .flat_map(|s| s.iter())
-                    .any(|s| (s.tree_weight - 1.0).abs() > f32::EPSILON);
-                let initial_dart_tree_weights = if any_dart_weight {
-                    // Per-class list of per-tree weights, in
-                    // round-order (which matches the encounter order
-                    // of distinct `tree_id`s in `class_stumps[k]`).
-                    let mut per_class_tree_weights: Vec<Vec<f32>> = vec![Vec::new(); k_for_warm];
-                    for (tree_weights, stumps) in per_class_tree_weights
-                        .iter_mut()
-                        .take(k_for_warm)
-                        .zip(init_mc_model.class_stumps.iter())
-                    {
-                        let n = stumps.len();
-                        let mut i = 0_usize;
-                        while i < n {
-                            let tid_first = stumps[i].split.node_id / TREE_NODE_STRIDE;
-                            // Take the first stump's weight as the
-                            // per-tree weight (the engine's
-                            // `apply_dart_tree_weights` predictor
-                            // helper uses the same convention).
-                            tree_weights.push(stumps[i].tree_weight);
-                            // Advance past every stump that shares
-                            // this tree_id.
-                            let mut j = i + 1;
-                            while j < n && stumps[j].split.node_id / TREE_NODE_STRIDE == tid_first {
-                                j += 1;
-                            }
-                            i = j;
-                        }
-                    }
-                    // Assemble the flat round-major × class-k array.
-                    // Phantom (zero-tree) rounds get a placeholder
-                    // weight of 1.0 so the array length equals
-                    // `initial_rounds * K` — matches the engine
-                    // contract and is consistent with how the
-                    // single-output DART path treats phantom
-                    // rounds-skipped-during-warmup.
-                    let mut flat: Vec<f32> = Vec::with_capacity(initial_rounds * k_for_warm);
-                    for r in 0..initial_rounds {
-                        for tree_weights in per_class_tree_weights.iter().take(k_for_warm) {
-                            let w = tree_weights.get(r).copied().unwrap_or(1.0);
-                            flat.push(w);
-                        }
-                    }
-                    Some(flat)
-                } else {
-                    None
-                };
+                // Build the round-major × class-k warm-start prefix from
+                // encoded tree ids. Missing leading or internal ids are
+                // phantom logical rounds and retain the neutral 1.0 weight.
+                let initial_dart_tree_weights = multiclass_warm_start_dart_weights(&init_mc_model)?;
                 Some(MultiClassWarmStartState {
                     baseline_predictions: init_mc_model.baseline_predictions,
                     class_stumps: init_mc_model.class_stumps,
@@ -737,7 +908,12 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                 artifact_bytes,
                 summary: native_summary,
                 continuous_binning_metadata: prepared.metadata.into(),
+                feature_bundling_diagnostics,
                 native_cat_mappings: native_cat_mappings.clone(),
+                target_encoding_bins: target_encoding_bins_for_python(&target_encoded_bins),
+                target_encoding_unknown_bins: target_encoding_unknown_bins_for_python(
+                    &target_encoded_bins,
+                ),
             });
         }
         "custom" => {
@@ -753,7 +929,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
             return Err(EngineError::InvalidConfig(format!(
                 "unknown objective '{other}', expected one of: squared_error, \
                  binary_crossentropy, multiclass_softmax, custom, queryrmse, rank_pairwise, \
-                 rank_ndcg, rank_xendcg, yetirank, poisson, gamma, tweedie"
+                 rank_ndcg, rank_xendcg, rank_ndcg_smoothed, yetirank, poisson, gamma, tweedie"
             )));
         }
     };
@@ -783,8 +959,36 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
             objective,
         ),
         continuous_binning_metadata: prepared.metadata.into(),
+        feature_bundling_diagnostics,
         native_cat_mappings,
+        target_encoding_bins: target_encoding_bins_for_python(&target_encoded_bins),
+        target_encoding_unknown_bins: target_encoding_unknown_bins_for_python(&target_encoded_bins),
     })
+}
+
+fn target_encoding_bins_for_python(
+    feature_bins: &[TargetEncodedFeatureBins],
+) -> std::collections::HashMap<usize, std::collections::HashMap<String, u32>> {
+    feature_bins
+        .iter()
+        .map(|bins| {
+            let mapping = bins
+                .category_bins
+                .iter()
+                .map(|(category, &bin)| (category.clone(), u32::from(bin)))
+                .collect();
+            (bins.feature_index, mapping)
+        })
+        .collect()
+}
+
+fn target_encoding_unknown_bins_for_python(
+    feature_bins: &[TargetEncodedFeatureBins],
+) -> std::collections::HashMap<usize, u32> {
+    feature_bins
+        .iter()
+        .map(|bins| (bins.feature_index, u32::from(bins.unknown_bin)))
+        .collect()
 }
 
 #[pyfunction(signature = (
@@ -806,18 +1010,24 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     categorical_smoothing=20.0,
     categorical_min_samples_leaf=1,
     categorical_time_aware=false,
+    categorical_encoding_folds=0,
     time_index=None,
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
+    quantile_sketch_max_rows=None,
+    tail_bin_fraction=0.0,
     objective="squared_error",
     morph_config=None,
     leaf_model="constant",
+    pl_split_candidates=0,
+    colsample_bynode=1.0,
     leaf_solver="standard",
     dro_radius=0.05,
     dro_metric="wasserstein",
     neutralization="none",
     factor_neutralization_lambda=1e-6,
     factor_penalty=0.0,
+    neutralization_per_era=false,
     factor_exposure_values=None,
     factor_exposure_row_count=None,
     factor_exposure_factor_count=None,
@@ -828,11 +1038,25 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     dart_max_drop=None,
     dart_normalize_type=None,
     dart_sample_type=None,
+    dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
-    quantile_alpha=None
+    poisson_max_delta_step=None,
+    quantile_alpha=None,
+    ranking_sigma=1.0,
+    lambdarank_truncation_level=None::<usize>,
+    lambdarank_normalize=false,
+    n_jobs=None::<FitThreadCount>,
+    era_split_mode="none",
+    era_split_buckets=64,
+    era_split_min_eras=2,
+    era_split_beta=0.0,
+    era_split_directional_power=1.0,
+    eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact(
+    py: Python<'_>,
     rows: Vec<Vec<f32>>,
     targets: Vec<f32>,
     learning_rate: f32,
@@ -851,18 +1075,24 @@ pub(crate) fn train_regression_artifact(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
     time_index: Option<Vec<i64>>,
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
+    quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
     objective: &str,
     morph_config: Option<pyo3::Bound<'_, pyo3::types::PyDict>>,
     leaf_model: &str,
+    pl_split_candidates: usize,
+    colsample_bynode: f32,
     leaf_solver: &str,
     dro_radius: f32,
     dro_metric: &str,
     neutralization: &str,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
     factor_exposure_values: Option<Vec<f32>>,
     factor_exposure_row_count: Option<usize>,
     factor_exposure_factor_count: Option<usize>,
@@ -873,9 +1103,23 @@ pub(crate) fn train_regression_artifact(
     dart_max_drop: Option<usize>,
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
+    dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
+    poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    ranking_sigma: f32,
+    lambdarank_truncation_level: Option<usize>,
+    lambdarank_normalize: bool,
+    n_jobs: Option<FitThreadCount>,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+    eras: Option<Vec<i64>>,
 ) -> PyResult<Vec<u8>> {
+    let n_jobs = n_jobs.map(FitThreadCount::into_inner);
     let parsed_morph_config = morph_config
         .map(|d| parse_morph_config_from_pydict(&d))
         .transpose()?;
@@ -906,8 +1150,10 @@ pub(crate) fn train_regression_artifact(
         dart_max_drop,
         dart_normalize_type,
         dart_sample_type,
+        dart_skip_drop,
+        mvs_reg,
     )?;
-    let params = build_train_params(
+    let mut params = build_train_params(
         learning_rate,
         max_depth,
         row_subsample,
@@ -931,10 +1177,22 @@ pub(crate) fn train_regression_artifact(
         parsed_leaf_solver,
         parsed_dro_config,
         parsed_neutralization_config,
+        neutralization_per_era,
         parsed_boosting_mode,
         tweedie_variance_power.unwrap_or(1.5),
+        poisson_max_delta_step.unwrap_or(0.7),
         quantile_alpha.unwrap_or(0.5),
+        pl_split_candidates,
+        colsample_bynode,
     );
+    apply_era_split_params(
+        &mut params,
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
 
     let categorical_spec = resolve_categorical_spec(
         categorical_feature_index,
@@ -942,45 +1200,62 @@ pub(crate) fn train_regression_artifact(
         categorical_smoothing,
         categorical_min_samples_leaf,
         categorical_time_aware,
+        categorical_encoding_folds,
+        params.seed,
         rows.len(),
     )
     .map_err(engine_error_to_pyerr)?;
 
     let (dense_values, row_count, feature_count) =
         flatten_rows(&rows).map_err(engine_error_to_pyerr)?;
-    train_regression_artifact_with_summary_dense_impl(
-        &dense_values,
-        row_count,
-        feature_count,
-        &targets,
-        None, // sample_weights
-        None, // group_id
-        factor_exposures,
-        None,
-        None,
-        None,
-        None, // validation_sample_weights
-        None, // validation_group_id
-        params,
-        effective_rounds,
-        time_index,
-        None,
-        categorical_spec.into_iter().collect(),
-        Vec::new(),
-        training_policy,
-        store_node_stats,
-        continuous_binning_strategy,
-        continuous_binning_max_bins,
-        objective,
-        None, // init_artifact_bytes
-        None, // num_classes
-        None, // custom_objective_fn
-        None, // custom_loss_fn
-        None, // custom_metric_fn
-        0,    // max_cat_threshold (disabled for non-summary paths)
-    )
+    let objective_name = objective.to_string();
+    py.detach(|| {
+        install_in_fit_pool(n_jobs, || {
+            train_regression_artifact_with_summary_dense_impl(
+                &dense_values,
+                row_count,
+                feature_count,
+                &targets,
+                None, // sample_weights
+                None, // group_id
+                factor_exposures,
+                None,
+                None,
+                None,
+                None, // validation_sample_weights
+                None, // validation_group_id
+                params,
+                effective_rounds,
+                time_index,
+                None,
+                categorical_spec.into_iter().collect(),
+                Vec::new(),
+                training_policy,
+                store_node_stats,
+                continuous_binning_strategy,
+                continuous_binning_max_bins,
+                quantile_sketch_max_rows,
+                tail_bin_fraction,
+                "off",
+                objective_name.as_str(),
+                ranking_sigma,
+                lambdarank_truncation_level,
+                lambdarank_normalize,
+                None, // init_artifact_bytes
+                None, // num_classes
+                None, // custom_objective_fn
+                None, // custom_loss_fn
+                None, // custom_metric_fn
+                0,    // max_cat_threshold (disabled for non-summary paths)
+                None, // init_continuous_feature_quantile_cuts
+                None, // max_fit_seconds
+                eras,
+                None, // round_observer
+            )
+            .map_err(engine_error_to_pyerr)
+        })
+    })
     .map(|result| result.artifact_bytes)
-    .map_err(engine_error_to_pyerr)
 }
 
 #[pyfunction(signature = (
@@ -1004,18 +1279,24 @@ pub(crate) fn train_regression_artifact(
     categorical_smoothing=20.0,
     categorical_min_samples_leaf=1,
     categorical_time_aware=false,
+    categorical_encoding_folds=0,
     time_index=None,
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
+    quantile_sketch_max_rows=None,
+    tail_bin_fraction=0.0,
     objective="squared_error",
     morph_config=None,
     leaf_model="constant",
+    pl_split_candidates=0,
+    colsample_bynode=1.0,
     leaf_solver="standard",
     dro_radius=0.05,
     dro_metric="wasserstein",
     neutralization="none",
     factor_neutralization_lambda=1e-6,
     factor_penalty=0.0,
+    neutralization_per_era=false,
     factor_exposure_values=None,
     factor_exposure_row_count=None,
     factor_exposure_factor_count=None,
@@ -1026,11 +1307,25 @@ pub(crate) fn train_regression_artifact(
     dart_max_drop=None,
     dart_normalize_type=None,
     dart_sample_type=None,
+    dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
-    quantile_alpha=None
+    poisson_max_delta_step=None,
+    quantile_alpha=None,
+    ranking_sigma=1.0,
+    lambdarank_truncation_level=None::<usize>,
+    lambdarank_normalize=false,
+    n_jobs=None::<FitThreadCount>,
+    era_split_mode="none",
+    era_split_buckets=64,
+    era_split_min_eras=2,
+    era_split_beta=0.0,
+    era_split_directional_power=1.0,
+    eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense(
+    py: Python<'_>,
     values: Vec<f32>,
     row_count: usize,
     feature_count: usize,
@@ -1051,18 +1346,24 @@ pub(crate) fn train_regression_artifact_dense(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
     time_index: Option<Vec<i64>>,
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
+    quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
     objective: &str,
     morph_config: Option<pyo3::Bound<'_, pyo3::types::PyDict>>,
     leaf_model: &str,
+    pl_split_candidates: usize,
+    colsample_bynode: f32,
     leaf_solver: &str,
     dro_radius: f32,
     dro_metric: &str,
     neutralization: &str,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
     factor_exposure_values: Option<Vec<f32>>,
     factor_exposure_row_count: Option<usize>,
     factor_exposure_factor_count: Option<usize>,
@@ -1073,9 +1374,23 @@ pub(crate) fn train_regression_artifact_dense(
     dart_max_drop: Option<usize>,
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
+    dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
+    poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    ranking_sigma: f32,
+    lambdarank_truncation_level: Option<usize>,
+    lambdarank_normalize: bool,
+    n_jobs: Option<FitThreadCount>,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+    eras: Option<Vec<i64>>,
 ) -> PyResult<Vec<u8>> {
+    let n_jobs = n_jobs.map(FitThreadCount::into_inner);
     let parsed_morph_config = morph_config
         .map(|d| parse_morph_config_from_pydict(&d))
         .transpose()?;
@@ -1106,8 +1421,10 @@ pub(crate) fn train_regression_artifact_dense(
         dart_max_drop,
         dart_normalize_type,
         dart_sample_type,
+        dart_skip_drop,
+        mvs_reg,
     )?;
-    let params = build_train_params(
+    let mut params = build_train_params(
         learning_rate,
         max_depth,
         row_subsample,
@@ -1131,52 +1448,81 @@ pub(crate) fn train_regression_artifact_dense(
         parsed_leaf_solver,
         parsed_dro_config,
         parsed_neutralization_config,
+        neutralization_per_era,
         parsed_boosting_mode,
         tweedie_variance_power.unwrap_or(1.5),
+        poisson_max_delta_step.unwrap_or(0.7),
         quantile_alpha.unwrap_or(0.5),
+        pl_split_candidates,
+        colsample_bynode,
     );
+    apply_era_split_params(
+        &mut params,
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
     let categorical_spec = resolve_categorical_spec(
         categorical_feature_index,
         categorical_feature_values,
         categorical_smoothing,
         categorical_min_samples_leaf,
         categorical_time_aware,
+        categorical_encoding_folds,
+        params.seed,
         row_count,
     )
     .map_err(engine_error_to_pyerr)?;
-    train_regression_artifact_with_summary_dense_impl(
-        &values,
-        row_count,
-        feature_count,
-        &targets,
-        None, // sample_weights
-        None, // group_id
-        factor_exposures,
-        None,
-        None,
-        None,
-        None, // validation_sample_weights
-        None, // validation_group_id
-        params,
-        effective_rounds,
-        time_index,
-        None,
-        categorical_spec.into_iter().collect(),
-        Vec::new(),
-        training_policy,
-        store_node_stats,
-        continuous_binning_strategy,
-        continuous_binning_max_bins,
-        objective,
-        None, // init_artifact_bytes
-        None, // num_classes
-        None, // custom_objective_fn
-        None, // custom_loss_fn
-        None, // custom_metric_fn
-        0,    // max_cat_threshold (disabled for non-summary paths)
-    )
+    let objective_name = objective.to_string();
+    py.detach(|| {
+        install_in_fit_pool(n_jobs, || {
+            train_regression_artifact_with_summary_dense_impl(
+                &values,
+                row_count,
+                feature_count,
+                &targets,
+                None, // sample_weights
+                None, // group_id
+                factor_exposures,
+                None,
+                None,
+                None,
+                None, // validation_sample_weights
+                None, // validation_group_id
+                params,
+                effective_rounds,
+                time_index,
+                None,
+                categorical_spec.into_iter().collect(),
+                Vec::new(),
+                training_policy,
+                store_node_stats,
+                continuous_binning_strategy,
+                continuous_binning_max_bins,
+                quantile_sketch_max_rows,
+                tail_bin_fraction,
+                "off",
+                objective_name.as_str(),
+                ranking_sigma,
+                lambdarank_truncation_level,
+                lambdarank_normalize,
+                None, // init_artifact_bytes
+                None, // num_classes
+                None, // custom_objective_fn
+                None, // custom_loss_fn
+                None, // custom_metric_fn
+                0,    // max_cat_threshold (disabled for non-summary paths)
+                None, // init_continuous_feature_quantile_cuts
+                None, // max_fit_seconds
+                eras,
+                None, // round_observer
+            )
+            .map_err(engine_error_to_pyerr)
+        })
+    })
     .map(|result| result.artifact_bytes)
-    .map_err(engine_error_to_pyerr)
 }
 
 #[pyfunction(signature = (
@@ -1211,9 +1557,13 @@ pub(crate) fn train_regression_artifact_dense(
     categorical_smoothing=20.0,
     categorical_min_samples_leaf=1,
     categorical_time_aware=false,
+    categorical_encoding_folds=0,
     time_index=None,
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
+    quantile_sketch_max_rows=None,
+    tail_bin_fraction=0.0,
+    feature_bundling="off",
     objective="squared_error",
     monotone_constraints=Vec::new(),
     feature_weights=Vec::new(),
@@ -1224,6 +1574,7 @@ pub(crate) fn train_regression_artifact_dense(
     categorical_feature_values_list=None,
     validation_categorical_feature_values_list=None,
     init_artifact_bytes=None,
+    init_continuous_feature_quantile_cuts=None,
     num_classes=None,
     custom_objective_fn=None,
     custom_loss_fn=None,
@@ -1231,12 +1582,15 @@ pub(crate) fn train_regression_artifact_dense(
     max_cat_threshold=0,
     morph_config=None,
     leaf_model="constant",
+    pl_split_candidates=0,
+    colsample_bynode=1.0,
     leaf_solver="standard",
     dro_radius=0.05,
     dro_metric="wasserstein",
     neutralization="none",
     factor_neutralization_lambda=1e-6,
     factor_penalty=0.0,
+    neutralization_per_era=false,
     factor_exposure_values=None,
     factor_exposure_row_count=None,
     factor_exposure_factor_count=None,
@@ -1247,11 +1601,37 @@ pub(crate) fn train_regression_artifact_dense(
     dart_max_drop=None,
     dart_normalize_type=None,
     dart_sample_type=None,
+    dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
-    quantile_alpha=None
+    poisson_max_delta_step=None,
+    quantile_alpha=None,
+    ranking_sigma=1.0,
+    lambdarank_truncation_level=None::<usize>,
+    lambdarank_normalize=false,
+    n_jobs=None::<FitThreadCount>,
+    early_stopping_relative_tolerance=0.0,
+    split_noise_strength=None::<f32>,
+    multiclass_strategy="per_class_trees",
+    multiclass_hessian="diagonal",
+    glm_hessian="exact",
+    grn_strength=0.0,
+    grn_form="per_leaf",
+    quantized_grad_bits=None::<u8>,
+    multiclass_sketch="none",
+    multiclass_sketch_dim=5,
+    max_fit_seconds=None::<f64>,
+    era_split_mode="none",
+    era_split_buckets=64,
+    era_split_min_eras=2,
+    era_split_beta=0.0,
+    era_split_directional_power=1.0,
+    eras=None::<Vec<i64>>,
+    round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_with_summary(
+    py: Python<'_>,
     rows: Vec<Vec<f32>>,
     targets: Vec<f32>,
     learning_rate: f32,
@@ -1283,9 +1663,13 @@ pub(crate) fn train_regression_artifact_with_summary(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
     time_index: Option<Vec<i64>>,
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
+    quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
+    feature_bundling: &str,
     objective: &str,
     monotone_constraints: Vec<i8>,
     feature_weights: Vec<f32>,
@@ -1296,6 +1680,7 @@ pub(crate) fn train_regression_artifact_with_summary(
     categorical_feature_values_list: Option<Vec<Vec<String>>>,
     validation_categorical_feature_values_list: Option<Vec<Vec<String>>>,
     init_artifact_bytes: Option<Vec<u8>>,
+    init_continuous_feature_quantile_cuts: Option<Vec<Vec<f32>>>,
     num_classes: Option<usize>,
     custom_objective_fn: Option<Py<PyAny>>,
     custom_loss_fn: Option<Py<PyAny>>,
@@ -1303,12 +1688,15 @@ pub(crate) fn train_regression_artifact_with_summary(
     max_cat_threshold: usize,
     morph_config: Option<pyo3::Bound<'_, pyo3::types::PyDict>>,
     leaf_model: &str,
+    pl_split_candidates: usize,
+    colsample_bynode: f32,
     leaf_solver: &str,
     dro_radius: f32,
     dro_metric: &str,
     neutralization: &str,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
     factor_exposure_values: Option<Vec<f32>>,
     factor_exposure_row_count: Option<usize>,
     factor_exposure_factor_count: Option<usize>,
@@ -1319,9 +1707,38 @@ pub(crate) fn train_regression_artifact_with_summary(
     dart_max_drop: Option<usize>,
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
+    dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
+    poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    ranking_sigma: f32,
+    lambdarank_truncation_level: Option<usize>,
+    lambdarank_normalize: bool,
+    n_jobs: Option<FitThreadCount>,
+    early_stopping_relative_tolerance: f64,
+    split_noise_strength: Option<f32>,
+    multiclass_strategy: &str,
+    multiclass_hessian: &str,
+    glm_hessian: &str,
+    grn_strength: f32,
+    grn_form: &str,
+    quantized_grad_bits: Option<u8>,
+    multiclass_sketch: &str,
+    multiclass_sketch_dim: usize,
+    max_fit_seconds: Option<f64>,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+    eras: Option<Vec<i64>>,
+    round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
+    let fit_entry = Instant::now();
+    let round_observer = round_callback.map(PythonRoundObserver::new);
+    let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
+    let n_jobs = n_jobs.map(FitThreadCount::into_inner);
     if rounds == 0 {
         return Err(PyValueError::new_err("rounds must be greater than 0"));
     }
@@ -1353,8 +1770,10 @@ pub(crate) fn train_regression_artifact_with_summary(
         dart_max_drop,
         dart_normalize_type,
         dart_sample_type,
+        dart_skip_drop,
+        mvs_reg,
     )?;
-    let params = build_train_params(
+    let mut params = build_train_params(
         learning_rate,
         max_depth,
         row_subsample,
@@ -1378,10 +1797,38 @@ pub(crate) fn train_regression_artifact_with_summary(
         parsed_leaf_solver,
         parsed_dro_config,
         parsed_neutralization_config,
+        neutralization_per_era,
         parsed_boosting_mode,
         tweedie_variance_power.unwrap_or(1.5),
+        poisson_max_delta_step.unwrap_or(0.7),
         quantile_alpha.unwrap_or(0.5),
+        pl_split_candidates,
+        colsample_bynode,
     );
+    params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
+    params.split_noise_strength = split_noise_strength;
+    params.multiclass_strategy =
+        parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
+    params.multiclass_hessian =
+        parse_multiclass_hessian(multiclass_hessian).map_err(engine_error_to_pyerr)?;
+    apply_leaf_math_params(
+        &mut params,
+        glm_hessian,
+        grn_strength,
+        grn_form,
+        quantized_grad_bits,
+    )?;
+    params.multiclass_sketch =
+        parse_multiclass_sketch(multiclass_sketch).map_err(engine_error_to_pyerr)?;
+    params.multiclass_sketch_dim = multiclass_sketch_dim;
+    apply_era_split_params(
+        &mut params,
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -1393,6 +1840,8 @@ pub(crate) fn train_regression_artifact_with_summary(
             categorical_smoothing,
             categorical_min_samples_leaf,
             categorical_time_aware,
+            categorical_encoding_folds,
+            params.seed,
             rows.len(),
         )
         .map_err(engine_error_to_pyerr)?;
@@ -1413,40 +1862,124 @@ pub(crate) fn train_regression_artifact_with_summary(
         ));
     }
 
-    train_regression_artifact_with_summary_dense_impl(
-        &dense_values,
-        row_count,
-        feature_count,
-        &targets,
-        sample_weights,
-        group_id,
-        factor_exposures,
-        validation_payload
-            .as_ref()
-            .map(|(values, _, _)| values.as_slice()),
-        validation_row_count,
-        validation_targets.as_deref(),
-        validation_sample_weights,
-        validation_group_id,
-        params,
-        effective_rounds,
-        time_index,
-        validation_time_index,
-        categorical_specs,
-        validation_categorical_values_list,
-        training_policy,
-        store_node_stats,
-        continuous_binning_strategy,
-        continuous_binning_max_bins,
-        objective,
-        init_artifact_bytes.as_deref(),
-        num_classes,
-        custom_objective_fn,
-        custom_loss_fn,
-        custom_metric_fn,
-        max_cat_threshold,
-    )
-    .map_err(engine_error_to_pyerr)
+    let objective_name = objective.to_string();
+    py.detach(|| {
+        install_in_fit_pool(n_jobs, || {
+            train_regression_artifact_with_summary_dense_impl(
+                &dense_values,
+                row_count,
+                feature_count,
+                &targets,
+                sample_weights,
+                group_id,
+                factor_exposures,
+                validation_payload
+                    .as_ref()
+                    .map(|(values, _, _)| values.as_slice()),
+                validation_row_count,
+                validation_targets.as_deref(),
+                validation_sample_weights,
+                validation_group_id,
+                params,
+                effective_rounds,
+                time_index,
+                validation_time_index,
+                categorical_specs,
+                validation_categorical_values_list,
+                training_policy,
+                store_node_stats,
+                continuous_binning_strategy,
+                continuous_binning_max_bins,
+                quantile_sketch_max_rows,
+                tail_bin_fraction,
+                feature_bundling,
+                objective_name.as_str(),
+                ranking_sigma,
+                lambdarank_truncation_level,
+                lambdarank_normalize,
+                init_artifact_bytes.as_deref(),
+                num_classes,
+                custom_objective_fn,
+                custom_loss_fn,
+                custom_metric_fn,
+                max_cat_threshold,
+                init_continuous_feature_quantile_cuts.as_deref(),
+                max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
+                eras,
+                engine_round_observer,
+            )
+            .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloygbm_core::{LeafValue, NodeStats, SplitCandidate};
+    use alloygbm_engine::TrainedStump;
+
+    fn weighted_stump(tree_id: u32, local_node_id: u32, tree_weight: f32) -> TrainedStump {
+        let stats = NodeStats {
+            grad_sum: 0.0,
+            hess_sum: 1.0,
+            grad_sq_sum: 0.0,
+            row_count: 1,
+        };
+        TrainedStump {
+            split: SplitCandidate {
+                node_id: tree_id * (1 << 20) + local_node_id,
+                feature_index: 0,
+                threshold_bin: 0,
+                gain: 1.0,
+                default_left: false,
+                is_categorical: false,
+                categorical_bitset: None,
+                left_stats: stats.clone(),
+                right_stats: stats,
+            },
+            left_leaf_value: LeafValue::Scalar(-0.25),
+            right_leaf_value: LeafValue::Scalar(0.25),
+            tree_weight,
+            multi_output_leaf_values: None,
+        }
+    }
+
+    #[test]
+    fn multiclass_warm_start_weights_follow_encoded_tree_ids_with_phantom_gaps() {
+        let model = MultiClassTrainedModel {
+            num_classes: 2,
+            baseline_predictions: vec![0.0, 0.0],
+            feature_count: 1,
+            class_stumps: vec![
+                vec![
+                    weighted_stump(1, 0, 0.25),
+                    weighted_stump(1, 1, 0.25),
+                    weighted_stump(3, 0, 0.5),
+                ],
+                vec![weighted_stump(3, 0, 0.75)],
+            ],
+            categorical_state: None,
+            objective: "multiclass_softmax".to_string(),
+            morph_metadata: None,
+            dro_metadata: None,
+            neutralization_metadata: None,
+        };
+
+        let weights = multiclass_warm_start_dart_weights(&model)
+            .expect("valid multiclass DART layout")
+            .expect("non-unit weights");
+
+        assert_eq!(
+            weights,
+            vec![
+                1.0, 1.0, // leading phantom round 0
+                0.25, 1.0, // material class 0 only in round 1
+                1.0, 1.0, // internal phantom round 2
+                0.5, 0.75, // both classes material in round 3
+            ]
+        );
+    }
 }
 
 #[pyfunction(signature = (
@@ -1484,9 +2017,13 @@ pub(crate) fn train_regression_artifact_with_summary(
     categorical_smoothing=20.0,
     categorical_min_samples_leaf=1,
     categorical_time_aware=false,
+    categorical_encoding_folds=0,
     time_index=None,
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
+    quantile_sketch_max_rows=None,
+    tail_bin_fraction=0.0,
+    feature_bundling="off",
     objective="squared_error",
     monotone_constraints=Vec::new(),
     feature_weights=Vec::new(),
@@ -1497,6 +2034,7 @@ pub(crate) fn train_regression_artifact_with_summary(
     categorical_feature_values_list=None,
     validation_categorical_feature_values_list=None,
     init_artifact_bytes=None,
+    init_continuous_feature_quantile_cuts=None,
     num_classes=None,
     custom_objective_fn=None,
     custom_loss_fn=None,
@@ -1504,12 +2042,15 @@ pub(crate) fn train_regression_artifact_with_summary(
     max_cat_threshold=0,
     morph_config=None,
     leaf_model="constant",
+    pl_split_candidates=0,
+    colsample_bynode=1.0,
     leaf_solver="standard",
     dro_radius=0.05,
     dro_metric="wasserstein",
     neutralization="none",
     factor_neutralization_lambda=1e-6,
     factor_penalty=0.0,
+    neutralization_per_era=false,
     factor_exposure_values=None,
     factor_exposure_row_count=None,
     factor_exposure_factor_count=None,
@@ -1520,11 +2061,37 @@ pub(crate) fn train_regression_artifact_with_summary(
     dart_max_drop=None,
     dart_normalize_type=None,
     dart_sample_type=None,
+    dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
-    quantile_alpha=None
+    poisson_max_delta_step=None,
+    quantile_alpha=None,
+    ranking_sigma=1.0,
+    lambdarank_truncation_level=None::<usize>,
+    lambdarank_normalize=false,
+    n_jobs=None::<FitThreadCount>,
+    early_stopping_relative_tolerance=0.0,
+    split_noise_strength=None::<f32>,
+    multiclass_strategy="per_class_trees",
+    multiclass_hessian="diagonal",
+    glm_hessian="exact",
+    grn_strength=0.0,
+    grn_form="per_leaf",
+    quantized_grad_bits=None::<u8>,
+    multiclass_sketch="none",
+    multiclass_sketch_dim=5,
+    max_fit_seconds=None::<f64>,
+    era_split_mode="none",
+    era_split_buckets=64,
+    era_split_min_eras=2,
+    era_split_beta=0.0,
+    era_split_directional_power=1.0,
+    eras=None::<Vec<i64>>,
+    round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense_with_summary(
+    py: Python<'_>,
     values: Vec<f32>,
     row_count: usize,
     feature_count: usize,
@@ -1559,9 +2126,13 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
     time_index: Option<Vec<i64>>,
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
+    quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
+    feature_bundling: &str,
     objective: &str,
     monotone_constraints: Vec<i8>,
     feature_weights: Vec<f32>,
@@ -1572,6 +2143,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     categorical_feature_values_list: Option<Vec<Vec<String>>>,
     validation_categorical_feature_values_list: Option<Vec<Vec<String>>>,
     init_artifact_bytes: Option<Vec<u8>>,
+    init_continuous_feature_quantile_cuts: Option<Vec<Vec<f32>>>,
     num_classes: Option<usize>,
     custom_objective_fn: Option<Py<PyAny>>,
     custom_loss_fn: Option<Py<PyAny>>,
@@ -1579,12 +2151,15 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     max_cat_threshold: usize,
     morph_config: Option<pyo3::Bound<'_, pyo3::types::PyDict>>,
     leaf_model: &str,
+    pl_split_candidates: usize,
+    colsample_bynode: f32,
     leaf_solver: &str,
     dro_radius: f32,
     dro_metric: &str,
     neutralization: &str,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
     factor_exposure_values: Option<Vec<f32>>,
     factor_exposure_row_count: Option<usize>,
     factor_exposure_factor_count: Option<usize>,
@@ -1595,9 +2170,38 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     dart_max_drop: Option<usize>,
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
+    dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
+    poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    ranking_sigma: f32,
+    lambdarank_truncation_level: Option<usize>,
+    lambdarank_normalize: bool,
+    n_jobs: Option<FitThreadCount>,
+    early_stopping_relative_tolerance: f64,
+    split_noise_strength: Option<f32>,
+    multiclass_strategy: &str,
+    multiclass_hessian: &str,
+    glm_hessian: &str,
+    grn_strength: f32,
+    grn_form: &str,
+    quantized_grad_bits: Option<u8>,
+    multiclass_sketch: &str,
+    multiclass_sketch_dim: usize,
+    max_fit_seconds: Option<f64>,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+    eras: Option<Vec<i64>>,
+    round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
+    let fit_entry = Instant::now();
+    let round_observer = round_callback.map(PythonRoundObserver::new);
+    let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
+    let n_jobs = n_jobs.map(FitThreadCount::into_inner);
     if rounds == 0 {
         return Err(PyValueError::new_err("rounds must be greater than 0"));
     }
@@ -1629,8 +2233,10 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         dart_max_drop,
         dart_normalize_type,
         dart_sample_type,
+        dart_skip_drop,
+        mvs_reg,
     )?;
-    let params = build_train_params(
+    let mut params = build_train_params(
         learning_rate,
         max_depth,
         row_subsample,
@@ -1654,10 +2260,38 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         parsed_leaf_solver,
         parsed_dro_config,
         parsed_neutralization_config,
+        neutralization_per_era,
         parsed_boosting_mode,
         tweedie_variance_power.unwrap_or(1.5),
+        poisson_max_delta_step.unwrap_or(0.7),
         quantile_alpha.unwrap_or(0.5),
+        pl_split_candidates,
+        colsample_bynode,
     );
+    params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
+    params.split_noise_strength = split_noise_strength;
+    params.multiclass_strategy =
+        parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
+    params.multiclass_hessian =
+        parse_multiclass_hessian(multiclass_hessian).map_err(engine_error_to_pyerr)?;
+    apply_leaf_math_params(
+        &mut params,
+        glm_hessian,
+        grn_strength,
+        grn_form,
+        quantized_grad_bits,
+    )?;
+    params.multiclass_sketch =
+        parse_multiclass_sketch(multiclass_sketch).map_err(engine_error_to_pyerr)?;
+    params.multiclass_sketch_dim = multiclass_sketch_dim;
+    apply_era_split_params(
+        &mut params,
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -1669,41 +2303,58 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
             categorical_smoothing,
             categorical_min_samples_leaf,
             categorical_time_aware,
+            categorical_encoding_folds,
+            params.seed,
             row_count,
         )
         .map_err(engine_error_to_pyerr)?;
-    train_regression_artifact_with_summary_dense_impl(
-        &values,
-        row_count,
-        feature_count,
-        &targets,
-        sample_weights,
-        group_id,
-        factor_exposures,
-        validation_values.as_deref(),
-        validation_row_count,
-        validation_targets.as_deref(),
-        validation_sample_weights,
-        validation_group_id,
-        params,
-        effective_rounds,
-        time_index,
-        validation_time_index,
-        categorical_specs,
-        validation_categorical_values_list,
-        training_policy,
-        store_node_stats,
-        continuous_binning_strategy,
-        continuous_binning_max_bins,
-        objective,
-        init_artifact_bytes.as_deref(),
-        num_classes,
-        custom_objective_fn,
-        custom_loss_fn,
-        custom_metric_fn,
-        max_cat_threshold,
-    )
-    .map_err(engine_error_to_pyerr)
+    let objective_name = objective.to_string();
+    py.detach(|| {
+        install_in_fit_pool(n_jobs, || {
+            train_regression_artifact_with_summary_dense_impl(
+                &values,
+                row_count,
+                feature_count,
+                &targets,
+                sample_weights,
+                group_id,
+                factor_exposures,
+                validation_values.as_deref(),
+                validation_row_count,
+                validation_targets.as_deref(),
+                validation_sample_weights,
+                validation_group_id,
+                params,
+                effective_rounds,
+                time_index,
+                validation_time_index,
+                categorical_specs,
+                validation_categorical_values_list,
+                training_policy,
+                store_node_stats,
+                continuous_binning_strategy,
+                continuous_binning_max_bins,
+                quantile_sketch_max_rows,
+                tail_bin_fraction,
+                feature_bundling,
+                objective_name.as_str(),
+                ranking_sigma,
+                lambdarank_truncation_level,
+                lambdarank_normalize,
+                init_artifact_bytes.as_deref(),
+                num_classes,
+                custom_objective_fn,
+                custom_loss_fn,
+                custom_metric_fn,
+                max_cat_threshold,
+                init_continuous_feature_quantile_cuts.as_deref(),
+                max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
+                eras,
+                engine_round_observer,
+            )
+            .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
+        })
+    })
 }
 
 /// Reinterpret raw bytes as f32 slice (safe, no allocation).
@@ -1719,6 +2370,20 @@ fn bytes_to_f32_vec(bytes: &[u8]) -> PyResult<Vec<f32>> {
         result[i] = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     Ok(result)
+}
+
+fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
+    if let Ok(array) = input.cast::<PyArray2<f32>>() {
+        let readonly = array.readonly();
+        let values = readonly
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("values array must be C-contiguous float32"))?;
+        return Ok(values.to_vec());
+    }
+    let bytes = input.cast::<PyBytes>().map_err(|_| {
+        PyValueError::new_err("values_bytes must be bytes or a C-contiguous float32 array")
+    })?;
+    bytes_to_f32_vec(bytes.as_bytes())
 }
 
 #[pyfunction(signature = (
@@ -1756,9 +2421,13 @@ fn bytes_to_f32_vec(bytes: &[u8]) -> PyResult<Vec<f32>> {
     categorical_smoothing=20.0,
     categorical_min_samples_leaf=1,
     categorical_time_aware=false,
+    categorical_encoding_folds=0,
     time_index=None,
     continuous_binning_strategy="linear",
     continuous_binning_max_bins=255,
+    quantile_sketch_max_rows=None,
+    tail_bin_fraction=0.0,
+    feature_bundling="off",
     objective="squared_error",
     monotone_constraints=Vec::new(),
     feature_weights=Vec::new(),
@@ -1769,6 +2438,7 @@ fn bytes_to_f32_vec(bytes: &[u8]) -> PyResult<Vec<f32>> {
     categorical_feature_values_list=None,
     validation_categorical_feature_values_list=None,
     init_artifact_bytes=None,
+    init_continuous_feature_quantile_cuts=None,
     num_classes=None,
     custom_objective_fn=None,
     custom_loss_fn=None,
@@ -1776,12 +2446,15 @@ fn bytes_to_f32_vec(bytes: &[u8]) -> PyResult<Vec<f32>> {
     max_cat_threshold=0,
     morph_config=None,
     leaf_model="constant",
+    pl_split_candidates=0,
+    colsample_bynode=1.0,
     leaf_solver="standard",
     dro_radius=0.05,
     dro_metric="wasserstein",
     neutralization="none",
     factor_neutralization_lambda=1e-6,
     factor_penalty=0.0,
+    neutralization_per_era=false,
     factor_exposure_values=None,
     factor_exposure_row_count=None,
     factor_exposure_factor_count=None,
@@ -1792,12 +2465,38 @@ fn bytes_to_f32_vec(bytes: &[u8]) -> PyResult<Vec<f32>> {
     dart_max_drop=None,
     dart_normalize_type=None,
     dart_sample_type=None,
+    dart_skip_drop=None,
+    mvs_reg=None,
     tweedie_variance_power=None,
-    quantile_alpha=None
+    poisson_max_delta_step=None,
+    quantile_alpha=None,
+    ranking_sigma=1.0,
+    lambdarank_truncation_level=None::<usize>,
+    lambdarank_normalize=false,
+    n_jobs=None::<FitThreadCount>,
+    early_stopping_relative_tolerance=0.0,
+    split_noise_strength=None::<f32>,
+    multiclass_strategy="per_class_trees",
+    multiclass_hessian="diagonal",
+    glm_hessian="exact",
+    grn_strength=0.0,
+    grn_form="per_leaf",
+    quantized_grad_bits=None::<u8>,
+    multiclass_sketch="none",
+    multiclass_sketch_dim=5,
+    max_fit_seconds=None::<f64>,
+    era_split_mode="none",
+    era_split_buckets=64,
+    era_split_min_eras=2,
+    era_split_beta=0.0,
+    era_split_directional_power=1.0,
+    eras=None::<Vec<i64>>,
+    round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
-    values_bytes: &[u8],
+    py: Python<'_>,
+    values_bytes: &Bound<'_, PyAny>,
     row_count: usize,
     feature_count: usize,
     targets_bytes: &[u8],
@@ -1817,7 +2516,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     sample_weights: Option<Vec<f32>>,
     group_id: Option<Vec<u32>>,
     min_split_gain: f32,
-    validation_values_bytes: Option<&[u8]>,
+    validation_values_bytes: Option<&Bound<'_, PyAny>>,
     validation_row_count: Option<usize>,
     validation_targets_bytes: Option<&[u8]>,
     validation_sample_weights: Option<Vec<f32>>,
@@ -1831,9 +2530,13 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     categorical_smoothing: f64,
     categorical_min_samples_leaf: u32,
     categorical_time_aware: bool,
+    categorical_encoding_folds: u32,
     time_index: Option<Vec<i64>>,
     continuous_binning_strategy: &str,
     continuous_binning_max_bins: usize,
+    quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
+    feature_bundling: &str,
     objective: &str,
     monotone_constraints: Vec<i8>,
     feature_weights: Vec<f32>,
@@ -1844,6 +2547,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     categorical_feature_values_list: Option<Vec<Vec<String>>>,
     validation_categorical_feature_values_list: Option<Vec<Vec<String>>>,
     init_artifact_bytes: Option<Vec<u8>>,
+    init_continuous_feature_quantile_cuts: Option<Vec<Vec<f32>>>,
     num_classes: Option<usize>,
     custom_objective_fn: Option<Py<PyAny>>,
     custom_loss_fn: Option<Py<PyAny>>,
@@ -1851,12 +2555,15 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     max_cat_threshold: usize,
     morph_config: Option<pyo3::Bound<'_, pyo3::types::PyDict>>,
     leaf_model: &str,
+    pl_split_candidates: usize,
+    colsample_bynode: f32,
     leaf_solver: &str,
     dro_radius: f32,
     dro_metric: &str,
     neutralization: &str,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
     factor_exposure_values: Option<Vec<f32>>,
     factor_exposure_row_count: Option<usize>,
     factor_exposure_factor_count: Option<usize>,
@@ -1867,12 +2574,43 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     dart_max_drop: Option<usize>,
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
+    dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     tweedie_variance_power: Option<f32>,
+    poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    ranking_sigma: f32,
+    lambdarank_truncation_level: Option<usize>,
+    lambdarank_normalize: bool,
+    n_jobs: Option<FitThreadCount>,
+    early_stopping_relative_tolerance: f64,
+    split_noise_strength: Option<f32>,
+    multiclass_strategy: &str,
+    multiclass_hessian: &str,
+    glm_hessian: &str,
+    grn_strength: f32,
+    grn_form: &str,
+    quantized_grad_bits: Option<u8>,
+    multiclass_sketch: &str,
+    multiclass_sketch_dim: usize,
+    max_fit_seconds: Option<f64>,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+    eras: Option<Vec<i64>>,
+    round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
-    let values = bytes_to_f32_vec(values_bytes)?;
+    let fit_entry = Instant::now();
+    let round_observer = round_callback.map(PythonRoundObserver::new);
+    let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
+    let n_jobs = n_jobs.map(FitThreadCount::into_inner);
+    let values = dense_input_to_f32_vec(values_bytes)?;
     let targets = bytes_to_f32_vec(targets_bytes)?;
-    let validation_values = validation_values_bytes.map(bytes_to_f32_vec).transpose()?;
+    let validation_values = validation_values_bytes
+        .map(dense_input_to_f32_vec)
+        .transpose()?;
     let validation_targets = validation_targets_bytes.map(bytes_to_f32_vec).transpose()?;
     if rounds == 0 {
         return Err(PyValueError::new_err("rounds must be greater than 0"));
@@ -1905,8 +2643,10 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         dart_max_drop,
         dart_normalize_type,
         dart_sample_type,
+        dart_skip_drop,
+        mvs_reg,
     )?;
-    let params = build_train_params(
+    let mut params = build_train_params(
         learning_rate,
         max_depth,
         row_subsample,
@@ -1930,10 +2670,38 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         parsed_leaf_solver,
         parsed_dro_config,
         parsed_neutralization_config,
+        neutralization_per_era,
         parsed_boosting_mode,
         tweedie_variance_power.unwrap_or(1.5),
+        poisson_max_delta_step.unwrap_or(0.7),
         quantile_alpha.unwrap_or(0.5),
+        pl_split_candidates,
+        colsample_bynode,
     );
+    params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
+    params.split_noise_strength = split_noise_strength;
+    params.multiclass_strategy =
+        parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
+    params.multiclass_hessian =
+        parse_multiclass_hessian(multiclass_hessian).map_err(engine_error_to_pyerr)?;
+    apply_leaf_math_params(
+        &mut params,
+        glm_hessian,
+        grn_strength,
+        grn_form,
+        quantized_grad_bits,
+    )?;
+    params.multiclass_sketch =
+        parse_multiclass_sketch(multiclass_sketch).map_err(engine_error_to_pyerr)?;
+    params.multiclass_sketch_dim = multiclass_sketch_dim;
+    apply_era_split_params(
+        &mut params,
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -1945,39 +2713,95 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
             categorical_smoothing,
             categorical_min_samples_leaf,
             categorical_time_aware,
+            categorical_encoding_folds,
+            params.seed,
             row_count,
         )
         .map_err(engine_error_to_pyerr)?;
-    train_regression_artifact_with_summary_dense_impl(
-        &values,
-        row_count,
-        feature_count,
-        &targets,
-        sample_weights,
-        group_id,
-        factor_exposures,
-        validation_values.as_deref(),
-        validation_row_count,
-        validation_targets.as_deref(),
-        validation_sample_weights,
-        validation_group_id,
-        params,
-        effective_rounds,
-        time_index,
-        validation_time_index,
-        categorical_specs,
-        validation_categorical_values_list,
-        training_policy,
-        store_node_stats,
-        continuous_binning_strategy,
-        continuous_binning_max_bins,
-        objective,
-        init_artifact_bytes.as_deref(),
-        num_classes,
-        custom_objective_fn,
-        custom_loss_fn,
-        custom_metric_fn,
-        max_cat_threshold,
-    )
-    .map_err(engine_error_to_pyerr)
+    let objective_name = objective.to_string();
+    py.detach(|| {
+        install_in_fit_pool(n_jobs, || {
+            train_regression_artifact_with_summary_dense_impl(
+                &values,
+                row_count,
+                feature_count,
+                &targets,
+                sample_weights,
+                group_id,
+                factor_exposures,
+                validation_values.as_deref(),
+                validation_row_count,
+                validation_targets.as_deref(),
+                validation_sample_weights,
+                validation_group_id,
+                params,
+                effective_rounds,
+                time_index,
+                validation_time_index,
+                categorical_specs,
+                validation_categorical_values_list,
+                training_policy,
+                store_node_stats,
+                continuous_binning_strategy,
+                continuous_binning_max_bins,
+                quantile_sketch_max_rows,
+                tail_bin_fraction,
+                feature_bundling,
+                objective_name.as_str(),
+                ranking_sigma,
+                lambdarank_truncation_level,
+                lambdarank_normalize,
+                init_artifact_bytes.as_deref(),
+                num_classes,
+                custom_objective_fn,
+                custom_loss_fn,
+                custom_metric_fn,
+                max_cat_threshold,
+                init_continuous_feature_quantile_cuts.as_deref(),
+                max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
+                eras,
+                engine_round_observer,
+            )
+            .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
+        })
+    })
+}
+
+/// Parse the opt-in leaf-math kwargs (`glm_hessian`, `grn_strength`,
+/// `grn_form`, `quantized_grad_bits`) onto `params`. Defaults leave `params`
+/// unchanged.
+fn apply_leaf_math_params(
+    params: &mut TrainParams,
+    glm_hessian: &str,
+    grn_strength: f32,
+    grn_form: &str,
+    quantized_grad_bits: Option<u8>,
+) -> PyResult<()> {
+    params.glm_hessian = alloygbm_core::GlmHessian::parse(glm_hessian)
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    params.grn_form = alloygbm_core::GrnForm::parse(grn_form)
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    params.grn_strength = grn_strength;
+    params.quantized_grad_bits = quantized_grad_bits;
+    Ok(())
+}
+
+/// Parse the opt-in era-splitting kwargs onto `params`. Default `"none"` leaves
+/// `params.era_split_config` as `None`.
+fn apply_era_split_params(
+    params: &mut TrainParams,
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+) -> PyResult<()> {
+    params.era_split_config = parse_era_split_config(
+        era_split_mode,
+        era_split_buckets,
+        era_split_min_eras,
+        era_split_beta,
+        era_split_directional_power,
+    )?;
+    Ok(())
 }

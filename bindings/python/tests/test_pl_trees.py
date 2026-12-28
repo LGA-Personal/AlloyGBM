@@ -8,6 +8,7 @@ import tempfile
 
 import numpy as np
 import pytest
+from sklearn.base import clone
 
 from alloygbm import GBMClassifier, GBMRanker, GBMRegressor
 
@@ -85,6 +86,34 @@ class TestParamValidation:
         r = repr(m)
         assert "leaf_model='linear'" in r
 
+    @pytest.mark.parametrize("estimator_type", [GBMRegressor, GBMClassifier, GBMRanker])
+    def test_pl_split_candidates_public_parameter_contract(self, estimator_type):
+        default = estimator_type()
+        assert default.pl_split_candidates == 0
+        assert default.get_params(deep=False)["pl_split_candidates"] == 0
+        assert "pl_split_candidates=0" in repr(default)
+
+        explicit = estimator_type(pl_split_candidates=0)
+        assert explicit.pl_split_candidates == 0
+        assert clone(explicit).pl_split_candidates == 0
+        assert pickle.loads(pickle.dumps(explicit)).pl_split_candidates == 0
+
+        explicit.set_params(pl_split_candidates=17)
+        assert explicit.pl_split_candidates == 17
+        assert explicit.get_params(deep=False)["pl_split_candidates"] == 17
+
+    @pytest.mark.parametrize("estimator_type", [GBMRegressor, GBMClassifier, GBMRanker])
+    @pytest.mark.parametrize("value", [True, False, -1, 1.5, 2**32])
+    def test_pl_split_candidates_rejects_invalid_values(self, estimator_type, value):
+        estimator = estimator_type(pl_split_candidates=value, n_estimators=1)
+        fit_kwargs = {"group": [0, 0, 1, 1]} if estimator_type is GBMRanker else {}
+        with pytest.raises(ValueError, match="pl_split_candidates"):
+            estimator.fit(
+                np.asarray([[0.0], [1.0], [2.0], [3.0]], dtype=np.float32),
+                np.asarray([0.0, 0.0, 1.0, 1.0], dtype=np.float32),
+                **fit_kwargs,
+            )
+
 
 # ---------------------------------------------------------------------------
 # Regressor smoke tests
@@ -157,6 +186,114 @@ class TestPLRegressor:
             f"(RMSE={rmse_c:.4f}) on a linear target with shallow trees"
         )
 
+    def test_linear_leaves_keep_quality_on_raw_scale_features(self):
+        rng = np.random.default_rng(42)
+        n = 360
+        X = np.zeros((n, 10), dtype=np.float32)
+        X[:, 0] = rng.normal(0.0, 1.0, size=n)
+        X[:, 1] = rng.normal(0.0, 5000.0, size=n)
+        X[:, 8] = rng.normal(0.0, 0.02, size=n)
+        X[:, 9] = rng.normal(50.0, 10000.0, size=n)
+        for j in range(2, 8):
+            X[:, j] = rng.normal(0.0, 1.0 + j, size=n)
+        y = (0.6 * X[:, 8] - 0.00008 * X[:, 9] + 0.1 * X[:, 0]).astype(np.float32)
+
+        common_params = dict(
+            n_estimators=30,
+            max_depth=2,
+            learning_rate=0.2,
+            lambda_l2=0.01,
+            training_policy="manual",
+            continuous_binning_strategy="quantile",
+            seed=0,
+        )
+        constant = GBMRegressor(leaf_model="constant", **common_params).fit(X, y)
+        linear = GBMRegressor(leaf_model="linear", **common_params).fit(X, y)
+        constant_rmse = float(
+            np.sqrt(np.mean((np.asarray(constant.predict(X), dtype=np.float32) - y) ** 2))
+        )
+        linear_predictions = np.asarray(linear.predict(X), dtype=np.float32)
+        linear_rmse = float(np.sqrt(np.mean((linear_predictions - y) ** 2)))
+
+        assert np.isfinite(linear_predictions).all()
+        assert linear_rmse < 0.20
+        assert linear_rmse <= constant_rmse * 0.95, (
+            "linear leaves should keep an advantage on raw-scale features: "
+            f"linear RMSE={linear_rmse:.4f}, constant RMSE={constant_rmse:.4f}"
+        )
+        # Regressors are standardized internally, so the raw scale must not matter.
+        X_std = ((X - X.mean(axis=0)) / X.std(axis=0)).astype(np.float32)
+        standardized = GBMRegressor(leaf_model="linear", **common_params).fit(X_std, y)
+        standardized_rmse = float(
+            np.sqrt(np.mean((np.asarray(standardized.predict(X_std), dtype=np.float32) - y) ** 2))
+        )
+        assert linear_rmse == pytest.approx(standardized_rmse, rel=1e-3)
+
+    @pytest.mark.parametrize(
+        ("tree_growth", "max_leaves"),
+        [("level", None), ("leaf", 8)],
+    )
+    def test_topk_is_deterministic_across_growth_and_thread_counts(
+        self, tree_growth, max_leaves
+    ):
+        X, y = _linear_regression_data(n=320, n_features=4, seed=23)
+        X[::17, 1] = np.nan
+        common = dict(
+            n_estimators=12,
+            max_depth=3,
+            max_leaves=max_leaves,
+            tree_growth=tree_growth,
+            leaf_model="linear",
+            pl_split_candidates=8,
+            training_policy="manual",
+            seed=91,
+        )
+
+        single = GBMRegressor(n_jobs=1, **common).fit(X, y)
+        parallel = GBMRegressor(n_jobs=4, **common).fit(X, y)
+
+        assert single.artifact_bytes == parallel.artifact_bytes
+        np.testing.assert_array_equal(single.predict(X), parallel.predict(X))
+
+    @pytest.mark.parametrize(
+        ("tree_growth", "max_leaves"),
+        [("level", None), ("leaf", 8)],
+    )
+    def test_default_matches_explicit_topk_compatibility_mode(
+        self, tree_growth, max_leaves
+    ):
+        X, y = _linear_regression_data(n=320, n_features=4, seed=31)
+        X[::19, 2] = np.nan
+        common = dict(
+            n_estimators=12,
+            max_depth=3,
+            max_leaves=max_leaves,
+            tree_growth=tree_growth,
+            leaf_model="linear",
+            training_policy="manual",
+            n_jobs=2,
+            seed=17,
+        )
+
+        default = GBMRegressor(**common).fit(X, y)
+        compatibility = GBMRegressor(pl_split_candidates=0, **common).fit(X, y)
+
+        assert default.artifact_bytes == compatibility.artifact_bytes
+        np.testing.assert_array_equal(default.predict(X), compatibility.predict(X))
+
+    def test_exhaustive_candidate_limit_is_clipped_and_finite(self):
+        X, y = _linear_regression_data(n=240, n_features=4, seed=29)
+        model = GBMRegressor(
+            n_estimators=8,
+            max_depth=2,
+            leaf_model="linear",
+            pl_split_candidates=10_000,
+            training_policy="manual",
+            seed=7,
+        ).fit(X, y)
+
+        assert np.isfinite(np.asarray(model.predict(X))).all()
+
 
 # ---------------------------------------------------------------------------
 # Classifier smoke tests
@@ -191,7 +328,7 @@ class TestPLClassifier:
         preds_before = clf.predict(X)
         clf2 = pickle.loads(pickle.dumps(clf))
         preds_after = clf2.predict(X)
-        assert preds_before == preds_after
+        np.testing.assert_array_equal(preds_before, preds_after)
 
 
 # ---------------------------------------------------------------------------
@@ -254,3 +391,153 @@ class TestPlTreesShap:
         assert np.shape(shap_values) == (3, 4)
         assert np.isfinite(ev)
         assert np.all(np.isfinite(shap_values))
+
+
+class TestLinearLeafConditioningGuards:
+    """End-to-end invariants for the PL solve's numerical guards.
+
+    Background: ``leaf_model="linear"`` with ``lambda_l2=0`` (the default
+    under ``training_policy="manual"``) could produce a near-singular
+    ``XᵀHX`` that still passed the positive-definiteness and
+    diagonal-ratio checks.  Cholesky then returned weights orders of
+    magnitude too large and — because only a leaf's *intercept* is
+    clamped, never its ``Σ wⱼ·zⱼ`` term — the error compounded every
+    round (an observed 200-round fit reached a training RMSE of ~1e6).
+
+    Two guards now prevent that: a ridge floor relative to the mean
+    diagonal of ``XᵀHX``, and a leaf-output magnitude bound that rejects
+    an unbounded leaf in favour of a scalar one.  Both are pinned
+    precisely and deterministically by the Rust unit tests in
+    ``crates/backend_cpu/src/pl.rs`` (``ridge_floor_*``,
+    ``unregularized_collinear_system_*``, ``leaf_output_guard_*``,
+    ``solve_pl_leaf_returns_none_*``).
+
+    The original blow-up turned out to be a numerical knife-edge tied to
+    one specific split on one specific train/test partition — reshuffling
+    the same dataset avoids it — so the cases below are deliberately
+    framed as *invariants* ("an unregularized PL fit stays bounded and
+    beats the constant predictor") rather than as reproductions of that
+    exact event.
+    """
+
+    @staticmethod
+    def _raw_scale_data(seed: int = 0):
+        # Deliberately unstandardized, wildly different per-column scales,
+        # plus two nearly-collinear columns — the configuration that made
+        # the unregularized solve blow up.
+        rng = np.random.default_rng(seed)
+        n = 800
+        base = rng.standard_normal(n).astype("float32")
+        X = np.column_stack(
+            [
+                base * 3.0,
+                base * 3.0 + 1e-3 * rng.standard_normal(n).astype("float32"),
+                rng.standard_normal(n).astype("float32") * 5_000.0,
+                rng.standard_normal(n).astype("float32") * 0.001,
+            ]
+        ).astype("float32")
+        y = (2.0 * base + 0.1 * rng.standard_normal(n)).astype("float32")
+        return X, y
+
+    def test_unregularized_linear_leaves_do_not_diverge(self):
+        X, y = self._raw_scale_data()
+        model = GBMRegressor(
+            n_estimators=120,
+            learning_rate=0.1,
+            max_depth=6,
+            leaf_model="linear",
+            training_policy="manual",
+            lambda_l2=0.0,
+        ).fit(X, y)
+
+        predictions = np.asarray(model.predict(X), dtype=np.float64)
+        assert np.all(np.isfinite(predictions))
+
+        train_rmse = float(np.sqrt(np.mean((predictions - y.astype(np.float64)) ** 2)))
+        constant_rmse = float(np.std(y.astype(np.float64)))
+        # The bar is deliberately loose: this pins "does not diverge", not
+        # a quality target.
+        assert train_rmse < constant_rmse, (
+            f"unregularized PL fit diverged: train_rmse={train_rmse}, "
+            f"constant-predictor rmse={constant_rmse}"
+        )
+        # Predictions must stay in a sane neighbourhood of the target range.
+        span = float(y.max() - y.min())
+        assert predictions.min() > y.min() - 10.0 * span
+        assert predictions.max() < y.max() + 10.0 * span
+
+    def test_unregularized_shortlisted_linear_leaves_do_not_diverge(self):
+        # Same contract for the top-k PL shortlist path (pl_split_candidates).
+        X, y = self._raw_scale_data(seed=1)
+        model = GBMRegressor(
+            n_estimators=120,
+            learning_rate=0.1,
+            max_depth=6,
+            leaf_model="linear",
+            pl_split_candidates=4,
+            training_policy="manual",
+            lambda_l2=0.0,
+        ).fit(X, y)
+
+        predictions = np.asarray(model.predict(X), dtype=np.float64)
+        assert np.all(np.isfinite(predictions))
+        train_rmse = float(np.sqrt(np.mean((predictions - y.astype(np.float64)) ** 2)))
+        assert train_rmse < float(np.std(y.astype(np.float64)))
+
+
+@pytest.mark.parametrize("max_cat_threshold", [0, 8])
+def test_linear_leaf_validation_curve_matches_predict_with_categoricals(max_cat_threshold):
+    """With categorical features the validation curve must score raw values.
+
+    Regression: the validation matrix kept bin indices where linear leaves
+    read raw feature values, so the recorded curve (and with it early
+    stopping and the auto-rounds holdout) diverged from ``predict``.
+    """
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(3)
+    n = 600
+    X = rng.uniform(0.0, 10.0, size=(n, 3))
+    cat = rng.integers(0, 3, size=n)
+    y = 2.0 * X[:, 0] - X[:, 1] + 3.0 * cat + 0.1 * rng.standard_normal(n)
+    frame = pd.DataFrame(X, columns=["a", "b", "c"])
+    frame["d"] = pd.Categorical(cat, categories=[0, 1, 2])
+    X_tr, y_tr, X_va, y_va = frame.iloc[:500], y[:500], frame.iloc[500:], y[500:]
+    model = GBMRegressor(
+        leaf_model="linear",
+        n_estimators=30,
+        learning_rate=0.1,
+        max_cat_threshold=max_cat_threshold,
+        seed=0,
+    )
+    model.fit(X_tr, y_tr, eval_set=(X_va, y_va))
+    recorded = model.evals_result_["validation"]["rmse"][-1]
+    actual = float(np.sqrt(np.mean((np.asarray(model.predict(X_va)) - y_va) ** 2)))
+    assert recorded == pytest.approx(actual, rel=1e-4)
+
+
+def test_linear_leaf_early_stopping_with_categoricals_runs_past_a_few_rounds():
+    """End to end: early stopping must follow the raw-value validation curve.
+
+    Before the fix the curve scored bin indices, looked worse after a few
+    trees, and stopped the fit almost immediately.
+    """
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(4)
+    n = 1200
+    X = rng.uniform(0.0, 10.0, size=(n, 3))
+    cat = rng.integers(0, 3, size=n)
+    y = 2.0 * X[:, 0] - X[:, 1] + 3.0 * cat + np.sin(X[:, 2]) + 0.1 * rng.standard_normal(n)
+    frame = pd.DataFrame(X, columns=["a", "b", "c"])
+    frame["d"] = pd.Categorical(cat, categories=[0, 1, 2])
+    X_tr, y_tr, X_va, y_va = frame.iloc[:1000], y[:1000], frame.iloc[1000:], y[1000:]
+    model = GBMRegressor(
+        leaf_model="linear",
+        n_estimators=300,
+        learning_rate=0.05,
+        early_stopping_rounds=10,
+        seed=0,
+    )
+    model.fit(X_tr, y_tr, eval_set=(X_va, y_va))
+    assert model.best_iteration_ is not None and model.best_iteration_ >= 30
+    actual = float(np.sqrt(np.mean((np.asarray(model.predict(X_va)) - y_va) ** 2)))
+    assert actual < 0.5 * float(np.std(y_va))

@@ -7,7 +7,8 @@ build:
 
 python:
   install:
-    - requirements: docs/site/requirements.txt
+    - requirements: docs/requirements.txt
 
 sphinx:
-  configuration: docs/site/source/conf.py
+  configuration: docs/conf.py
+  fail_on_warning: true

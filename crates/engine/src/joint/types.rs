@@ -25,23 +25,72 @@ pub enum JointObjective {
     SquaredError,
     QueryRmse,
     RankPairwise,
+    RankPairwiseWithSigma {
+        sigma: f32,
+    },
     RankNdcg,
+    RankNdcgWithSigma {
+        sigma: f32,
+    },
+    RankNdcgWithOptions {
+        sigma: f32,
+        truncation_level: Option<usize>,
+        normalize_lambdas: bool,
+    },
     RankXendcg,
-    Poisson,
+    Poisson {
+        max_delta_step: f32,
+    },
     Gamma,
-    Tweedie { variance_power: f32 },
-    Quantile { alpha: f32 },
+    Tweedie {
+        variance_power: f32,
+    },
+    Quantile {
+        alpha: f32,
+    },
 }
 
 impl JointObjective {
     pub fn parse(name: &str) -> Result<Self, String> {
+        Self::parse_with_ranking_sigma(name, 1.0)
+    }
+
+    pub fn parse_with_ranking_sigma(name: &str, ranking_sigma: f32) -> Result<Self, String> {
+        Self::parse_with_ranking_options(name, ranking_sigma, None, false)
+    }
+
+    pub fn parse_with_ranking_options(
+        name: &str,
+        ranking_sigma: f32,
+        lambdarank_truncation_level: Option<usize>,
+        lambdarank_normalize: bool,
+    ) -> Result<Self, String> {
+        let sigma = validate_joint_ranking_sigma(ranking_sigma)?;
+        validate_joint_lambdarank_truncation_level(lambdarank_truncation_level)?;
         match name {
             "squared_error" => Ok(Self::SquaredError),
             "queryrmse" => Ok(Self::QueryRmse),
-            "rank:pairwise" => Ok(Self::RankPairwise),
-            "rank:ndcg" => Ok(Self::RankNdcg),
+            "rank:pairwise" if sigma == 1.0 => Ok(Self::RankPairwise),
+            "rank:pairwise" => Ok(Self::RankPairwiseWithSigma { sigma }),
+            "rank:ndcg"
+                if sigma == 1.0
+                    && lambdarank_truncation_level.is_none()
+                    && !lambdarank_normalize =>
+            {
+                Ok(Self::RankNdcg)
+            }
+            "rank:ndcg" if lambdarank_truncation_level.is_none() && !lambdarank_normalize => {
+                Ok(Self::RankNdcgWithSigma { sigma })
+            }
+            "rank:ndcg" => Ok(Self::RankNdcgWithOptions {
+                sigma,
+                truncation_level: lambdarank_truncation_level,
+                normalize_lambdas: lambdarank_normalize,
+            }),
             "rank:xendcg" => Ok(Self::RankXendcg),
-            "poisson" => Ok(Self::Poisson),
+            "poisson" => Ok(Self::Poisson {
+                max_delta_step: 0.7,
+            }),
             "gamma" => Ok(Self::Gamma),
             "tweedie" => Ok(Self::Tweedie {
                 variance_power: 1.5,
@@ -57,7 +106,13 @@ impl JointObjective {
     pub fn requires_group(&self) -> bool {
         matches!(
             self,
-            Self::QueryRmse | Self::RankPairwise | Self::RankNdcg | Self::RankXendcg
+            Self::QueryRmse
+                | Self::RankPairwise
+                | Self::RankPairwiseWithSigma { .. }
+                | Self::RankNdcg
+                | Self::RankNdcgWithSigma { .. }
+                | Self::RankNdcgWithOptions { .. }
+                | Self::RankXendcg
         )
     }
 
@@ -65,10 +120,12 @@ impl JointObjective {
         match self {
             Self::SquaredError => "squared_error",
             Self::QueryRmse => "queryrmse",
-            Self::RankPairwise => "rank:pairwise",
-            Self::RankNdcg => "rank:ndcg",
+            Self::RankPairwise | Self::RankPairwiseWithSigma { .. } => "rank:pairwise",
+            Self::RankNdcg | Self::RankNdcgWithSigma { .. } | Self::RankNdcgWithOptions { .. } => {
+                "rank:ndcg"
+            }
             Self::RankXendcg => "rank:xendcg",
-            Self::Poisson => "poisson",
+            Self::Poisson { .. } => "poisson",
             Self::Gamma => "gamma",
             Self::Tweedie { .. } => "tweedie",
             Self::Quantile { .. } => "quantile",
@@ -85,12 +142,12 @@ impl JointObjective {
                     targets.iter().sum::<f32>() / targets.len() as f32
                 }
             }
-            Self::Poisson => {
-                let obj = PoissonObjective;
+            Self::Poisson { .. } => {
+                let obj = PoissonObjective::default();
                 obj.initial_prediction(targets, None).unwrap_or(0.0)
             }
             Self::Gamma => {
-                let obj = GammaObjective;
+                let obj = GammaObjective::default();
                 obj.initial_prediction(targets, None).unwrap_or(0.0)
             }
             Self::Tweedie { variance_power } => {
@@ -138,10 +195,44 @@ impl JointObjective {
                 obj.compute_gradients(predictions, targets, None)
                     .map_err(|e| e.to_string())
             }
+            Self::RankPairwiseWithSigma { sigma } => {
+                let group_ids = group.ok_or_else(|| {
+                    "rank:pairwise objective requires group identifiers".to_string()
+                })?;
+                let obj = PairwiseRankingObjective::new_with_sigma(group_ids, *sigma)
+                    .map_err(|e| e.to_string())?;
+                obj.compute_gradients(predictions, targets, None)
+                    .map_err(|e| e.to_string())
+            }
             Self::RankNdcg => {
                 let group_ids = group
                     .ok_or_else(|| "rank:ndcg objective requires group identifiers".to_string())?;
                 let obj = LambdaMARTObjective::new(group_ids);
+                obj.compute_gradients(predictions, targets, None)
+                    .map_err(|e| e.to_string())
+            }
+            Self::RankNdcgWithSigma { sigma } => {
+                let group_ids = group
+                    .ok_or_else(|| "rank:ndcg objective requires group identifiers".to_string())?;
+                let obj = LambdaMARTObjective::new_with_sigma(group_ids, *sigma)
+                    .map_err(|e| e.to_string())?;
+                obj.compute_gradients(predictions, targets, None)
+                    .map_err(|e| e.to_string())
+            }
+            Self::RankNdcgWithOptions {
+                sigma,
+                truncation_level,
+                normalize_lambdas,
+            } => {
+                let group_ids = group
+                    .ok_or_else(|| "rank:ndcg objective requires group identifiers".to_string())?;
+                let obj = LambdaMARTObjective::new_with_options(
+                    group_ids,
+                    *sigma,
+                    *truncation_level,
+                    *normalize_lambdas,
+                )
+                .map_err(|e| e.to_string())?;
                 obj.compute_gradients(predictions, targets, None)
                     .map_err(|e| e.to_string())
             }
@@ -153,13 +244,13 @@ impl JointObjective {
                 obj.compute_gradients(predictions, targets, None)
                     .map_err(|e| e.to_string())
             }
-            Self::Poisson => {
-                let obj = PoissonObjective;
+            Self::Poisson { max_delta_step } => {
+                let obj = PoissonObjective::new(*max_delta_step);
                 obj.compute_gradients(predictions, targets, None)
                     .map_err(|e| e.to_string())
             }
             Self::Gamma => {
-                let obj = GammaObjective;
+                let obj = GammaObjective::default();
                 obj.compute_gradients(predictions, targets, None)
                     .map_err(|e| e.to_string())
             }
@@ -175,6 +266,20 @@ impl JointObjective {
             }
         }
     }
+}
+
+fn validate_joint_ranking_sigma(sigma: f32) -> Result<f32, String> {
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return Err("ranking_sigma must be finite and > 0".to_string());
+    }
+    Ok(sigma)
+}
+
+fn validate_joint_lambdarank_truncation_level(level: Option<usize>) -> Result<(), String> {
+    if matches!(level, Some(0)) {
+        return Err("lambdarank_truncation_level must be None or >= 1".to_string());
+    }
+    Ok(())
 }
 
 /// Summary returned by [`fit_joint_multi_output`].
@@ -289,7 +394,11 @@ impl JointMorphContext {
         let grad_stds: Vec<f32> = state.ema_stats.iter().map(|s| s.std).collect();
         Self {
             config: state.config,
-            precomputed: alloygbm_core::MorphPrecomputed::for_iteration(iteration, &state.config),
+            precomputed: alloygbm_core::MorphPrecomputed::for_iteration(
+                iteration,
+                total_iterations,
+                &state.config,
+            ),
             iteration,
             total_iterations,
             grad_means,
