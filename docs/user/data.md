@@ -7,7 +7,10 @@ pandas DataFrame. Numeric dtypes are converted to floating point.
 
 - **Missing values.** NaN in `X` is supported. Each feature gets a dedicated
   missing-value bin, and every split learns whether missing values go left or
-  right.
+  right. A split whose training rows had no missing values sends them to the
+  side that held more rows, so values that are missing only at prediction
+  time still land somewhere sensible. This holds for every estimator,
+  including vector-leaf multiclass trees and the joint multi-label ranker.
 - **Rejected inputs.** Sparse matrices, infinite values in `X`, complex
   numbers, empty arrays and one-dimensional `X` raise before training. `y` must
   be finite: NaN in `y` raises.

@@ -516,6 +516,15 @@ impl<'a> Builder<'a> {
                         continue;
                     }
                     if feature_best.is_none_or(|current| gain > current.gain) {
+                        // With no missing rows in the node both directions
+                        // score the same; send missing values that arrive
+                        // later to the larger child, as the standard tree
+                        // builder does.
+                        let default_left = if missing_count > 0 {
+                            default_left
+                        } else {
+                            left_count >= total_count - left_count
+                        };
                         feature_best = Some(SplitChoice {
                             feature,
                             threshold_bin,

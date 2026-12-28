@@ -9,6 +9,19 @@
   heavily regularized trees for every library. Results are in
   `docs/benchmarks/numerai_scale_v1.md`.
 
+### Changed
+
+- **A missing value that a node never saw in training goes to its larger
+  child.** The split scan learns where missing values go from the node's own
+  missing rows; when it has none, it used to send them left whatever the
+  children's sizes. They now follow the child with more rows, which is closer
+  to the node's average. Trees and leaves fitted on complete rows are
+  unchanged; predictions change only for rows that reach such a node with a
+  missing value. On Friedman #1 with 10% of test values missing and none in
+  training, test RMSE drops from 3.75 to 2.11 (binary AUC 0.933 to 0.968).
+  Where missing values are as common in training as at prediction the effect
+  is neutral. The idea comes from hboost.
+
 ### Performance
 
 - **Large nodes are partitioned in parallel.** A node of 50k rows or more
