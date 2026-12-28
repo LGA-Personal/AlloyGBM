@@ -103,20 +103,30 @@ def test_level_wise_depth_above_the_cap_trains():
     np.testing.assert_array_equal(deep.predict(X), capped.predict(X))
 
 
-def test_joint_multi_label_ranker_with_unlimited_depth_trains():
-    # The joint trainer had no node-id check at all (ids past 2^20 would have
-    # run into the next tree's range); it is capped the same way now.
-    X, y = _data(n=8000)
-    Y = np.column_stack([np.digitize(y, [0.0]), np.digitize(-y, [0.0])])
-    group = np.repeat(np.arange(len(y) // 50), 50)
-    params = dict(
-        n_estimators=10,
-        learning_rate=0.1,
-        tree_growth="leaf",
-        max_leaves=31,
-        min_data_in_leaf=5,
-        multi_label_mode="joint",
+@pytest.mark.parametrize("growth", ["level", "leaf"])
+def test_joint_multi_label_ranker_with_unlimited_depth_trains(growth):
+    # With one row per leaf allowed, the joint trees reach past depth 16 here;
+    # on the old code this fit failed with the same slot-limit error.
+    rng = np.random.default_rng(0)
+    n = 3000
+    X = rng.normal(size=(n, 8)).astype(np.float32)
+    y = X[:, 0] + np.sin(2 * X[:, 1]) + X[:, 2] * X[:, 3] + 0.5 * rng.normal(size=n)
+    Y = np.column_stack(
+        [
+            np.digitize(y, np.quantile(y, [0.25, 0.5, 0.75])),
+            np.digitize(-y, np.quantile(-y, [0.25, 0.5, 0.75])),
+        ]
     )
+    group = np.repeat(np.arange(n // 30), 30)
+    params = dict(
+        n_estimators=2,
+        learning_rate=0.3,
+        min_data_in_leaf=1,
+        multi_label_mode="joint",
+        tree_growth=growth,
+    )
+    if growth == "leaf":
+        params["max_leaves"] = 1000
     deep = MultiLabelGBMRanker(max_depth=64, **params).fit(X, Y, group=group)
     capped = MultiLabelGBMRanker(max_depth=DEPTH_CAP, **params).fit(X, Y, group=group)
     np.testing.assert_array_equal(deep.predict(X), capped.predict(X))

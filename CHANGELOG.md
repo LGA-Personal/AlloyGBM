@@ -41,7 +41,7 @@
   tree builder (standard, vector-leaf multiclass and the joint multi-label
   ranker) now caps the depth at 16, so such a fit trains exactly like
   `max_depth=16`, and `max_depth_` reports 16. Models whose trees stay within
-  depth 16 are unchanged. The joint ranker previously had no check at all.
+  depth 16 are unchanged.
 
 - **`best_iteration_` and `best_score_` follow a custom `eval_metric`.** When
   an `eval_metric` callable drove early stopping, the model was cut back to the
