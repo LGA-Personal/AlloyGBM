@@ -2341,6 +2341,8 @@ impl CpuBackend {
     ) -> EngineResult<(PartitionResult, NodeStats, NodeStats)> {
         let direction = SplitDirection::new(binned_matrix, split, lookup);
         let (left_row_indices, right_row_indices, left_stats, right_stats) =
+            // The copy becomes the right child's buffer, so this costs no
+            // more memory than allocating the right child would.
             Self::parallel_partition_with_stats(gradients, node.row_indices.clone(), &direction);
 
         Ok((
@@ -2413,7 +2415,8 @@ impl CpuBackend {
     ///
     /// Each [`PARTITION_STATS_CHUNK_ROWS`]-row chunk is partitioned in place
     /// (left rows first, both sides in row order) while it sums its left and
-    /// right gradients, and the chunks are then copied out in chunk order.
+    /// right gradients; the left rows are then gathered into a new buffer and
+    /// the right rows slid down within `rows`, which becomes the right child.
     /// The children therefore list exactly the rows a serial stable
     /// partition would, and the statistics fold in fixed chunk order, so both
     /// are bit-identical to the two-pass version this replaced (a parallel
@@ -2455,30 +2458,37 @@ impl CpuBackend {
             })
             .collect();
 
+        // Gather every chunk's left rows into the left child in parallel,
+        // then slide each chunk's right rows down to the front of `rows`,
+        // which becomes the right child. Each move goes to a lower (or the
+        // same) position than any row not yet moved, so a forward pass of
+        // `copy_within` never overwrites a row before it is read.
         let total_left: usize = chunk_results.iter().map(|(left_len, _)| left_len).sum();
         let mut left_rows = vec![0_u32; total_left];
-        let mut right_rows = vec![0_u32; rows.len() - total_left];
         {
             let mut left_free = left_rows.as_mut_slice();
-            let mut right_free = right_rows.as_mut_slice();
-            let mut copies = Vec::with_capacity(2 * chunk_results.len());
+            let mut copies = Vec::with_capacity(chunk_results.len());
             for (chunk, (left_len, _)) in rows.chunks(chunk_size).zip(&chunk_results) {
-                let (lefts, rights) = chunk.split_at(*left_len);
-                let (left_to, left_rest) = std::mem::take(&mut left_free).split_at_mut(lefts.len());
-                let (right_to, right_rest) =
-                    std::mem::take(&mut right_free).split_at_mut(rights.len());
+                let (left_to, left_rest) = std::mem::take(&mut left_free).split_at_mut(*left_len);
                 left_free = left_rest;
-                right_free = right_rest;
-                copies.push((left_to, lefts));
-                copies.push((right_to, rights));
+                copies.push((left_to, &chunk[..*left_len]));
             }
             copies
                 .into_par_iter()
                 .with_min_len(8)
                 .for_each(|(to, from)| to.copy_from_slice(from));
         }
-        rows.clear();
-        rows.shrink_to_fit();
+        let mut right_len = 0;
+        for (chunk_index, (left_len, _)) in chunk_results.iter().enumerate() {
+            let chunk_start = chunk_index * chunk_size;
+            let chunk_end = (chunk_start + chunk_size).min(rows.len());
+            let rights = chunk_start + left_len..chunk_end;
+            let count = rights.len();
+            rows.copy_within(rights, right_len);
+            right_len += count;
+        }
+        rows.truncate(right_len);
+        let right_rows = rows;
 
         let mut left = NodeStatsAccumulator::default();
         let mut right = NodeStatsAccumulator::default();

@@ -2073,6 +2073,13 @@ fn parallel_partition_keeps_row_order_and_statistics_on_irregular_nodes() {
             assert_eq!(borrowed, expected, "borrowed, {threads} threads");
             assert_eq!(owned, expected, "owned, {threads} threads");
         }
+        // The owned path hands the parent's buffer on as the right child.
+        let parent = node.clone();
+        let parent_ptr = parent.row_indices.as_ptr();
+        let owned = backend
+            .apply_split_owned_with_stats(&matrix, &gradients, parent, &split)
+            .expect("owned partition");
+        assert_eq!(owned.0.right_row_indices.as_ptr(), parent_ptr);
     }
 }
 
