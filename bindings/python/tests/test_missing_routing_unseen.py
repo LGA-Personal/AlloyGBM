@@ -77,3 +77,33 @@ def test_classifier_routes_unseen_missing_to_larger_child():
     model.fit(X, labels)
     proba = model.predict_proba(np.array([[np.nan, 0.0], [3.0, 0.0]]))[:, 1]
     assert proba[0] == proba[1]
+
+
+def test_ranker_routes_unseen_missing_to_larger_child():
+    from alloygbm import GBMRanker
+
+    X, y = _step_data(-1.0)
+    relevance = (y > 0).astype(int)
+    group = np.repeat(np.arange(len(y) // 20), 20)
+    model = GBMRanker(n_estimators=1, max_depth=1, learning_rate=1.0)
+    model.fit(X, relevance, group=group)
+    nan_score, right_score = model.predict(np.array([[np.nan, 0.0], [3.0, 0.0]]))
+    assert nan_score == right_score
+
+
+def test_vector_leaf_multiclass_routes_unseen_missing_to_larger_child():
+    rng = np.random.default_rng(4)
+    X = rng.normal(size=(3000, 2))
+    # Class 0 below -1 (about 16% of rows), classes 1 and 2 mixed above it, so
+    # the one split is on feature 0 and its right child is the larger one.
+    labels = np.where(X[:, 0] <= -1.0, 0, 1 + (rng.random(len(X)) < 0.3))
+    model = GBMClassifier(
+        n_estimators=1,
+        max_depth=1,
+        learning_rate=1.0,
+        multiclass_strategy="vector_leaves",
+    )
+    model.fit(X, labels)
+    proba = model.predict_proba(np.array([[np.nan, 0.0], [3.0, 0.0], [-3.0, 0.0]]))
+    assert not np.allclose(proba[1], proba[2])
+    np.testing.assert_array_equal(proba[0], proba[1])

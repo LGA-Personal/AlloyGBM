@@ -2374,3 +2374,83 @@ mod linear_leaf_path_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod unseen_missing_routing_tests {
+    use super::*;
+    use alloygbm_core::{FeatureHistogram, HistogramBin, MISSING_BIN_U8};
+
+    fn bin(count: u32) -> HistogramBin {
+        HistogramBin {
+            grad_sum: count as f32,
+            hess_sum: count as f32,
+            grad_sq_sum: 0.0,
+            count,
+        }
+    }
+
+    fn histograms(missing_count: u32) -> HistogramBundle {
+        let mut bins = vec![bin(0); MISSING_BIN_U8 as usize + 1];
+        bins[0] = bin(40);
+        bins[1] = bin(60);
+        bins[MISSING_BIN_U8 as usize] = bin(missing_count);
+        HistogramBundle::from_feature_histograms(
+            0,
+            vec![FeatureHistogram {
+                feature_index: 3,
+                bins,
+            }],
+            false,
+        )
+        .expect("valid histogram")
+    }
+
+    fn split(left_rows: u32, right_rows: u32, default_left: bool) -> SplitCandidate {
+        let stats = |row_count| NodeStats {
+            grad_sum: 0.0,
+            hess_sum: 0.0,
+            grad_sq_sum: 0.0,
+            row_count,
+        };
+        SplitCandidate {
+            node_id: 0,
+            feature_index: 3,
+            threshold_bin: 0,
+            gain: 1.0,
+            default_left,
+            is_categorical: false,
+            categorical_bitset: None,
+            left_stats: stats(left_rows),
+            right_stats: stats(right_rows),
+        }
+    }
+
+    fn routed(mut split: SplitCandidate, missing_count: u32) -> bool {
+        route_missing_unseen_in_node(
+            &mut split,
+            &histograms(missing_count),
+            MISSING_BIN_U8 as usize,
+        );
+        split.default_left
+    }
+
+    #[test]
+    fn unseen_missing_follows_the_larger_child_and_ties_stay_left() {
+        assert!(!routed(split(40, 60, true), 0));
+        assert!(routed(split(60, 40, false), 0));
+        assert!(routed(split(50, 50, false), 0));
+    }
+
+    #[test]
+    fn a_learned_missing_direction_is_kept() {
+        assert!(!routed(split(40, 60, false), 5));
+        assert!(routed(split(45, 60, true), 5));
+    }
+
+    #[test]
+    fn categorical_splits_are_left_alone() {
+        let mut categorical = split(40, 60, true);
+        categorical.is_categorical = true;
+        assert!(routed(categorical, 0));
+    }
+}
