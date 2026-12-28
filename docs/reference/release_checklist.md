@@ -244,13 +244,16 @@ Order matters. Each step depends on the previous one being clean.
    ```bash
    git fetch origin main && git checkout main && git pull --ff-only
    ```
-3. **Create the annotated tag** (annotated, not lightweight — the release
-   workflow keys off tag metadata):
+3. **Create the annotated tag** (annotated, not lightweight, so the tag
+   records who cut the release and when). Pushing the tag publishes nothing
+   by itself:
    ```bash
    git tag -a vX.Y.Z -m "vX.Y.Z"
    git push origin vX.Y.Z
    ```
-4. **Create the GitHub release.** Use the same content as the
+4. **Create the GitHub release.** Publishing the release is what starts
+   `publish.yml` (see section 6). If you skip step 3, `gh release create`
+   with `--target <merge commit>` creates the tag for you. Use the same content as the
    `CHANGELOG.md` section. Keep it concise — the changelog is the source of
    truth; the release notes link to it. Example:
    ```bash
@@ -271,9 +274,16 @@ Order matters. Each step depends on the previous one being clean.
 
 ## 6. Publish
 
-The `publish.yml` workflow fires on tag push and builds + uploads wheels.
+The `publish.yml` workflow starts when the GitHub release is **published**
+(`on: release: types: [published]`), not when the tag is pushed; a draft
+release doesn't start it either. It builds the wheels and sdist, smoke-tests
+the wheels, then uploads to PyPI through trusted publishing.
 
-- [ ] Confirm `publish.yml` ran on the tag and finished green. If it fails,
+- [ ] Approve the upload. The final "Publish to PyPI" job runs in the `pypi`
+      environment, which requires a reviewer's approval: open the workflow run
+      in the Actions tab, choose **Review deployments**, tick `pypi`, then
+      **Approve and deploy**. Until then the run shows as waiting.
+- [ ] Confirm `publish.yml` ran for the release and finished green. If it fails,
       fix forward in a new patch release — never delete a published tag.
 - [ ] Confirm the new version appears on PyPI:
       `pip index versions alloygbm` should list `X.Y.Z`.

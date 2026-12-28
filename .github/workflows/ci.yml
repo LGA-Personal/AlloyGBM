@@ -10,7 +10,7 @@ on:
   # duplicate push run on the same commit — that duplicate would either
   # double CI minutes or get cancelled by the concurrency group below
   # and show up as 8 spurious "failing" cancelled checks on the PR
-  # rollup.  Tag-triggered release pipelines live in `publish.yml`.
+  # rollup.  The release pipeline lives in `publish.yml`, triggered by publishing a GitHub release.
   push:
     branches:
       - main
