@@ -3616,6 +3616,7 @@ class _GBMEstimatorCore(
         )
         self.resolved_training_policy_ = _resolved_training_policy_to_dict(summary)
         self.evals_result_ = self._build_evals_result(summary)
+        self._use_custom_metric_best_score(summary)
         total_fit_seconds = time.perf_counter() - fit_start
         self.fit_timing_ = {
             "input_adaptation_seconds": float(input_adaptation_seconds),
@@ -3674,6 +3675,7 @@ class _GBMEstimatorCore(
         )
         self.resolved_training_policy_ = _resolved_training_policy_to_dict(summary)
         self.evals_result_ = self._build_evals_result(summary)
+        self._use_custom_metric_best_score(summary)
         total_fit_seconds = time.perf_counter() - self._fit_start_time
         self.fit_timing_ = {
             "input_adaptation_seconds": float(input_adaptation_seconds),
@@ -4264,6 +4266,20 @@ class _GBMEstimatorCore(
                 f"X has {feature_count} features, but {type(self).__name__} is expecting "
                 f"{self.n_features_in_} features as input"
             )
+
+    def _use_custom_metric_best_score(self, summary: object) -> None:
+        """With a custom ``eval_metric``, report its value as ``best_score_``.
+
+        The engine already picks ``best_iteration_`` by the custom metric;
+        its summary carries the built-in loss at that round, so swap in the
+        metric's own value there, as XGBoost and LightGBM do.
+        """
+        values = getattr(summary, "custom_metric_values", None)
+        if not values or not getattr(summary, "custom_metric_name", None):
+            return
+        best = self.best_iteration_
+        if best is not None and 0 <= int(best) < len(values):
+            self.best_score_ = float(values[int(best)])
 
     def predict(self, X: object) -> np.ndarray:
         """Predict using the fitted native artifact."""
