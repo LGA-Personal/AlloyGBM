@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
-struct MockBackend;
+pub(super) struct MockBackend;
 struct MonotoneRegressionBackend;
 struct GradientNeutralizationCheckingBackend {
     exposures: FactorExposureMatrix,
@@ -1530,7 +1530,15 @@ impl BackendOps for ConcurrentHistogramBackend {
         let active = self.active_builds.fetch_add(1, AtomicOrdering::SeqCst) + 1;
         self.max_active_builds
             .fetch_max(active, AtomicOrdering::SeqCst);
-        std::thread::sleep(Duration::from_millis(5));
+        // Stay active until another build is seen (or a generous timeout), so
+        // a slow-to-schedule runner can't miss an overlap that a fixed short
+        // sleep would. Sequential callers still never overlap; they just wait.
+        let deadline = std::time::Instant::now() + Duration::from_millis(100);
+        while self.max_active_builds.load(AtomicOrdering::SeqCst) < 2
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let result = MockBackend.build_histograms(binned_matrix, gradients, node, feature_tiles);
         self.active_builds.fetch_sub(1, AtomicOrdering::SeqCst);
         result
@@ -1884,6 +1892,7 @@ impl BackendOps for CategoricalAncestorLinearPathBackend {
         _right_rows: &[u32],
         _learning_rate: f32,
         _l2_lambda: f32,
+        _max_abs_leaf_value: f32,
     ) -> Option<(alloygbm_core::LinearLeaf, alloygbm_core::LinearLeaf)> {
         let weights = vec![0.5; regressor_features.len()];
         Some((
@@ -3083,6 +3092,8 @@ fn pre_target_neutralization_fit_iterations_uses_residualized_targets_for_target
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         },
     };
 
@@ -3832,6 +3843,7 @@ fn dart_boosting_mode_produces_non_uniform_tree_weights() {
             max_drop: 5,
             normalize_type: alloygbm_core::DartNormalize::Tree,
             sample_type: alloygbm_core::DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         seed: 42,
         deterministic: true,
@@ -3876,6 +3888,7 @@ fn dart_boosting_mode_supports_warm_start() {
             max_drop: 5,
             normalize_type: alloygbm_core::DartNormalize::Tree,
             sample_type: alloygbm_core::DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         ..TrainParams::default()
     };
@@ -4190,19 +4203,50 @@ fn auto_policy_preserves_default_controls_on_small_datasets() {
         )
         .expect("auto controls should build");
 
-    assert_eq!(auto.min_rows_per_leaf, manual.min_rows_per_leaf);
+    // Regression gets its leaf floor (one row per 20, so 1 here) and row
+    // subsampling at every size; everything else matches manual.
+    let rows = sample_dataset().row_count();
+    assert_eq!(
+        auto.min_rows_per_leaf,
+        auto_min_rows_per_leaf_regression(rows)
+    );
     assert_eq!(auto.min_split_gain, manual.min_split_gain);
     assert_eq!(auto.min_loss_improvement, manual.min_loss_improvement);
     assert_eq!(
         auto.max_consecutive_weak_improvements,
         manual.max_consecutive_weak_improvements
     );
-    assert_eq!(auto.row_subsample, manual.row_subsample);
+    assert_eq!(auto.row_subsample, AUTO_ROW_SUBSAMPLE_REGRESSION);
     assert_eq!(auto.col_subsample, manual.col_subsample);
 }
 
 #[test]
+fn auto_policy_regression_leaf_floor_and_subsample_at_every_size() {
+    let row_cases = [
+        (10, 1),
+        (39, 1),
+        (40, 2),
+        (399, 19),
+        (400, 20),
+        (1_024, 20),
+        (20_000, 20),
+    ];
+    for (rows, min_rows) in row_cases {
+        let (dataset, matrix) = policy_fixture(rows, 16, 1.0);
+        let controls = trainer()
+            .iteration_controls_for_policy(&dataset, &matrix, 300, TrainingPolicyMode::Auto)
+            .expect("auto controls should resolve");
+        assert_eq!(controls.min_rows_per_leaf, min_rows, "rows={rows}");
+        assert_eq!(
+            controls.row_subsample, AUTO_ROW_SUBSAMPLE_REGRESSION,
+            "rows={rows}"
+        );
+    }
+}
+
+#[test]
 fn auto_policy_resolves_every_row_and_feature_boundary() {
+    // The generic size ramp still applies to ranking objectives.
     let row_cases = [
         (1_023, 1, 1.0),
         (1_024, 4, 1.0),
@@ -4221,7 +4265,7 @@ fn auto_policy_resolves_every_row_and_feature_boundary() {
                 &matrix,
                 300,
                 TrainingPolicyMode::Auto,
-                false,
+                true,
             )
             .expect("auto controls should resolve");
         assert_eq!(controls.min_rows_per_leaf, min_rows, "rows={rows}");
@@ -4320,8 +4364,10 @@ fn auto_policy_snapshot_reports_small_wide_cap_and_split_l2() {
     .expect("auto split options should resolve");
     let resolved = resolve_training_policy(controls, &split_resolution);
 
+    // Regression no longer caps rounds on small, wide data (automatic
+    // rounds stop on a holdout instead); the stronger leaf L2 stays.
     assert_eq!(resolved.requested_rounds, 1_200);
-    assert_eq!(resolved.effective_round_cap, 96);
+    assert_eq!(resolved.effective_round_cap, 1_200);
     assert!(resolved.auto_split_l2_applied);
     assert_eq!(resolved.effective_split_l2, AUTO_SPLIT_L2_NOISY_SMALL_WIDE);
 }
@@ -4350,12 +4396,18 @@ fn scalar_summary_carries_the_resolved_manual_policy() {
 }
 
 #[test]
-fn multiclass_auto_policy_does_not_apply_scalar_split_l2() {
+fn multiclass_auto_policy_applies_classifier_l2_not_small_wide_l2() {
     let mut dataset = sample_wide_small_dataset();
     dataset.targets = vec![0.0, 5.0, 0.0, 5.0];
     let matrix = sample_wide_small_binned_matrix();
     let controls = trainer()
-        .iteration_controls_for_policy(&dataset, &matrix, 300, TrainingPolicyMode::Auto)
+        .iteration_controls_for_objective_family(
+            &dataset,
+            &matrix,
+            300,
+            TrainingPolicyMode::Auto,
+            ObjectiveFamily::MulticlassClassification,
+        )
         .expect("auto controls should resolve");
     let summary = trainer()
         .fit_multiclass_iterations_with_summary(
@@ -4371,8 +4423,213 @@ fn multiclass_auto_policy_does_not_apply_scalar_split_l2() {
         summary.resolved_training_policy.requested_mode,
         TrainingPolicyMode::Auto
     );
-    assert!(!summary.resolved_training_policy.auto_split_l2_applied);
-    assert_eq!(summary.resolved_training_policy.effective_split_l2, 0.0);
+    // Classifier leaves get the auto L2, but not the regression-only
+    // small-wide value, and multiclass gets no round cap.
+    assert!(summary.resolved_training_policy.auto_split_l2_applied);
+    assert_eq!(summary.resolved_training_policy.effective_split_l2, 3.0);
+    assert_eq!(summary.resolved_training_policy.effective_round_cap, 300);
+}
+
+#[test]
+fn auto_leaf_regularization_is_objective_aware() {
+    let (dataset, matrix) = policy_fixture(4_096, 16, 1.0);
+    let auto = |family| {
+        let controls = trainer()
+            .iteration_controls_for_objective_family(
+                &dataset,
+                &matrix,
+                50,
+                TrainingPolicyMode::Auto,
+                family,
+            )
+            .expect("auto controls should resolve");
+        (controls.auto_lambda_l2, controls.auto_min_child_hessian)
+    };
+    assert_eq!(auto(ObjectiveFamily::BinaryClassification), (3.0, 0.1));
+    assert_eq!(auto(ObjectiveFamily::MulticlassClassification), (3.0, 0.0));
+    assert_eq!(auto(ObjectiveFamily::Regression), (0.0, 0.0));
+    assert_eq!(auto(ObjectiveFamily::Ranking), (0.0, 0.0));
+
+    let manual = trainer()
+        .iteration_controls_for_objective_family(
+            &dataset,
+            &matrix,
+            50,
+            TrainingPolicyMode::Manual,
+            ObjectiveFamily::BinaryClassification,
+        )
+        .expect("manual controls should resolve");
+    assert_eq!(
+        (manual.auto_lambda_l2, manual.auto_min_child_hessian),
+        (0.0, 0.0)
+    );
+}
+
+#[test]
+fn multiclass_auto_policy_adds_split_noise_and_row_subsample_at_every_size() {
+    for rows in [200, 4_096] {
+        let (dataset, matrix) = policy_fixture(rows, 16, 1.0);
+        let controls = |family| {
+            trainer()
+                .iteration_controls_for_objective_family(
+                    &dataset,
+                    &matrix,
+                    50,
+                    TrainingPolicyMode::Auto,
+                    family,
+                )
+                .expect("auto controls should resolve")
+        };
+        let multiclass = controls(ObjectiveFamily::MulticlassClassification);
+        assert!(multiclass.split_noise_strength > 0.0);
+        assert_eq!(multiclass.row_subsample, 0.8);
+        for family in [
+            ObjectiveFamily::BinaryClassification,
+            ObjectiveFamily::Regression,
+            ObjectiveFamily::Ranking,
+        ] {
+            assert_eq!(controls(family).split_noise_strength, 0.0);
+        }
+        let manual = trainer()
+            .iteration_controls_for_objective_family(
+                &dataset,
+                &matrix,
+                50,
+                TrainingPolicyMode::Manual,
+                ObjectiveFamily::MulticlassClassification,
+            )
+            .expect("manual controls should resolve");
+        assert_eq!(manual.split_noise_strength, 0.0);
+        assert_eq!(manual.row_subsample, 1.0);
+    }
+}
+
+#[test]
+fn split_noise_multiplier_is_deterministic_non_negative_and_centered() {
+    assert!(SplitNoise::new(0.0, 1).is_none());
+    assert!(SplitNoise::new(f32::NAN, 1).is_none());
+    let noise = SplitNoise::new(0.5, 7).expect("positive strength");
+    assert_eq!(noise.gain_multiplier(3, 4), noise.gain_multiplier(3, 4));
+    let other_seed = SplitNoise::new(0.5, 8).expect("positive strength");
+    let draws: Vec<f32> = (0..2_000).map(|f| noise.gain_multiplier(11, f)).collect();
+    assert!(draws.iter().all(|&m| m >= 0.0));
+    assert!((0..2_000).any(|f| noise.gain_multiplier(11, f) != other_seed.gain_multiplier(11, f)));
+    let mean = draws.iter().sum::<f32>() / draws.len() as f32;
+    let var = draws.iter().map(|m| (m - mean).powi(2)).sum::<f32>() / draws.len() as f32;
+    assert!((mean - 1.0).abs() < 0.05, "mean {mean}");
+    // strength 0.5 on a unit-variance draw gives a standard deviation near 0.5.
+    assert!((var.sqrt() - 0.5).abs() < 0.05, "std {}", var.sqrt());
+}
+
+#[test]
+fn objective_family_lets_generic_fit_paths_use_the_classifier_policy() {
+    assert_eq!(
+        BinaryCrossEntropyObjective.objective_family(),
+        ObjectiveFamily::BinaryClassification
+    );
+    assert_eq!(
+        SquaredErrorObjective.objective_family(),
+        ObjectiveFamily::Regression
+    );
+    assert_eq!(
+        LambdaMARTObjective::new(&[0, 0, 1, 1]).objective_family(),
+        ObjectiveFamily::Ranking
+    );
+}
+
+#[test]
+fn auto_binary_hessian_floor_tapers_on_tiny_datasets() {
+    // Six binary rows carry at most 1.5 total Hessian; the floor shrinks with
+    // the row count so toy datasets keep some legal splits.
+    for (rows, expected) in [
+        (6, 0.1 * (6.0 / 64.0)),
+        (32, 0.1 * 0.5),
+        (64, 0.1),
+        (500, 0.1),
+    ] {
+        let (dataset, matrix) = policy_fixture(rows, 2, 1.0);
+        let controls = trainer()
+            .iteration_controls_for_objective_family(
+                &dataset,
+                &matrix,
+                5,
+                TrainingPolicyMode::Auto,
+                ObjectiveFamily::BinaryClassification,
+            )
+            .expect("auto controls should resolve");
+        assert_eq!(controls.auto_min_child_hessian, expected, "rows={rows}");
+    }
+}
+
+#[test]
+fn auto_leaf_regularization_yields_to_explicit_regularization() {
+    let (dataset, matrix) = policy_fixture(4_096, 16, 1.0);
+    for (lambda_l2, lambda_l1, min_child_hessian) in
+        [(0.25, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 3.0)]
+    {
+        let trainer = Trainer::new(TrainParams {
+            lambda_l2,
+            lambda_l1,
+            min_child_hessian,
+            ..TrainParams::default()
+        })
+        .expect("valid params");
+        let controls = trainer
+            .iteration_controls_for_objective_family(
+                &dataset,
+                &matrix,
+                5,
+                TrainingPolicyMode::Auto,
+                ObjectiveFamily::BinaryClassification,
+            )
+            .expect("auto controls should resolve");
+        let resolution = split_selection_options_with_controls(
+            trainer.params(),
+            Some(TrainingPolicyMode::Auto),
+            &dataset,
+            &matrix,
+            Some(&controls),
+        )
+        .expect("split options resolve");
+        assert!(!resolution.auto_split_l2_applied);
+        assert_eq!(resolution.options.l2_lambda, lambda_l2);
+        assert_eq!(resolution.options.l1_alpha, lambda_l1);
+        assert_eq!(resolution.options.min_child_hessian, min_child_hessian);
+    }
+}
+
+#[test]
+fn auto_policy_is_invariant_to_regression_target_units() {
+    // Small-wide and large shapes: the resolved policy must not depend on
+    // whether the same target is expressed in ones, thousandths or thousands.
+    for (rows, features) in [(512, 64), (600, 8), (4_096, 16), (20_000, 20)] {
+        let resolve = |scale: f32| {
+            let (dataset, matrix) = policy_fixture(rows, features, scale);
+            let controls = trainer()
+                .iteration_controls_for_objective_family(
+                    &dataset,
+                    &matrix,
+                    400,
+                    TrainingPolicyMode::Auto,
+                    ObjectiveFamily::Regression,
+                )
+                .expect("auto controls should resolve");
+            let split = split_selection_options_with_controls(
+                trainer().params(),
+                Some(TrainingPolicyMode::Auto),
+                &dataset,
+                &matrix,
+                Some(&controls),
+            )
+            .expect("split options resolve");
+            resolve_training_policy(controls, &split)
+        };
+        let unit = resolve(1.0);
+        assert_eq!(unit.min_split_gain, 0.0, "{rows}x{features}");
+        for scale in [1e-3, 1e3] {
+            assert_eq!(resolve(scale), unit, "{rows}x{features} scale {scale}");
+        }
+    }
 }
 
 fn large_ranking_shaped_dataset() -> TrainingDataset {
@@ -4440,10 +4697,9 @@ fn auto_policy_disables_regression_only_guards_for_ranking_objectives() {
         !regression_controls.training_loss_gate_enabled,
         "regression auto-policy must leave the training-loss gate disabled"
     );
-    assert!(
-        regression_controls.min_split_gain > 0.0,
-        "regression auto-policy must keep density-based min_split_gain floor \
-             on 5000x16"
+    assert_eq!(
+        regression_controls.min_split_gain, 0.0,
+        "auto-policy must not impose a unit-dependent min_split_gain floor"
     );
 
     // Ranking path disables all three regression-tuned guards.
@@ -4486,7 +4742,7 @@ fn auto_policy_disables_regression_only_guards_for_ranking_objectives() {
 }
 
 #[test]
-fn auto_policy_caps_rounds_for_small_wide_datasets() {
+fn auto_policy_no_longer_caps_regression_rounds_on_small_wide_datasets() {
     let trainer = Trainer::new(TrainParams::default()).expect("valid default params");
     let controls = trainer
         .iteration_controls_for_policy(
@@ -4497,7 +4753,7 @@ fn auto_policy_caps_rounds_for_small_wide_datasets() {
         )
         .expect("auto controls should build");
 
-    assert_eq!(controls.rounds, 96);
+    assert_eq!(controls.rounds, 1_200);
 }
 
 #[test]
@@ -4807,7 +5063,9 @@ fn sampled_builder_deltas_plus_excluded_replay(
             &params.feature_weights,
             &[],
             None,
+            None,
             raw_features,
+            None,
             None,
         )?
     } else {
@@ -4825,7 +5083,9 @@ fn sampled_builder_deltas_plus_excluded_replay(
             &params.feature_weights,
             &[],
             None,
+            None,
             raw_features,
+            None,
             None,
         )?
     };
@@ -5823,6 +6083,7 @@ fn sampled_prediction_delta_multiclass() {
                     max_drop: 2,
                     normalize_type: alloygbm_core::DartNormalize::Tree,
                     sample_type: alloygbm_core::DartSampleType::Uniform,
+                    skip_drop: 0.0,
                 },
                 0.5,
             ),
@@ -5890,6 +6151,7 @@ fn sampled_prediction_delta_fallback() {
                 max_drop: 2,
                 normalize_type: alloygbm_core::DartNormalize::Tree,
                 sample_type: alloygbm_core::DartSampleType::Uniform,
+                skip_drop: 0.0,
             },
             ..TrainParams::default()
         },
@@ -5942,6 +6204,7 @@ fn round_row_selection_preserves_uniform_rows_and_partitions_domain() {
             max_drop: 5,
             normalize_type: alloygbm_core::DartNormalize::Tree,
             sample_type: alloygbm_core::DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         17,
         0.5,
@@ -6416,10 +6679,48 @@ fn auto_tile_size_targets_features_per_thread() {
 }
 
 #[test]
+fn auto_tile_size_never_caps_tiles_below_thread_count() {
+    // Guards against tuning-machine bias: these thread counts cannot be
+    // exercised on the 10-core host this was developed on, but a fixed minimum
+    // tile width silently caps parallelism at `feature_count / width`, which
+    // only shows up on a machine with more cores than that.
+    for &n_threads in &[4usize, 10, 32, 64, 128, 256] {
+        for &feature_count in &[16usize, 40, 100, 320, 2_000] {
+            let tile = compute_optimal_tile_size(feature_count, n_threads);
+            assert!(tile >= 1, "tile width must be positive");
+            assert!(tile <= MAX_TILE_FEATURE_WIDTH);
+            let tiles = feature_count.div_ceil(tile);
+            // Either every thread can get a tile, or there are not enough
+            // features to go round even one feature per tile.
+            assert!(
+                tiles >= n_threads.min(feature_count),
+                "threads={n_threads} features={feature_count}: {tiles} tiles \
+                 starves the pool (tile width {tile})"
+            );
+        }
+    }
+}
+
+#[test]
+fn auto_tile_size_keeps_preferred_width_when_it_fills_the_pool() {
+    // The floor should only yield where it would starve the pool -- otherwise
+    // the wider, more cache-friendly tile is kept.
+    assert_eq!(compute_optimal_tile_size(40, 10), 4); // 10 tiles for 10 threads
+    assert_eq!(compute_optimal_tile_size(320, 10), 16); // 20 tiles, floor unused
+    // 40 features on a 64-core host: the floor would allow only 10 tiles, so it
+    // gives way and the tile narrows to one feature.
+    assert_eq!(compute_optimal_tile_size(40, 64), 1);
+}
+
+#[test]
 fn auto_tile_size_falls_back_for_low_feature_count() {
-    // 10 features, 16 threads → return feature_count itself (10), capped at MAX
+    // 10 features on 16 threads: the 4-feature floor would allow only 3 tiles,
+    // leaving 13 threads idle, so it yields and each feature gets its own tile.
     let tile = compute_optimal_tile_size(10, 16);
-    assert_eq!(tile, 10);
+    assert_eq!(tile, 1);
+    // At or below the floor there is nothing to split: one tile, all features.
+    assert_eq!(compute_optimal_tile_size(4, 16), 4);
+    assert_eq!(compute_optimal_tile_size(3, 16), 3);
 }
 
 #[test]
@@ -6990,6 +7291,8 @@ fn fit_iterations_with_single_target_encoded_feature_attaches_categorical_state(
             smoothing: 0.0,
             min_samples_leaf: 1,
             time_aware: false,
+            oof_folds: 0,
+            oof_seed: 0,
         },
     };
     let model = trainer
@@ -7197,6 +7500,7 @@ fn dart_early_stopping_truncation_recomputes_tree_weights() {
             max_drop: 5,
             normalize_type: alloygbm_core::DartNormalize::Tree,
             sample_type: alloygbm_core::DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         seed: 42,
         deterministic: true,
@@ -7309,6 +7613,7 @@ fn dart_aggregate_forest_validation_matches_repeated_walk_baseline() {
             max_drop: 3,
             normalize_type: alloygbm_core::DartNormalize::Forest,
             sample_type: alloygbm_core::DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         seed: 17,
         deterministic: true,
@@ -8086,6 +8391,7 @@ fn multiclass_dart_expected_weights(
             &weights,
             seed,
             round,
+            0.0,
         );
         let factor = drops.len() as f32 / (drops.len() as f32 + 1.0);
         for &flat_tree_id in &drops {
@@ -8145,6 +8451,7 @@ fn assert_multiclass_dart_aggregate_regression(tree_growth: TreeGrowth) {
             max_drop: MAX_DROP,
             normalize_type: alloygbm_core::DartNormalize::Tree,
             sample_type: alloygbm_core::DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         ..TrainParams::default()
     };
@@ -8363,6 +8670,7 @@ fn multiclass_dart_early_stop_replays_retained_weights_and_summary_losses() {
             max_drop: MAX_DROP,
             normalize_type: alloygbm_core::DartNormalize::Tree,
             sample_type: alloygbm_core::DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         ..TrainParams::default()
     };
@@ -8718,6 +9026,7 @@ fn multiclass_dart_empty_morph_warmup_preserves_the_next_round_index() {
             max_drop: 2,
             normalize_type: alloygbm_core::DartNormalize::Tree,
             sample_type: alloygbm_core::DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         ..TrainParams::default()
     };
@@ -8773,6 +9082,7 @@ fn multiclass_dart_empty_morph_warmup_preserves_the_next_round_index() {
             &expected_weights,
             17,
             effective_round,
+            0.0,
         );
         let factor = drops.len() as f32 / (drops.len() as f32 + 1.0);
         for &flat_tree_id in &drops {
@@ -8821,6 +9131,7 @@ fn multiclass_dart_empty_morph_warmup_plateau_truncates_dense_logical_rounds() {
             max_drop: 2,
             normalize_type: alloygbm_core::DartNormalize::Tree,
             sample_type: alloygbm_core::DartSampleType::Uniform,
+            skip_drop: 0.0,
         },
         ..TrainParams::default()
     };
@@ -8871,6 +9182,7 @@ fn multiclass_dart_empty_morph_warmup_plateau_truncates_dense_logical_rounds() {
         &[1.0, 1.0],
         17,
         1,
+        0.0,
     );
     let expected_weight = 1.0 / (first_material_drops.len() as f32 + 1.0);
     for stumps in &summary.model.class_stumps {
@@ -9001,6 +9313,7 @@ fn test_multiclass_trained_model_artifact_roundtrip() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
 
     let bytes = model.to_artifact_bytes().expect("serialize should succeed");
@@ -9046,6 +9359,7 @@ fn multiclass_artifact_rejects_metadata_class_count_mismatch() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
     let bytes = model.to_artifact_bytes().expect("artifact serializes");
     let parsed = deserialize_model_artifact_v1(&bytes).expect("artifact decodes");
@@ -9075,6 +9389,7 @@ fn multiclass_artifact_rejects_non_multiclass_objective() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
     let parsed = deserialize_model_artifact_v1(&model.to_artifact_bytes().unwrap()).unwrap();
     let mut metadata = parsed.contract.metadata;
@@ -9102,6 +9417,7 @@ fn multiclass_serialization_rejects_non_multiclass_objective() {
         objective: "squared_error".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
 
     let error = model
@@ -9128,6 +9444,7 @@ fn multiclass_dart_artifact_roundtrip_preserves_class_major_stump_weights() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
 
     let bytes = model.to_artifact_bytes().expect("serialize DART model");
@@ -9147,6 +9464,57 @@ fn multiclass_dart_artifact_roundtrip_preserves_class_major_stump_weights() {
         .map(|stump| stump.tree_weight)
         .collect::<Vec<_>>();
     assert_eq!(restored_weights, vec![0.25, 0.25, 0.75]);
+}
+
+#[test]
+fn multiclass_artifact_roundtrip_preserves_native_categorical_bitsets() {
+    // Class 0: numeric root, categorical child. Class 1: categorical root.
+    let class_0_root = multiclass_dart_bookkeeping_stump(0);
+    let mut class_0_child = multiclass_dart_bookkeeping_stump(0);
+    class_0_child.split.node_id += 1;
+    class_0_child.split.feature_index = 1;
+    class_0_child.split.is_categorical = true;
+    class_0_child.split.categorical_bitset = Some(vec![0b0000_0101]);
+    let mut class_1_root = multiclass_dart_bookkeeping_stump(0);
+    class_1_root.split.feature_index = 1;
+    class_1_root.split.is_categorical = true;
+    class_1_root.split.categorical_bitset = Some(vec![0b0000_0010]);
+    let model = MultiClassTrainedModel {
+        num_classes: 2,
+        baseline_predictions: vec![0.0, 0.0],
+        feature_count: 2,
+        class_stumps: vec![vec![class_0_root, class_0_child], vec![class_1_root]],
+        categorical_state: None,
+        objective: "multiclass_softmax".to_string(),
+        morph_metadata: None,
+        dro_metadata: None,
+        neutralization_metadata: None,
+    };
+
+    let bytes = model
+        .to_artifact_bytes()
+        .expect("serialize categorical model");
+    let parsed = alloygbm_core::deserialize_model_artifact_v1(&bytes).expect("artifact parses");
+    let payload =
+        alloygbm_core::decode_optional_native_categorical_splits_section(&parsed.sections)
+            .expect("categorical section decodes")
+            .expect("categorical splits must emit the NativeCategoricalSplits section");
+    assert_eq!(payload.native_categorical_feature_indices, vec![1]);
+    assert_eq!(
+        payload.stump_bitsets,
+        vec![(1, vec![0b0000_0101]), (2, vec![0b0000_0010])]
+    );
+
+    let restored = MultiClassTrainedModel::from_artifact_bytes(&bytes).expect("deserialize");
+    assert_eq!(restored.class_stumps[0][0].split.categorical_bitset, None);
+    assert_eq!(
+        restored.class_stumps[0][1].split.categorical_bitset,
+        Some(vec![0b0000_0101])
+    );
+    assert_eq!(
+        restored.class_stumps[1][0].split.categorical_bitset,
+        Some(vec![0b0000_0010])
+    );
 }
 
 #[test]
@@ -9276,6 +9644,7 @@ fn test_multiclass_trained_model_rounds_completed() {
         objective: "multiclass_softmax".to_string(),
         morph_metadata: None,
         dro_metadata: None,
+        neutralization_metadata: None,
     };
     assert_eq!(model.rounds_completed(), 4);
 }
@@ -10063,6 +10432,8 @@ fn trained_model_roundtrips_neutralization_metadata_when_some() {
                 ridge_lambda: 5e-4,
                 split_penalty: 0.0,
             },
+            per_era: false,
+            feature_only: false,
         }),
     };
     let bytes = model.to_artifact_bytes().expect("encode");
@@ -10252,6 +10623,88 @@ fn test_refine_quantile_leaf_values() {
     assert_eq!(stumps[0].right_leaf_value.as_scalar(), 20.0);
 }
 
+fn quantile_refinement_stump(
+    default_left: bool,
+    is_categorical: bool,
+    categorical_bitset: Option<Vec<u8>>,
+) -> TrainedStump {
+    let stats = NodeStats {
+        grad_sum: 0.0,
+        hess_sum: 2.0,
+        grad_sq_sum: 0.0,
+        row_count: 2,
+    };
+    TrainedStump {
+        split: SplitCandidate {
+            node_id: encode_tree_node_id(0, 0).expect("node id encodes"),
+            feature_index: 0,
+            threshold_bin: 1,
+            gain: 1.0,
+            default_left,
+            is_categorical,
+            categorical_bitset,
+            left_stats: stats.clone(),
+            right_stats: stats,
+        },
+        left_leaf_value: LeafValue::Scalar(0.0),
+        right_leaf_value: LeafValue::Scalar(0.0),
+        tree_weight: 1.0,
+        multi_output_leaf_values: None,
+    }
+}
+
+#[test]
+fn test_refine_quantile_leaf_values_routes_missing_and_categorical_rows_like_the_predictor() {
+    let targets = [1.0, 3.0, 5.0, 20.0];
+    let predictions = [0.0_f32; 4];
+    let refine = |stump: TrainedStump, matrix: &BinnedMatrix| {
+        let mut stumps = vec![stump];
+        refine_quantile_leaf_values(
+            &mut stumps,
+            matrix,
+            &predictions,
+            &targets,
+            None,
+            0.5,
+            1.0,
+            100.0,
+            None,
+            None,
+        )
+        .expect("refinement should succeed");
+        // Refinement must agree with how prediction routes every row.
+        let mut replayed = predictions.to_vec();
+        apply_tree_to_binned_predictions(&mut replayed, matrix, &stumps, None)
+            .expect("replay should succeed");
+        (stumps.remove(0), replayed)
+    };
+
+    // Row 2 is missing and the split sends missing rows left, so the left
+    // leaf holds {1, 3, 5} (median 3) and the right leaf {20}.
+    let with_missing =
+        BinnedMatrix::new(4, 1, 3, vec![0, 1, MISSING_BIN_U8, 2]).expect("valid binned matrix");
+    let (stump, replayed) = refine(quantile_refinement_stump(true, false, None), &with_missing);
+    assert_eq!(stump.left_leaf_value.as_scalar(), 3.0);
+    assert_eq!(stump.right_leaf_value.as_scalar(), 20.0);
+    assert_eq!(replayed, vec![3.0, 3.0, 3.0, 20.0]);
+
+    // Categorical split: categories 0 and 2 go left ({1, 5}, lower median 1),
+    // categories 1 and 3 right ({3, 20}, lower median 3). A threshold
+    // comparison at bin 1 would route rows 0 and 1 left instead.
+    let categories = BinnedMatrix::new(4, 1, 4, vec![0, 1, 2, 3]).expect("valid binned matrix");
+    let (stump, replayed) = refine(
+        quantile_refinement_stump(false, true, Some(vec![0b0000_0101])),
+        &categories,
+    );
+    let (left, right) = (
+        stump.left_leaf_value.as_scalar(),
+        stump.right_leaf_value.as_scalar(),
+    );
+    assert_eq!(replayed, vec![left, right, left, right]);
+    assert!((1.0..=5.0).contains(&left), "{left}");
+    assert!((3.0..=20.0).contains(&right), "{right}");
+}
+
 #[test]
 fn test_quantile_regression_training_smoke() {
     let dataset = sample_dataset();
@@ -10346,4 +10799,1654 @@ fn test_quantile_validation_gated_on_objective() {
             )
             .is_ok()
     );
+}
+
+// -- colsample_bynode (per-node feature subsampling) -----------------------
+
+/// Wide synthetic regression fixture: 16 binary features (bit `f` of the row
+/// index) with a target that gives every feature a distinct, sizeable
+/// coefficient so a depth-4 tree has incentive to split on many of them.
+/// `n = 2048` keeps `row_count >= 1024`, which sidesteps the
+/// small-wide-data auto-L2 policy heuristic (`should_apply_auto_split_l2`)
+/// so split gains aren't swamped by regularization in this fixture.
+///
+/// Uses [`MonotoneRegressionBackend`] rather than [`MockBackend`]: the mock
+/// backend's `best_split` is hardcoded to always split on feature 0 and
+/// ignores histogram content entirely, so it would never observe the effect
+/// of per-node feature filtering. `MonotoneRegressionBackend` runs a real
+/// gain-based search over `histograms.features()` despite its name (it's a
+/// generic "real split search" test backend, not monotone-constraint
+/// specific), so it's sensitive to which features colsample_bynode keeps.
+fn colsample_bynode_fixture() -> (TrainingDataset, BinnedMatrix) {
+    let n: usize = 2048;
+    let feature_count = 16;
+    let mut values = Vec::with_capacity(n * feature_count);
+    let mut targets = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut row = Vec::with_capacity(feature_count);
+        let mut target = 0.0f32;
+        for f in 0..feature_count {
+            let bit = ((i >> f) & 1) as f32;
+            row.push(bit);
+            let coef = (feature_count - f) as f32 * if f % 2 == 0 { 1.0 } else { -1.0 };
+            target += coef * bit;
+        }
+        values.extend_from_slice(&row);
+        targets.push(target);
+    }
+    let dataset = TrainingDataset {
+        matrix: alloygbm_core::DatasetMatrix::new(n, feature_count, values).expect("matrix"),
+        targets,
+        sample_weights: None,
+        time_index: None,
+        group_id: None,
+        factor_exposures: None,
+    };
+    let binned = sample_binned_matrix_for_dataset(&dataset);
+    (dataset, binned)
+}
+
+fn colsample_bynode_train_params(mutate: impl FnOnce(&mut TrainParams)) -> TrainParams {
+    let mut params = TrainParams {
+        learning_rate: 0.3,
+        max_depth: 4,
+        ..TrainParams::default()
+    };
+    mutate(&mut params);
+    params
+}
+
+/// Fit and return every row's prediction as raw bits, so comparisons are
+/// exact byte-for-byte rather than approximate float comparisons.
+fn colsample_bynode_fit_prediction_bits(
+    params: TrainParams,
+    dataset: &TrainingDataset,
+    binned: &BinnedMatrix,
+) -> Vec<u32> {
+    let model = Trainer::new(params)
+        .expect("valid params")
+        .fit_iterations(
+            dataset,
+            binned,
+            &MonotoneRegressionBackend,
+            &SquaredErrorObjective,
+            5,
+        )
+        .expect("training succeeds");
+    (0..dataset.row_count())
+        .map(|row_idx| {
+            let row: Vec<f32> = (0..dataset.matrix.feature_count)
+                .map(|f| dataset.matrix.values[row_idx * dataset.matrix.feature_count + f])
+                .collect();
+            model
+                .predict_row(&row)
+                .expect("prediction succeeds")
+                .to_bits()
+        })
+        .collect()
+}
+
+#[test]
+fn colsample_bynode_one_is_byte_identical_to_default() {
+    let (dataset, binned) = colsample_bynode_fixture();
+    let base = colsample_bynode_fit_prediction_bits(
+        colsample_bynode_train_params(|p| {
+            p.seed = 7;
+        }),
+        &dataset,
+        &binned,
+    );
+    let bynode1 = colsample_bynode_fit_prediction_bits(
+        colsample_bynode_train_params(|p| {
+            p.seed = 7;
+            p.colsample_bynode = 1.0;
+        }),
+        &dataset,
+        &binned,
+    );
+    assert_eq!(
+        base, bynode1,
+        "colsample_bynode=1.0 must be byte-identical to default"
+    );
+}
+
+#[test]
+fn colsample_bynode_below_one_changes_trees_but_stays_finite() {
+    let (dataset, binned) = colsample_bynode_fixture();
+    let base = colsample_bynode_fit_prediction_bits(
+        colsample_bynode_train_params(|p| {
+            p.seed = 7;
+        }),
+        &dataset,
+        &binned,
+    );
+    let sampled = colsample_bynode_fit_prediction_bits(
+        colsample_bynode_train_params(|p| {
+            p.seed = 7;
+            p.colsample_bynode = 0.5;
+        }),
+        &dataset,
+        &binned,
+    );
+    assert_ne!(
+        base, sampled,
+        "colsample_bynode=0.5 should change the fitted trees"
+    );
+    assert!(
+        sampled.iter().all(|bits| f32::from_bits(*bits).is_finite()),
+        "predictions must stay finite"
+    );
+}
+
+#[test]
+fn colsample_bynode_is_deterministic_for_fixed_seed() {
+    let (dataset, binned) = colsample_bynode_fixture();
+    let a = colsample_bynode_fit_prediction_bits(
+        colsample_bynode_train_params(|p| {
+            p.seed = 11;
+            p.colsample_bynode = 0.5;
+        }),
+        &dataset,
+        &binned,
+    );
+    let b = colsample_bynode_fit_prediction_bits(
+        colsample_bynode_train_params(|p| {
+            p.seed = 11;
+            p.colsample_bynode = 0.5;
+        }),
+        &dataset,
+        &binned,
+    );
+    assert_eq!(
+        a, b,
+        "same seed + rate must reproduce identical predictions"
+    );
+}
+
+#[test]
+fn colsample_bynode_keeps_feature_empty_draw_falls_back() {
+    // Direct unit test of the predicate + fallback: with a tiny rate the raw
+    // per-node draw can keep zero features; filter_histograms_for_node must
+    // not return an empty candidate set.
+    let four_feature_bundle = || HistogramBundle::new_zeroed(&[0, 1, 2, 3], 2);
+    for node_id in 0..64u64 {
+        let filtered = crate::colsample::filter_histograms_for_node(
+            &four_feature_bundle(),
+            None,
+            None,
+            Some(crate::colsample::ColsampleBynode {
+                rate: 0.01,
+                seed: 3,
+            }),
+            node_id,
+        );
+        let kept = filtered.map(|b| b.feature_count()).unwrap_or(4);
+        assert!(
+            kept >= 1,
+            "node {node_id} ended with zero candidate features"
+        );
+    }
+}
+
+/// Reference for the relative early-stopping rule, written the way the
+/// Python auto-rounds holdout applies it to the reported curve
+/// (`best_round_with_relative_tolerance`): the index of the curve entry at
+/// which it stops, if it stops.
+fn relative_rule_stop_index(curve: &[f32], tolerance: f64, patience: usize) -> Option<usize> {
+    let mut best = f64::from(curve[0]);
+    let mut best_index = 0;
+    for (index, &value) in curve.iter().enumerate() {
+        let value = f64::from(value);
+        if value < best - tolerance * best.abs() {
+            best = value;
+            best_index = index;
+        }
+        if index - best_index >= patience {
+            return Some(index);
+        }
+    }
+    None
+}
+
+#[test]
+fn relative_validation_plateau_stops_where_the_python_rule_does() {
+    let mut state = 0x2545_F491_4F6C_DD1D_u64;
+    let mut next_unit = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut stopped_cases = 0;
+    for case in 0..200 {
+        // A decaying loss with noise and a long, nearly flat tail.
+        let mut loss = 1.0_f32 + next_unit();
+        let curve: Vec<f32> = (0..400)
+            .map(|round| {
+                let step = if round < 60 { 0.03 } else { 0.0004 };
+                loss -= step * loss * (next_unit() - 0.2);
+                loss
+            })
+            .collect();
+        let tolerance = [1e-3, 1e-2, 1e-4][case % 3];
+        let patience = 1 + case % 40;
+        let mut plateau = crate::trainer::RelativeValidationPlateau::default();
+        let engine_stop = curve
+            .iter()
+            .position(|&value| plateau.observe(value, tolerance, patience));
+        assert_eq!(
+            engine_stop,
+            relative_rule_stop_index(&curve, tolerance, patience),
+            "case {case}: tolerance {tolerance}, patience {patience}"
+        );
+        stopped_cases += usize::from(engine_stop.is_some());
+    }
+    assert!(
+        stopped_cases > 100,
+        "only {stopped_cases} cases stopped early"
+    );
+}
+
+#[test]
+fn relative_validation_plateau_is_inert_at_zero_tolerance() {
+    let mut plateau = crate::trainer::RelativeValidationPlateau::default();
+    assert!((0..100).all(|_| !plateau.observe(1.0, 0.0, 1)));
+}
+
+#[test]
+fn relative_validation_improvement_rejects_out_of_range_tolerance() {
+    let controls =
+        IterationControls::new(10, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("controls are valid");
+    for tolerance in [-1e-3, 1.0, f64::NAN, f64::INFINITY] {
+        assert!(
+            controls
+                .with_relative_validation_improvement(tolerance)
+                .is_err(),
+            "tolerance {tolerance} should be rejected"
+        );
+    }
+    assert_eq!(
+        controls
+            .with_relative_validation_improvement(1e-3)
+            .expect("1e-3 is valid")
+            .relative_validation_improvement,
+        1e-3
+    );
+}
+
+#[test]
+fn train_params_reject_out_of_range_relative_tolerance() {
+    let params = TrainParams {
+        early_stopping_relative_tolerance: 1.5,
+        split_noise_strength: None,
+        multiclass_strategy: alloygbm_core::MulticlassStrategy::PerClassTrees,
+        multiclass_hessian: alloygbm_core::MulticlassHessian::Diagonal,
+        glm_hessian: alloygbm_core::GlmHessian::Exact,
+        grn_strength: 0.0,
+        grn_form: alloygbm_core::GrnForm::PerLeaf,
+        quantized_grad_bits: None,
+        multiclass_sketch: alloygbm_core::MulticlassSketch::None,
+        multiclass_sketch_dim: 5,
+        ..TrainParams::default()
+    };
+    assert!(Trainer::new(params).is_err());
+}
+
+// -- Gradient-regularized Newton (GRN) ------------------------------------
+
+fn grn_fit(mutate: impl FnOnce(&mut TrainParams)) -> IterationRunSummary {
+    let (dataset, binned) = colsample_bynode_fixture();
+    let mut params = colsample_bynode_train_params(|p| p.seed = 3);
+    mutate(&mut params);
+    let controls = IterationControls::new(5, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("controls");
+    Trainer::new(params)
+        .expect("valid params")
+        .fit_iterations_with_summary(
+            &dataset,
+            &binned,
+            &MonotoneRegressionBackend,
+            &SquaredErrorObjective,
+            controls,
+        )
+        .expect("training succeeds")
+}
+
+fn summary_artifact(summary: &IterationRunSummary) -> Vec<u8> {
+    summary.model.to_artifact_bytes().expect("artifact")
+}
+
+#[test]
+fn grn_zero_strength_is_byte_identical_to_default() {
+    let base = grn_fit(|_| {});
+    for form in [
+        alloygbm_core::GrnForm::PerLeaf,
+        alloygbm_core::GrnForm::PerRow,
+    ] {
+        let off = grn_fit(|p| {
+            p.grn_strength = 0.0;
+            p.grn_form = form;
+        });
+        assert_eq!(summary_artifact(&base), summary_artifact(&off));
+        assert!(
+            off.diagnostics_per_round
+                .iter()
+                .all(|d| d.grn_lambda.is_none())
+        );
+    }
+}
+
+#[test]
+fn grn_lambda_follows_gradient_norm_and_shrinks_leaves() {
+    let base = grn_fit(|_| {});
+    for form in [
+        alloygbm_core::GrnForm::PerLeaf,
+        alloygbm_core::GrnForm::PerRow,
+    ] {
+        let grn = grn_fit(|p| {
+            p.grn_strength = 2.0;
+            p.grn_form = form;
+        });
+        assert_ne!(summary_artifact(&base), summary_artifact(&grn));
+        let lambdas: Vec<f32> = grn
+            .diagnostics_per_round
+            .iter()
+            .map(|d| d.grn_lambda.expect("GRN lambda is reported"))
+            .collect();
+        assert!(lambdas.iter().all(|l| l.is_finite() && *l > 0.0));
+        // Gradients shrink as the squared-error fit converges, so does lambda.
+        assert!(lambdas.last() < lambdas.first(), "{lambdas:?}");
+        // Round 0 sees the same gradients in both fits, so the extra
+        // regularizer can only damp its root leaves.
+        let base_root = &base.model.stumps[0];
+        let grn_root = &grn.model.stumps[0];
+        let magnitude = |stump: &TrainedStump| {
+            stump.left_leaf_value.as_scalar().abs() + stump.right_leaf_value.as_scalar().abs()
+        };
+        assert!(magnitude(grn_root) < magnitude(base_root));
+    }
+}
+
+#[test]
+fn grn_multiclass_reports_one_lambda_per_round() {
+    let mut dataset = sample_dataset();
+    dataset.targets = vec![0.0, 1.0, 2.0, 1.0];
+    let objective = MultiClassSoftmaxObjective::new(3).expect("three classes are valid");
+    let controls =
+        IterationControls::new(3, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("valid controls");
+    let fit = |strength: f32| {
+        Trainer::new(TrainParams {
+            grn_strength: strength,
+            ..TrainParams::default()
+        })
+        .expect("valid params")
+        .fit_multiclass_iterations_with_summary(
+            &dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &objective,
+            controls,
+        )
+        .expect("multiclass fit")
+    };
+    let off = fit(0.0);
+    assert!(
+        off.diagnostics_per_round
+            .iter()
+            .all(|d| d.grn_lambda.is_none())
+    );
+    let on = fit(1.0);
+    assert!(!on.diagnostics_per_round.is_empty());
+    assert!(
+        on.diagnostics_per_round
+            .iter()
+            .all(|d| d.grn_lambda.is_some_and(|l| l > 0.0))
+    );
+}
+
+#[test]
+fn grn_strength_is_validated() {
+    for strength in [-1.0, f32::NAN, f32::INFINITY] {
+        assert!(
+            Trainer::new(TrainParams {
+                grn_strength: strength,
+                ..TrainParams::default()
+            })
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn era_split_validation_and_bucketing() {
+    use alloygbm_core::{
+        DroConfig, EraSplitConfig, EraSplitMode, FactorNeutralizationConfig, LeafSolverKind,
+        NeutralizationKind,
+    };
+
+    // build_era_buckets sorts chronologically and maps to 0..num_buckets.
+    let (buckets, num_buckets) =
+        crate::trainer::build_era_buckets(&[30, 10, 20, 10, 40], 2).expect("buckets");
+    assert_eq!(num_buckets, 2);
+    assert_eq!(buckets, vec![1, 0, 0, 0, 1]);
+    let (single_buckets, single_num) =
+        crate::trainer::build_era_buckets(&[30, 10, 20, 10, 40], 1).expect("single bucket");
+    assert_eq!(single_num, 1);
+    assert_eq!(single_buckets, vec![0, 0, 0, 0, 0]);
+    assert!(crate::trainer::build_era_buckets(&[], 4).is_err());
+
+    // Invalid config bounds and incompatible modes are rejected.
+    let active = |mode| EraSplitConfig {
+        mode,
+        ..EraSplitConfig::default()
+    };
+    for bad in [
+        TrainParams {
+            era_split_config: Some(EraSplitConfig {
+                max_buckets: 0,
+                ..active(EraSplitMode::Mean)
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            era_split_config: Some(EraSplitConfig {
+                max_buckets: 257,
+                ..active(EraSplitMode::Mean)
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            era_split_config: Some(EraSplitConfig {
+                min_active_eras: 0,
+                ..active(EraSplitMode::Mean)
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            era_split_config: Some(EraSplitConfig {
+                boltzmann_beta: f32::NAN,
+                ..active(EraSplitMode::Boltzmann)
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            era_split_config: Some(EraSplitConfig {
+                directional_power: 0.0,
+                ..active(EraSplitMode::DirectionalGain)
+            }),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            leaf_model: LeafModelKind::Linear,
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            morph_config: Some(MorphConfig::default()),
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            neutralization_config: Some(FactorNeutralizationConfig {
+                kind: NeutralizationKind::SplitPenalty,
+                ridge_lambda: 1e-6,
+                split_penalty: 0.5,
+            }),
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            quantized_grad_bits: Some(4),
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        },
+        TrainParams {
+            leaf_solver: LeafSolverKind::Dro,
+            dro_config: Some(DroConfig {
+                radius: 0.05,
+                ..DroConfig::default()
+            }),
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        },
+    ] {
+        assert!(Trainer::new(bad).is_err());
+    }
+
+    // DRO with radius == 0.0 is equivalent to standard leaves and remains valid.
+    assert!(
+        Trainer::new(TrainParams {
+            leaf_solver: LeafSolverKind::Dro,
+            dro_config: Some(DroConfig {
+                radius: 0.0,
+                ..DroConfig::default()
+            }),
+            era_split_config: Some(active(EraSplitMode::Mean)),
+            ..TrainParams::default()
+        })
+        .is_ok()
+    );
+
+    // Active era_split_mode requires eras or time_index.
+    let mut dataset = sample_dataset();
+    dataset.time_index = None;
+    let err = Trainer::new(TrainParams {
+        era_split_config: Some(active(EraSplitMode::Directional)),
+        ..TrainParams::default()
+    })
+    .unwrap()
+    .fit_iterations(
+        &dataset,
+        &sample_binned_matrix(),
+        &MockBackend,
+        &SquaredErrorObjective,
+        1,
+    )
+    .expect_err("missing eras and time_index must error");
+    assert!(
+        err.to_string()
+            .contains("era_split_mode requires eras or time_index")
+    );
+}
+
+#[test]
+fn mvs_is_unbiased_and_matches_target_sample_rate() {
+    let n = 2_000_usize;
+    let row_subsample = 0.3_f32;
+    let rounds = 200_usize;
+    let base: Vec<GradientPair> = (0..n)
+        .map(|i| {
+            let phase = (i as f32) * 0.037;
+            let scale = if i % 50 == 0 { 8.0 } else { 1.0 };
+            GradientPair {
+                grad: scale * (phase.sin() + 0.25),
+                hess: 0.5 + ((i % 7) as f32) * 0.3,
+            }
+        })
+        .collect();
+    let true_grad_sum: f64 = base.iter().map(|p| f64::from(p.grad)).sum();
+    let true_hess_sum: f64 = base.iter().map(|p| f64::from(p.hess)).sum();
+
+    let mut total_selected = 0_usize;
+    let mut total_grad = 0.0_f64;
+    let mut total_hess = 0.0_f64;
+    for r in 0..rounds {
+        let mut buf = base.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: None },
+            n,
+            row_subsample,
+            0xBEEF_1234,
+            r as u64,
+            &mut buf,
+        );
+        assert!(sel.selected.is_sorted());
+        assert!(sel.excluded.is_sorted());
+        assert_eq!(sel.selected.len() + sel.excluded.len(), n);
+        total_selected += sel.selected.len();
+        for &idx in &sel.selected {
+            total_grad += f64::from(buf[idx as usize].grad);
+            total_hess += f64::from(buf[idx as usize].hess);
+        }
+    }
+    let mean_selected = total_selected as f64 / rounds as f64;
+    let mean_grad = total_grad / rounds as f64;
+    let mean_hess = total_hess / rounds as f64;
+    let target_selected = f64::from(row_subsample) * n as f64;
+
+    assert!(
+        (mean_selected - target_selected).abs() / target_selected < 0.02,
+        "mean_selected={mean_selected:.2}, target={target_selected:.2}"
+    );
+    assert!(
+        (mean_grad - true_grad_sum).abs() / true_grad_sum.abs() < 0.02,
+        "mean_grad={mean_grad:.4}, true={true_grad_sum:.4}"
+    );
+    assert!(
+        (mean_hess - true_hess_sum).abs() / true_hess_sum.abs() < 0.02,
+        "mean_hess={mean_hess:.4}, true={true_hess_sum:.4}"
+    );
+}
+
+#[test]
+fn mvs_keeps_heavy_tail_outliers_unscaled_and_upscales_small_rows() {
+    let n = 500_usize;
+    let n_outliers = 10_usize;
+    let base: Vec<GradientPair> = (0..n)
+        .map(|i| {
+            if i < n_outliers {
+                GradientPair {
+                    grad: 1_000.0 + i as f32,
+                    hess: 1.0,
+                }
+            } else {
+                GradientPair {
+                    grad: 0.01 * ((i % 5) as f32 + 1.0),
+                    hess: 1.0,
+                }
+            }
+        })
+        .collect();
+
+    let mut saw_downsampled_small = false;
+    let mut saw_upscaled_small = false;
+    for r in 0..20_u64 {
+        let mut buf = base.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: Some(0.0) },
+            n,
+            0.25,
+            42,
+            r,
+            &mut buf,
+        );
+        for i in 0..n_outliers {
+            assert!(
+                sel.selected.binary_search(&(i as u32)).is_ok(),
+                "outlier row {i} must always be selected in round {r}"
+            );
+            assert_eq!(buf[i].grad, base[i].grad, "outlier grad must be unscaled");
+            assert_eq!(buf[i].hess, base[i].hess, "outlier hess must be unscaled");
+        }
+        if sel.excluded.iter().any(|&idx| idx as usize >= n_outliers) {
+            saw_downsampled_small = true;
+        }
+        for &idx in &sel.selected {
+            let i = idx as usize;
+            if i >= n_outliers && buf[i].grad > base[i].grad * 1.01 {
+                saw_upscaled_small = true;
+                let g_ratio = buf[i].grad / base[i].grad;
+                let h_ratio = buf[i].hess / base[i].hess;
+                assert!((g_ratio - h_ratio).abs() < 1e-3);
+            }
+        }
+    }
+    assert!(saw_downsampled_small, "small rows must be downsampled");
+    assert!(
+        saw_upscaled_small,
+        "selected small rows must be upscaled by 1/p"
+    );
+}
+
+#[test]
+fn mvs_edge_cases_full_subsample_zero_grads_empty_fallback_and_reg() {
+    // row_subsample == 1.0 matches Standard active-row semantics without mutation.
+    let active_base = vec![
+        GradientPair {
+            grad: 2.0,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: 0.0,
+            hess: 0.0,
+        },
+        GradientPair {
+            grad: -3.0,
+            hess: 0.5,
+        },
+    ];
+    let mut full_buf = active_base.clone();
+    let full_sel = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        active_base.len(),
+        1.0,
+        7,
+        0,
+        &mut full_buf,
+    );
+    assert_eq!(full_sel.selected, vec![0, 2]);
+    assert_eq!(full_sel.excluded, vec![1]);
+    assert_eq!(full_buf, active_base);
+
+    // All-zero gradients stay finite and zero.
+    let zero_base = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 0.0
+        };
+        100
+    ];
+    let mut zero_buf = zero_base.clone();
+    let zero_sel = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        zero_base.len(),
+        0.3,
+        13,
+        1,
+        &mut zero_buf,
+    );
+    assert!(!zero_sel.selected.is_empty());
+    assert!(zero_buf.iter().all(|p| p.grad == 0.0 && p.hess == 0.0));
+
+    // Tiny row_subsample on small n exercises the empty-draw fallback (no mutation).
+    let small_base = vec![
+        GradientPair {
+            grad: 1.0,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: -1.0,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: 0.5,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: -0.5,
+            hess: 1.0,
+        },
+    ];
+    let mut hit_fallback = false;
+    for r in 0..50_u64 {
+        let mut buf = small_base.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: None },
+            small_base.len(),
+            1e-6,
+            99,
+            r,
+            &mut buf,
+        );
+        assert!(!sel.selected.is_empty());
+        if sel.selected == vec![0, 1, 2, 3] && sel.excluded.is_empty() {
+            assert_eq!(buf, small_base);
+            hit_fallback = true;
+            break;
+        }
+    }
+    assert!(hit_fallback, "expected empty-draw fallback to fire");
+
+    // Explicit mvs_reg = Some(0.0) ignores hessians while large reg prioritizes hessians.
+    let mixed: Vec<GradientPair> = (0..200)
+        .map(|i| {
+            if i < 20 {
+                // High gradient, tiny hessian.
+                GradientPair {
+                    grad: 50.0,
+                    hess: 1e-3,
+                }
+            } else if i < 40 {
+                // Tiny gradient, huge hessian.
+                GradientPair {
+                    grad: 1e-3,
+                    hess: 50.0,
+                }
+            } else {
+                GradientPair {
+                    grad: 0.1,
+                    hess: 0.1,
+                }
+            }
+        })
+        .collect();
+    let mut buf_zero_reg = mixed.clone();
+    let sel_zero_reg = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: Some(0.0) },
+        mixed.len(),
+        0.2,
+        123,
+        0,
+        &mut buf_zero_reg,
+    );
+    let mut buf_large_reg = mixed.clone();
+    let sel_large_reg = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: Some(100.0) },
+        mixed.len(),
+        0.2,
+        123,
+        0,
+        &mut buf_large_reg,
+    );
+    let mut buf_adaptive = mixed.clone();
+    let sel_adaptive = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        mixed.len(),
+        0.2,
+        123,
+        0,
+        &mut buf_adaptive,
+    );
+    // All high-grad rows kept when reg=0; all high-hess rows kept when reg=100.
+    assert!((0..20_u32).all(|i| sel_zero_reg.selected.binary_search(&i).is_ok()));
+    assert!((20..40_u32).all(|i| sel_large_reg.selected.binary_search(&i).is_ok()));
+    assert_ne!(sel_zero_reg.selected, sel_large_reg.selected);
+    assert!(!sel_adaptive.selected.is_empty());
+}
+
+#[test]
+fn mvs_reg_is_validated() {
+    for bad in [-0.1_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = Trainer::new(TrainParams {
+            boosting_mode: BoostingMode::Mvs { reg: Some(bad) },
+            ..TrainParams::default()
+        })
+        .expect_err("invalid mvs_reg must fail");
+        assert!(
+            err.to_string().contains("mvs_reg"),
+            "unexpected error: {err}"
+        );
+    }
+    for ok in [None, Some(0.0), Some(1.5)] {
+        assert!(
+            Trainer::new(TrainParams {
+                boosting_mode: BoostingMode::Mvs { reg: ok },
+                ..TrainParams::default()
+            })
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn mvs_single_output_and_multiclass_end_to_end() {
+    // Single-output regression.
+    let dataset = sample_dataset();
+    let binned = sample_binned_matrix();
+    let objective = SquaredErrorObjective;
+    let mut controls =
+        IterationControls::new(4, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("valid controls");
+    controls.row_subsample = 0.6;
+    let fit_single = |mode: BoostingMode| {
+        Trainer::new(TrainParams {
+            boosting_mode: mode,
+            row_subsample: 0.6,
+            seed: 11,
+            deterministic: true,
+            ..TrainParams::default()
+        })
+        .expect("valid params")
+        .fit_iterations_with_summary(&dataset, &binned, &MockBackend, &objective, controls)
+        .expect("single-output fit")
+    };
+    let mvs_a = fit_single(BoostingMode::Mvs { reg: None });
+    let mvs_b = fit_single(BoostingMode::Mvs { reg: None });
+    assert!(!mvs_a.model.stumps.is_empty());
+    assert_eq!(mvs_a.model.stumps, mvs_b.model.stumps);
+    assert!(mvs_a.model.stumps.iter().all(|s| {
+        s.left_leaf_value.as_scalar().is_finite() && s.right_leaf_value.as_scalar().is_finite()
+    }));
+
+    // Multiclass softmax.
+    let mut mc_dataset = sample_dataset();
+    mc_dataset.targets = vec![0.0, 1.0, 2.0, 1.0];
+    let mc_objective = MultiClassSoftmaxObjective::new(3).expect("3 classes");
+    let fit_mc = |mode: BoostingMode| {
+        Trainer::new(TrainParams {
+            boosting_mode: mode,
+            row_subsample: 0.6,
+            seed: 11,
+            deterministic: true,
+            ..TrainParams::default()
+        })
+        .expect("valid params")
+        .fit_multiclass_iterations_with_summary(
+            &mc_dataset,
+            &binned,
+            &MockBackend,
+            &mc_objective,
+            controls,
+        )
+        .expect("multiclass fit")
+    };
+    let mc_a = fit_mc(BoostingMode::Mvs { reg: Some(0.5) });
+    let mc_b = fit_mc(BoostingMode::Mvs { reg: Some(0.5) });
+    assert!(!mc_a.model.class_stumps.is_empty());
+    assert_eq!(mc_a.model.class_stumps, mc_b.model.class_stumps);
+}
+
+#[test]
+fn mvs_extreme_heavy_tail_and_degenerate_inputs() {
+    // Case 1: 1 outlier row w=1e20, 999 rows w=1.0, f=0.5.
+    let n = 1_000_usize;
+    let rounds = 50_usize;
+    let huge_tail: Vec<GradientPair> = (0..n)
+        .map(|i| GradientPair {
+            grad: if i == 0 { 1e20 } else { 1.0 },
+            hess: 0.0,
+        })
+        .collect();
+    let mut huge_total = 0_usize;
+    for r in 0..rounds {
+        let mut buf = huge_tail.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: Some(0.0) },
+            n,
+            0.5,
+            0x0005_EED1,
+            r as u64,
+            &mut buf,
+        );
+        assert_eq!(sel.selected[0], 0, "huge outlier must always be selected");
+        assert_eq!(
+            buf[0].grad, huge_tail[0].grad,
+            "huge outlier must be unscaled"
+        );
+        huge_total += sel.selected.len();
+    }
+    let huge_mean = huge_total as f64 / rounds as f64;
+    assert!(
+        (huge_mean - 500.0).abs() / 500.0 < 0.05,
+        "expected mean selected near 500 for 1e20 tail, got {huge_mean:.2}"
+    );
+
+    // Case 2: 1 outlier row w=1.0, 999 rows w=1e-20, f=0.5.
+    let tiny_tail: Vec<GradientPair> = (0..n)
+        .map(|i| GradientPair {
+            grad: if i == 0 { 1.0 } else { 1e-20 },
+            hess: 0.0,
+        })
+        .collect();
+    let mut tiny_total = 0_usize;
+    for r in 0..rounds {
+        let mut buf = tiny_tail.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: Some(0.0) },
+            n,
+            0.5,
+            0x0005_EED2,
+            r as u64,
+            &mut buf,
+        );
+        assert_eq!(sel.selected[0], 0, "outlier must always be selected");
+        assert_eq!(buf[0].grad, tiny_tail[0].grad, "outlier must be unscaled");
+        tiny_total += sel.selected.len();
+    }
+    let tiny_mean = tiny_total as f64 / rounds as f64;
+    assert!(
+        (tiny_mean - 500.0).abs() / 500.0 < 0.05,
+        "expected mean selected near 500 for 1e-20 tail, got {tiny_mean:.2}"
+    );
+
+    // Case 3: w_max == w_min_pos (all equal positive weights).
+    let equal_base = vec![
+        GradientPair {
+            grad: 2.5,
+            hess: 1.0,
+        };
+        1_000
+    ];
+    let mut equal_total = 0_usize;
+    for r in 0..rounds {
+        let mut buf = equal_base.clone();
+        let sel = select_row_indices_for_round(
+            BoostingMode::Mvs { reg: None },
+            equal_base.len(),
+            0.4,
+            0x0005_EED3,
+            r as u64,
+            &mut buf,
+        );
+        equal_total += sel.selected.len();
+    }
+    let equal_mean = equal_total as f64 / rounds as f64;
+    assert!(
+        (equal_mean - 400.0).abs() / 400.0 < 0.05,
+        "expected mean selected near 400 for equal weights, got {equal_mean:.2}"
+    );
+
+    // Case 4: n == 0.
+    let mut empty_buf: Vec<GradientPair> = Vec::new();
+    let empty_sel = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        0,
+        0.5,
+        1,
+        0,
+        &mut empty_buf,
+    );
+    assert!(empty_sel.selected.is_empty());
+    assert!(empty_sel.excluded.is_empty());
+
+    // Case 5: non-finite grad/hess returns all rows unmutated without panicking.
+    let non_finite_base = vec![
+        GradientPair {
+            grad: f32::NAN,
+            hess: 1.0,
+        },
+        GradientPair {
+            grad: 1.0,
+            hess: f32::INFINITY,
+        },
+        GradientPair {
+            grad: -1.0,
+            hess: 1.0,
+        },
+    ];
+    let mut nf_buf = non_finite_base.clone();
+    let nf_sel = select_row_indices_for_round(
+        BoostingMode::Mvs { reg: None },
+        non_finite_base.len(),
+        0.5,
+        1,
+        0,
+        &mut nf_buf,
+    );
+    assert_eq!(nf_sel.selected, vec![0, 1, 2]);
+    assert!(nf_sel.excluded.is_empty());
+    assert!(nf_buf[0].grad.is_nan());
+    assert_eq!(nf_buf[1].hess, f32::INFINITY);
+    assert_eq!(nf_buf[2], non_finite_base[2]);
+}
+
+#[test]
+fn mvs_multiclass_shares_mask_and_is_unbiased() {
+    let n = 1_500_usize;
+    let k = 3_usize;
+    let row_subsample = 0.35_f32;
+    let rounds = 200_usize;
+    let base: Vec<Vec<GradientPair>> = (0..k)
+        .map(|c| {
+            (0..n)
+                .map(|i| {
+                    let phase = (i as f32) * 0.041 + (c as f32) * 1.1;
+                    let scale = if i % 40 == c { 6.0 } else { 1.0 };
+                    GradientPair {
+                        grad: scale * (phase.sin() + 0.3),
+                        hess: 0.4 + ((i + c) % 5) as f32 * 0.25,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let true_grad_sums: Vec<f64> = base
+        .iter()
+        .map(|plane| plane.iter().map(|p| f64::from(p.grad)).sum())
+        .collect();
+    let true_hess_sums: Vec<f64> = base
+        .iter()
+        .map(|plane| plane.iter().map(|p| f64::from(p.hess)).sum())
+        .collect();
+
+    let mut total_selected = 0_usize;
+    let mut grad_sums = vec![0.0_f64; k];
+    let mut hess_sums = vec![0.0_f64; k];
+    for r in 0..rounds {
+        let mut buffers = base.clone();
+        let sel = select_row_indices_for_round_multiclass(
+            BoostingMode::Mvs { reg: None },
+            n,
+            row_subsample,
+            0xC1A5_5EED,
+            r as u64,
+            &mut buffers,
+        );
+        assert!(sel.selected.is_sorted());
+        assert!(sel.excluded.is_sorted());
+        assert_eq!(sel.selected.len() + sel.excluded.len(), n);
+        total_selected += sel.selected.len();
+        for &idx in &sel.selected {
+            let i = idx as usize;
+            let ref_ratio = buffers[0][i].hess / base[0][i].hess;
+            for c in 0..k {
+                let c_ratio = buffers[c][i].hess / base[c][i].hess;
+                assert!(
+                    (c_ratio - ref_ratio).abs() < 1e-4,
+                    "shared MVS mask must apply identical 1/p ratio across classes"
+                );
+                grad_sums[c] += f64::from(buffers[c][i].grad);
+                hess_sums[c] += f64::from(buffers[c][i].hess);
+            }
+        }
+    }
+
+    let mean_selected = total_selected as f64 / rounds as f64;
+    let target_selected = f64::from(row_subsample) * n as f64;
+    assert!(
+        (mean_selected - target_selected).abs() / target_selected < 0.02,
+        "mean_selected={mean_selected:.2}, target={target_selected:.2}"
+    );
+    for c in 0..k {
+        let mean_g = grad_sums[c] / rounds as f64;
+        let mean_h = hess_sums[c] / rounds as f64;
+        assert!(
+            (mean_g - true_grad_sums[c]).abs() / true_grad_sums[c].abs() < 0.02,
+            "class {c}: mean_g={mean_g:.4}, true={:.4}",
+            true_grad_sums[c]
+        );
+        assert!(
+            (mean_h - true_hess_sums[c]).abs() / true_hess_sums[c].abs() < 0.02,
+            "class {c}: mean_h={mean_h:.4}, true={:.4}",
+            true_hess_sums[c]
+        );
+    }
+}
+
+#[test]
+fn exposure_penalty_spectral_scale_orthogonal_and_duplicated() {
+    use crate::factor::SpectralExposureNeutralizer;
+
+    // 4 rows, 2 orthogonal zero-mean unit-variance columns:
+    // c0 = [-1, -1, 1, 1], c1 = [-1, 1, -1, 1] -> G = I_2 -> gamma = 1.05.
+    let ortho = vec![-1.0_f32, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0];
+    let n_ortho = SpectralExposureNeutralizer::new(4, 2, &ortho, None, None, 1.0, &[])
+        .expect("build ortho")
+        .expect("active ortho");
+    assert_eq!(n_ortho.active_column_count(), 2);
+    assert!(
+        (n_ortho.spectral_scale() - 1.05).abs() < 1e-6,
+        "expected gamma ~= 1.05, got {}",
+        n_ortho.spectral_scale()
+    );
+
+    // Duplicating a single column k times makes lambda_max(G) = k -> gamma = 1.05 * k.
+    let mut dup_values = Vec::with_capacity(4 * 5);
+    for row in 0..4 {
+        let v = [-1.0_f32, -1.0, 1.0, 1.0][row];
+        for _ in 0..5 {
+            dup_values.push(v);
+        }
+    }
+    let n_dup = SpectralExposureNeutralizer::new(4, 5, &dup_values, None, None, 1.0, &[])
+        .expect("build dup")
+        .expect("active dup");
+    assert_eq!(n_dup.active_column_count(), 5);
+    assert!(
+        (n_dup.spectral_scale() - 5.25).abs() < 1e-4,
+        "expected gamma ~= 5.25, got {}",
+        n_dup.spectral_scale()
+    );
+}
+
+#[test]
+fn exposure_penalty_lr_damping_and_apply_in_place_math() {
+    use crate::factor::{SpectralExposureNeutralizer, exposure_penalty_hess_lambda};
+
+    let lambda = 4.0_f32;
+    assert!((exposure_penalty_hess_lambda(lambda, 0.05) - 0.075 * 4.0).abs() < 1e-6);
+    assert!((exposure_penalty_hess_lambda(lambda, 0.001) - 0.015 * 4.0).abs() < 1e-6);
+    assert!((exposure_penalty_hess_lambda(lambda, 1.0) - 4.0).abs() < 1e-12);
+
+    // Two orthogonal columns: f0 (scores aligned with f0), constant col (skipped),
+    // and one skipped categorical col via skip_cols.
+    let values = vec![
+        -1.0_f32, 7.0, 10.0, -1.0, 7.0, 20.0, 1.0, 7.0, 30.0, 1.0, 7.0, 40.0,
+    ];
+    let neutralizer = SpectralExposureNeutralizer::new(4, 3, &values, None, None, lambda, &[2])
+        .expect("build")
+        .expect("active");
+    assert_eq!(neutralizer.active_column_count(), 1);
+    assert!((neutralizer.spectral_scale() - 1.0).abs() < 1e-12);
+
+    let scores = vec![-2.0_f32, -2.0, 2.0, 2.0];
+    let mut grads = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 1.0,
+        };
+        4
+    ];
+    neutralizer
+        .apply_in_place(&scores, &mut grads, 0.05)
+        .expect("apply");
+
+    // alpha = (lambda / (1.0 * 4)) * (4 * 2.0) = 8.0; grad[i] = 8.0 * x_hat[i] = +-8.0
+    // hess_lambda = 0.075 * 4.0 = 0.3
+    for (i, g) in grads.iter().enumerate() {
+        let expected_grad = if i < 2 { -8.0_f32 } else { 8.0_f32 };
+        assert!((g.grad - expected_grad).abs() < 1e-5, "row {i}: {}", g.grad);
+        assert!((g.hess - 1.3).abs() < 1e-6, "row {i}: {}", g.hess);
+    }
+
+    // Zero lambda returns Ok(None).
+    assert!(
+        SpectralExposureNeutralizer::new(4, 3, &values, None, None, 0.0, &[])
+            .expect("zero lambda ok")
+            .is_none()
+    );
+    // NaN / inf values map to 0.0 rather than failing.
+    let nan_values = vec![f32::NAN, 1.0, -1.0, f32::INFINITY];
+    let nan_n = SpectralExposureNeutralizer::new(4, 1, &nan_values, None, None, 1.0, &[])
+        .expect("nan ok")
+        .expect("nan active");
+    let mut nan_grads = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 1.0,
+        };
+        4
+    ];
+    nan_n
+        .apply_in_place(&[1.0, 2.0, -2.0, 1.0], &mut nan_grads, 0.1)
+        .expect("nan apply ok");
+    assert!(
+        nan_grads
+            .iter()
+            .all(|g| g.grad.is_finite() && g.hess.is_finite())
+    );
+}
+
+#[test]
+fn exposure_penalty_per_era_handles_rotating_factor_signs() {
+    use crate::factor::SpectralExposureNeutralizer;
+
+    // Era 0: f0 = [-1, -1, 1, 1], scores = [1, 1, -1, -1] (corr = -1)
+    // Era 1: f0 = [-1, -1, 1, 1], scores = [-1, -1, 1, 1] (corr = +1)
+    // Globally corr(scores, f0) == 0 so global penalty adds 0 to grad!
+    // Per-era penalty detects both opposite-sign exposures and pushes each era opposite its sign.
+    let values = vec![-1.0_f32, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0];
+    let scores = vec![1.0_f32, 1.0, -1.0, -1.0, -1.0, -1.0, 1.0, 1.0];
+    let eras = vec![0_i64, 0, 0, 0, 1, 1, 1, 1];
+
+    let global = SpectralExposureNeutralizer::new(8, 1, &values, None, None, 2.0, &[])
+        .expect("global")
+        .expect("global active");
+    let mut global_grads = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 1.0,
+        };
+        8
+    ];
+    global
+        .apply_in_place(&scores, &mut global_grads, 0.1)
+        .expect("global apply");
+    assert!(global_grads.iter().all(|g| g.grad.abs() < 1e-6));
+
+    let per_era = SpectralExposureNeutralizer::new(8, 1, &values, None, Some(&eras), 2.0, &[])
+        .expect("per_era")
+        .expect("per_era active");
+    let mut era_grads = vec![
+        GradientPair {
+            grad: 0.0,
+            hess: 1.0,
+        };
+        8
+    ];
+    per_era
+        .apply_in_place(&scores, &mut era_grads, 0.1)
+        .expect("era apply");
+    for i in 0..8 {
+        let expected = 2.0_f32 * scores[i];
+        assert!(
+            (era_grads[i].grad - expected).abs() < 1e-5,
+            "row {i}: expected {expected}, got {}",
+            era_grads[i].grad
+        );
+    }
+}
+
+#[test]
+fn exposure_penalty_trainer_modes_record_exposure_penalty_metadata() {
+    use alloygbm_core::{
+        FactorNeutralizationConfig, NeutralizationKind, NeutralizationMetadataPayload,
+    };
+
+    let controls =
+        IterationControls::new(3, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("valid controls");
+
+    let mut dataset = sample_dataset();
+    dataset.time_index = Some(vec![0, 0, 1, 1]);
+
+    // Feature-only global regression: the settings go to the kind-15
+    // ExposurePenaltyMetadata section, never to kind 14.
+    let params = TrainParams {
+        neutralization_config: Some(FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda: 1e-6,
+            split_penalty: 2.0,
+        }),
+        ..TrainParams::default()
+    };
+    let summary = Trainer::new(params.clone())
+        .expect("valid params")
+        .fit_iterations_with_summary(
+            &dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &SquaredErrorObjective,
+            controls,
+        )
+        .expect("exposure_penalty regression fit");
+    let expected = NeutralizationMetadataPayload {
+        config: params.neutralization_config.expect("config"),
+        per_era: false,
+        feature_only: true,
+    };
+    assert_eq!(summary.model.neutralization_metadata, Some(expected));
+    let artifact = summary.model.to_artifact_bytes().expect("serialize");
+    let parsed = deserialize_model_artifact_v1(&artifact).expect("deserialize");
+    assert!(
+        parsed
+            .sections
+            .iter()
+            .all(|s| s.descriptor.kind != ModelSectionKind::NeutralizationMetadata)
+    );
+    assert_eq!(
+        parsed
+            .sections
+            .iter()
+            .filter(|s| s.descriptor.kind == ModelSectionKind::ExposurePenaltyMetadata)
+            .count(),
+        1
+    );
+    let reloaded = TrainedModel::from_artifact_bytes(&artifact).expect("reload");
+    assert_eq!(reloaded.neutralization_metadata, Some(expected));
+    assert_eq!(reloaded.to_artifact_bytes().expect("reserialize"), artifact);
+    assert!(
+        summary
+            .diagnostics_per_round
+            .iter()
+            .all(|d| d.neutralization_effectiveness.is_some())
+    );
+
+    // Per-era + Poisson GLM + explicit factor_exposures.
+    let mut glm_dataset = dataset.clone();
+    glm_dataset.targets = vec![1.0, 2.0, 3.0, 4.0];
+    glm_dataset.factor_exposures =
+        Some(FactorExposureMatrix::new(4, 1, vec![-1.0, 1.0, -1.0, 1.0]).expect("exposures"));
+    let glm_params = TrainParams {
+        neutralization_per_era: true,
+        ..params.clone()
+    };
+    let glm_summary = Trainer::new(glm_params)
+        .expect("valid glm params")
+        .fit_iterations_with_summary(
+            &glm_dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &PoissonObjective::default(),
+            controls,
+        )
+        .expect("exposure_penalty poisson fit");
+    let glm_expected = NeutralizationMetadataPayload {
+        config: params.neutralization_config.expect("config"),
+        per_era: true,
+        feature_only: false,
+    };
+    assert_eq!(
+        glm_summary.model.neutralization_metadata,
+        Some(glm_expected)
+    );
+    let glm_reloaded = TrainedModel::from_artifact_bytes(
+        &glm_summary
+            .model
+            .to_artifact_bytes()
+            .expect("glm serialize"),
+    )
+    .expect("glm reload");
+    assert_eq!(glm_reloaded.neutralization_metadata, Some(glm_expected));
+
+    // Multiclass softmax with exposure_penalty and factor_exposures=None.
+    let mut mc_dataset = dataset.clone();
+    mc_dataset.targets = vec![0.0, 1.0, 2.0, 1.0];
+    let mc_summary = Trainer::new(params.clone())
+        .expect("valid mc params")
+        .fit_multiclass_iterations_with_summary(
+            &mc_dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &MultiClassSoftmaxObjective::new(3).expect("3 classes"),
+            controls,
+        )
+        .expect("exposure_penalty multiclass fit");
+    assert!(!mc_summary.diagnostics_per_round.is_empty());
+    assert_eq!(mc_summary.model.neutralization_metadata, Some(expected));
+    let mc_artifact = mc_summary.model.to_artifact_bytes().expect("mc serialize");
+    let mc_reloaded = MultiClassTrainedModel::from_artifact_bytes(&mc_artifact).expect("mc reload");
+    assert_eq!(mc_reloaded.neutralization_metadata, Some(expected));
+
+    // Configurations without the penalty keep writing no neutralization record.
+    let plain = Trainer::new(TrainParams::default())
+        .expect("valid default params")
+        .fit_iterations_with_summary(
+            &dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &SquaredErrorObjective,
+            controls,
+        )
+        .expect("plain fit");
+    assert!(plain.model.neutralization_metadata.is_none());
+    let plain_parsed =
+        deserialize_model_artifact_v1(&plain.model.to_artifact_bytes().expect("plain bytes"))
+            .expect("plain parse");
+    assert!(plain_parsed.sections.iter().all(|s| {
+        s.descriptor.kind != ModelSectionKind::ExposurePenaltyMetadata
+            && s.descriptor.kind != ModelSectionKind::NeutralizationMetadata
+    }));
+
+    // Linear leaves are allowed with exposure_penalty.
+    let linear_params = TrainParams {
+        leaf_model: LeafModelKind::Linear,
+        ..params
+    };
+    Trainer::new(linear_params)
+        .expect("valid linear params")
+        .fit_iterations_with_summary(
+            &dataset,
+            &sample_binned_matrix(),
+            &MockBackend,
+            &SquaredErrorObjective,
+            controls,
+        )
+        .expect("exposure_penalty linear leaf fit");
+}
+
+#[test]
+fn exposure_penalty_validation_rejects_invalid_configs() {
+    use alloygbm_core::{FactorNeutralizationConfig, NeutralizationKind};
+
+    for bad_penalty in [-0.5_f32, f32::NAN, f32::INFINITY] {
+        assert!(
+            Trainer::new(TrainParams {
+                neutralization_config: Some(FactorNeutralizationConfig {
+                    kind: NeutralizationKind::ExposurePenalty,
+                    ridge_lambda: 1e-6,
+                    split_penalty: bad_penalty,
+                }),
+                ..TrainParams::default()
+            })
+            .is_err()
+        );
+    }
+
+    // neutralization_per_era requires ExposurePenalty.
+    assert!(
+        Trainer::new(TrainParams {
+            neutralization_per_era: true,
+            ..TrainParams::default()
+        })
+        .is_err()
+    );
+    assert!(
+        Trainer::new(TrainParams {
+            neutralization_config: Some(FactorNeutralizationConfig {
+                kind: NeutralizationKind::PerRoundGradient,
+                ridge_lambda: 1e-6,
+                split_penalty: 0.0,
+            }),
+            neutralization_per_era: true,
+            ..TrainParams::default()
+        })
+        .is_err()
+    );
+
+    // neutralization_per_era requires time_index on the dataset.
+    let mut dataset = sample_dataset();
+    dataset.time_index = None;
+    let controls =
+        IterationControls::new(2, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("valid controls");
+    let err = Trainer::new(TrainParams {
+        neutralization_config: Some(FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda: 1e-6,
+            split_penalty: 1.0,
+        }),
+        neutralization_per_era: true,
+        ..TrainParams::default()
+    })
+    .expect("params valid")
+    .fit_iterations_with_summary(
+        &dataset,
+        &sample_binned_matrix(),
+        &MockBackend,
+        &SquaredErrorObjective,
+        controls,
+    )
+    .expect_err("missing time_index must fail");
+    assert!(err.to_string().contains("time_index"), "{err}");
+}
+
+// -- RoundObserver -----------------------------------------------------------
+
+struct RecordingObserver {
+    events: std::sync::Mutex<Vec<RoundEvent>>,
+    stop_at: Option<usize>,
+    fail_at: Option<usize>,
+}
+
+impl RecordingObserver {
+    fn new(stop_at: Option<usize>, fail_at: Option<usize>) -> Self {
+        Self {
+            events: std::sync::Mutex::new(Vec::new()),
+            stop_at,
+            fail_at,
+        }
+    }
+
+    fn events(&self) -> Vec<RoundEvent> {
+        self.events.lock().expect("observer lock").clone()
+    }
+}
+
+impl RoundObserver for RecordingObserver {
+    fn on_round(&self, event: &RoundEvent) -> EngineResult<RoundControl> {
+        self.events.lock().expect("observer lock").push(*event);
+        if self.fail_at == Some(event.round) {
+            return Err(EngineError::ContractViolation("observer failed".into()));
+        }
+        Ok(if self.stop_at == Some(event.round) {
+            RoundControl::Stop
+        } else {
+            RoundControl::Continue
+        })
+    }
+}
+
+fn fit_with_round_observer(
+    observer: Option<std::sync::Arc<dyn RoundObserver>>,
+) -> EngineResult<IterationRunSummary> {
+    let dataset = sample_dataset();
+    let binned_matrix = sample_binned_matrix();
+    let params = TrainParams {
+        learning_rate: 0.1,
+        seed: 17,
+        deterministic: true,
+        min_data_in_leaf: 1,
+        lambda_l2: 0.0,
+        ..TrainParams::default()
+    };
+    let controls = IterationControls::new(4, 0.0, 1, 0.1, 1_000_000.0, 0.0, 0).expect("controls");
+    Trainer::new(params)
+        .expect("trainer")
+        .with_round_observer(observer)
+        .fit_iterations_with_validation_summary(
+            &dataset,
+            &binned_matrix,
+            ValidationDatasetRef {
+                dataset: &dataset,
+                binned_matrix: &binned_matrix,
+            },
+            &MockBackend,
+            &SquaredErrorObjective,
+            controls,
+        )
+}
+
+#[test]
+fn round_observer_that_continues_changes_nothing_and_sees_every_round() {
+    let baseline = fit_with_round_observer(None).expect("baseline fit");
+    assert!(baseline.rounds_completed >= 2, "fixture must train rounds");
+    let observer = std::sync::Arc::new(RecordingObserver::new(None, None));
+    let observed = fit_with_round_observer(Some(observer.clone())).expect("observed fit");
+
+    assert_eq!(observed.model, baseline.model);
+    assert_eq!(observed.stop_reason, baseline.stop_reason);
+    let events = observer.events();
+    assert_eq!(events.len(), baseline.loss_per_completed_round.len());
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(
+            event.training_loss,
+            baseline.loss_per_completed_round[index]
+        );
+        assert_eq!(
+            event.validation_loss,
+            Some(baseline.validation_loss_per_completed_round[index])
+        );
+        assert_eq!(event.custom_metric, None);
+    }
+    assert_eq!(
+        events.last().map(|event| event.round),
+        Some(baseline.rounds_completed)
+    );
+}
+
+#[test]
+fn round_observer_can_stop_training_after_a_round() {
+    let observer = std::sync::Arc::new(RecordingObserver::new(Some(1), None));
+    let summary = fit_with_round_observer(Some(observer.clone())).expect("observed fit");
+
+    assert_eq!(summary.stop_reason, IterationStopReason::CallbackRequested);
+    assert_eq!(summary.rounds_completed, 1);
+    assert_eq!(observer.events().len(), 1);
+}
+
+#[test]
+fn round_observer_error_aborts_the_fit_unchanged() {
+    let observer = std::sync::Arc::new(RecordingObserver::new(None, Some(1)));
+    let error = fit_with_round_observer(Some(observer)).expect_err("observer error propagates");
+    assert!(error.to_string().contains("observer failed"), "{error}");
+}
+
+#[test]
+fn round_observer_sees_and_stops_multiclass_rounds() {
+    let (training, training_binned, validation, validation_binned) =
+        multiclass_dart_aggregate_fixture();
+    let params = TrainParams {
+        seed: 29,
+        deterministic: true,
+        max_depth: 2,
+        min_data_in_leaf: 1,
+        lambda_l2: 0.0,
+        ..TrainParams::default()
+    };
+    let controls = IterationControls::new(6, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("controls");
+    let objective = MultiClassSoftmaxObjective::new(3).expect("objective");
+    let fit = |observer: Option<std::sync::Arc<dyn RoundObserver>>| {
+        Trainer::new(params.clone())
+            .expect("trainer")
+            .with_round_observer(observer)
+            .fit_multiclass_iterations_with_validation_summary(
+                &training,
+                &training_binned,
+                ValidationDatasetRef {
+                    dataset: &validation,
+                    binned_matrix: &validation_binned,
+                },
+                &MockBackend,
+                &objective,
+                controls,
+            )
+            .expect("multiclass fit")
+    };
+    let baseline = fit(None);
+    let watcher = std::sync::Arc::new(RecordingObserver::new(None, None));
+    let watched = fit(Some(watcher.clone()));
+    assert_eq!(watched.model, baseline.model);
+    assert_eq!(
+        watcher.events().len(),
+        baseline.loss_per_completed_round.len()
+    );
+    assert!(
+        watcher
+            .events()
+            .iter()
+            .all(|event| event.validation_loss.is_some())
+    );
+
+    let stopper = std::sync::Arc::new(RecordingObserver::new(Some(2), None));
+    let stopped = fit(Some(stopper.clone()));
+    assert_eq!(stopped.stop_reason, IterationStopReason::CallbackRequested);
+    assert_eq!(stopped.rounds_completed, 2);
+    assert_eq!(stopper.events().len(), 2);
 }

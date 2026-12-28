@@ -1,6 +1,68 @@
 use alloygbm_core::{
-    BinnedMatrix, DroConfig, FactorExposureMatrix, MISSING_BIN_U8, MorphConfig, MorphPrecomputed,
+    BinnedMatrix, DroConfig, EraSplitConfig, FactorExposureMatrix, GradientPair, LinearLeaf,
+    MISSING_BIN_U8, MorphConfig, MorphPrecomputed, SplitCandidate,
 };
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitShortlist {
+    pub best_overall: Option<SplitCandidate>,
+    pub numeric_candidates: Vec<SplitCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedLinearSplit {
+    pub split: SplitCandidate,
+    pub left_leaf: LinearLeaf,
+    pub right_leaf: LinearLeaf,
+}
+
+/// Random noise on split selection (CatBoost's `random_strength`).
+///
+/// When choosing a node's split, each feature's best candidate competes on
+/// `weighted_gain * (1 + strength * z)`, where `z` is a deterministic,
+/// roughly standard-normal draw keyed by the seed, the node and the feature.
+/// Features whose true gains are close then win in turn across trees instead
+/// of one feature always edging out the others, which decorrelates the
+/// trees much like row and column sampling. The chosen candidate keeps its
+/// true gain, so `min_split_gain` and leaf values are unaffected.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitNoise {
+    pub strength: f32,
+    pub seed: u64,
+}
+
+impl SplitNoise {
+    /// `Some` only for a positive, finite strength.
+    pub fn new(strength: f32, seed: u64) -> Option<Self> {
+        (strength.is_finite() && strength > 0.0).then_some(Self { strength, seed })
+    }
+
+    /// Non-negative multiplier for `feature_index`'s gain at `node_id`.
+    pub fn gain_multiplier(&self, node_id: u32, feature_index: u32) -> f32 {
+        let mut state = self.seed
+            ^ u64::from(node_id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(feature_index).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        // Irwin-Hall: the sum of four U(-0.5, 0.5) draws has variance 1/3.
+        let mut sum = 0.0_f32;
+        for _ in 0..4 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            sum += (z >> 40) as f32 / (1_u64 << 24) as f32 - 0.5;
+        }
+        (1.0 + self.strength * sum * 3.0_f32.sqrt()).max(0.0)
+    }
+}
+
+/// Return the gain used to compare candidates across features without
+/// changing the unweighted gain persisted in the candidate.
+pub fn feature_weighted_gain(candidate: &SplitCandidate, feature_weights: &[f32]) -> f32 {
+    feature_weights
+        .get(candidate.feature_index as usize)
+        .map_or(candidate.gain, |weight| candidate.gain * weight)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SplitSelectionOptions {
@@ -82,6 +144,11 @@ pub struct LinearContext {
     pub regressor_features: Vec<u32>,
     /// L2 regularisation added to the diagonal of `XᵀHX` before inversion.
     pub l2_lambda: f32,
+    /// Magnitude ceiling for a PL leaf's output, mirroring the clamp applied
+    /// to scalar leaves. A solved leaf whose bounded output would exceed this
+    /// is rejected and the split falls back to scalar leaves. Use
+    /// `f32::INFINITY` to disable.
+    pub max_abs_leaf_value: f32,
 }
 
 impl LinearContext {
@@ -89,4 +156,17 @@ impl LinearContext {
     pub fn d(&self) -> usize {
         self.regressor_features.len()
     }
+}
+
+/// Per-node context for era-aware split selection (DeLise, arXiv:2309.14496).
+#[derive(Debug, Clone, Copy)]
+pub struct EraSplitContext<'a> {
+    pub binned_matrix: &'a BinnedMatrix,
+    pub gradients: &'a [GradientPair],
+    pub row_indices: &'a [u32],
+    pub era_buckets: &'a [u8],
+    pub num_buckets: usize,
+    pub config: EraSplitConfig,
+    pub min_split_gain: f32,
+    pub monotone_constraints: &'a [i8],
 }

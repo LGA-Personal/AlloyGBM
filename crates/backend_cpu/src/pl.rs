@@ -17,7 +17,8 @@
 use alloygbm_core::simd::f32x8;
 use alloygbm_core::{
     BinnedMatrix, LinearFeatureHistogram, LinearFeatureScaler, LinearHistogramBin, LinearLeaf,
-    MAX_PL_MATRIX_ENTRIES, MAX_PL_REGRESSORS, NodeStats, SplitCandidate, pl_matrix_index,
+    MAX_PL_MATRIX_ENTRIES, MAX_PL_REGRESSORS, MAX_PL_SLOPE_REGRESSORS, NodeStats, SplitCandidate,
+    pl_matrix_index,
 };
 use alloygbm_engine::{LinearContext, SplitSelectionOptions};
 
@@ -41,12 +42,101 @@ const XT_HX_CHUNKS: usize = MAX_PL_MATRIX_ENTRIES / 8;
 const _CHUNKS_DIVIDE_EVENLY: () = assert!(MAX_PL_MATRIX_ENTRIES.is_multiple_of(8));
 const MAX_PL_DIAGONAL_RATIO: f64 = 1_000_000.0;
 
+/// Ridge floor applied relative to the mean diagonal of `XᵀHX`.
+///
+/// `lambda_l2 = 0` is a legitimate and common configuration for scalar
+/// leaves, but for the PL solve it leaves `XᵀHX` unregularized. Collinear
+/// regressors then yield a near-singular system that still passes the
+/// positive-definiteness and diagonal-ratio guards (both look at the
+/// diagonal only), so Cholesky "succeeds" and returns weights that are
+/// orders of magnitude too large. Flooring the ridge at a small fraction
+/// of the mean diagonal bounds the condition number while staying far
+/// below any user-supplied `lambda_l2` (`max()` keeps explicit
+/// regularization exactly as-is).
+const PL_RELATIVE_RIDGE_FLOOR: f64 = 1e-6;
+
+/// Resolve the effective ridge for a PL solve: the caller's `lambda_l2`,
+/// floored at [`PL_RELATIVE_RIDGE_FLOOR`] × the mean diagonal of `XᵀHX`.
+///
+/// Returns `None` when the trace is not finite/positive, which the callers
+/// already treat as "fall back to a scalar leaf".
+fn effective_pl_ridge(
+    xt_hx: &[f32; MAX_PL_MATRIX_ENTRIES],
+    d: usize,
+    l2_lambda: f32,
+) -> Option<f64> {
+    let mut trace = 0.0_f64;
+    for j in 0..d {
+        let diagonal = f64::from(xt_hx[pl_matrix_index(j, j)]);
+        if !diagonal.is_finite() || diagonal < 0.0 {
+            return None;
+        }
+        trace += diagonal;
+    }
+    if !trace.is_finite() || trace <= 0.0 {
+        return None;
+    }
+    let floor = PL_RELATIVE_RIDGE_FLOOR * (trace / d as f64);
+    Some(f64::from(l2_lambda).max(floor))
+}
+
+/// Slope prior, relative to the leaf's hessian sum.
+///
+/// The PL system's last column is the intercept, so the leaf's hessian sum
+/// `H` is `xt_hx[d][d]`. Adding `PL_SLOPE_PRIOR · H` to every slope diagonal
+/// (not the intercept's) shrinks a standardized slope by `var / (var + c)`,
+/// where `var` is the regressor's hessian-weighted spread inside the leaf.
+/// Wide leaves keep their slopes; narrow leaves, whose slopes are noisy and
+/// extrapolate badly, are pulled toward a constant leaf.
+///
+/// Calibrated on the dev suite (`benchmarks/dev_suite.py`, 67 tasks): loss is
+/// flat for c in [0.3, 3] and much worse at 0 (1.36x the constant-leaf loss),
+/// where sign-like gradients (quantile, narrow leaves) give slopes ∝ 1/width.
+/// `ALLOYGBM_EXPERIMENT_PL_SLOPE_PRIOR` overrides it for A/B runs.
+const PL_SLOPE_PRIOR: f64 = 1.0;
+
+fn pl_slope_prior() -> f64 {
+    static PRIOR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *PRIOR.get_or_init(|| {
+        std::env::var("ALLOYGBM_EXPERIMENT_PL_SLOPE_PRIOR")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(PL_SLOPE_PRIOR)
+    })
+}
+
+/// `xt_hx` for a `d`-slope system (intercept in slot `d`) with the slope
+/// prior added to the slope diagonals.
+fn with_slope_prior(
+    xt_hx: &[f32; MAX_PL_MATRIX_ENTRIES],
+    d: usize,
+) -> [f32; MAX_PL_MATRIX_ENTRIES] {
+    let mut out = *xt_hx;
+    let prior = pl_slope_prior();
+    if prior > 0.0 && d <= MAX_PL_SLOPE_REGRESSORS {
+        let hess = f64::from(xt_hx[pl_matrix_index(d, d)]).max(0.0);
+        let add = (prior * hess) as f32;
+        for j in 0..d {
+            out[pl_matrix_index(j, j)] += add;
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LinearLeafSolveParams {
     pub grad_sum: f32,
     pub hess_sum: f32,
     pub learning_rate: f32,
     pub l2_lambda: f32,
+    /// Magnitude ceiling for the leaf's *output* (not just its intercept).
+    ///
+    /// Scalar leaves are clamped to `±max_abs_leaf_value`. PL leaves are
+    /// checked against this ceiling on every assigned row by the partition
+    /// solver and realized split-gain path; `f32::INFINITY` disables only the
+    /// magnitude comparison while retaining finiteness checks.
+    pub max_abs_leaf_value: f32,
 }
 
 #[inline]
@@ -150,6 +240,8 @@ fn factor_regularized_pl_hessian(
         return None;
     }
 
+    let effective_lambda = effective_pl_ridge(xt_hx, d, l2_lambda)?;
+
     let mut a = [0.0_f64; MAX_PL_MATRIX_ENTRIES];
     let mut min_diagonal = f64::INFINITY;
     let mut max_diagonal = 0.0_f64;
@@ -163,16 +255,22 @@ fn factor_regularized_pl_hessian(
             a[j * d + k] = value;
             a[k * d + j] = value;
         }
-        let diagonal = a[j * d + j] + f64::from(l2_lambda);
+        let diagonal = a[j * d + j] + effective_lambda;
         if !diagonal.is_finite() || diagonal <= 0.0 {
             return None;
         }
         a[j * d + j] = diagonal;
-        min_diagonal = min_diagonal.min(diagonal);
-        max_diagonal = max_diagonal.max(diagonal);
+        // The scale-disparity guard is deliberately measured against the
+        // *caller's* regularization, not the floored one: the floor is a
+        // numerical safety net, and letting it inflate small diagonals would
+        // silently weaken this check (it is proportional to the mean
+        // diagonal, so it lifts the smallest entries the most).
+        let user_diagonal = a[j * d + j] - effective_lambda + f64::from(l2_lambda);
+        min_diagonal = min_diagonal.min(user_diagonal);
+        max_diagonal = max_diagonal.max(user_diagonal);
     }
 
-    if max_diagonal / min_diagonal > MAX_PL_DIAGONAL_RATIO {
+    if min_diagonal <= 0.0 || max_diagonal / min_diagonal > MAX_PL_DIAGONAL_RATIO {
         return None;
     }
 
@@ -263,38 +361,64 @@ fn backward_solve_pl(
 /// Uses a compact Cholesky factorisation on the `d×d` regularised Hessian
 /// matrix. Returns `0.0` when the system is invalid, ill-conditioned, or
 /// cannot produce a finite result.
-pub fn compute_pl_gain_one_side(
+#[cfg(test)]
+fn compute_pl_gain_one_side(
     xtg: &[f32; MAX_PL_REGRESSORS],
     xt_hx: &[f32; MAX_PL_MATRIX_ENTRIES],
     d: usize,
     l2_lambda: f32,
 ) -> f32 {
+    try_pl_gain_one_side(xtg, xt_hx, d, l2_lambda).unwrap_or(0.0)
+}
+
+fn try_pl_gain_one_side(
+    xtg: &[f32; MAX_PL_REGRESSORS],
+    xt_hx: &[f32; MAX_PL_MATRIX_ENTRIES],
+    d: usize,
+    l2_lambda: f32,
+) -> Option<f32> {
     if d == 0 {
-        return 0.0;
+        return Some(0.0);
     }
 
-    let l = match factor_regularized_pl_hessian(xt_hx, d, l2_lambda) {
-        Some(l) => l,
-        None => return 0.0,
-    };
-    let y = match forward_solve_pl(&l, xtg, d) {
-        Some(y) => y,
-        None => return 0.0,
-    };
+    let l = factor_regularized_pl_hessian(xt_hx, d, l2_lambda)?;
+    let y = forward_solve_pl(&l, xtg, d)?;
 
     let sq = y[..d].iter().fold(0.0_f64, |acc, &yi| acc + yi * yi);
     if !sq.is_finite() {
-        return 0.0;
+        return None;
     }
     let gain = 0.5_f64 * sq;
     if !gain.is_finite() {
-        return 0.0;
+        return None;
     }
     let gain_f32 = gain as f32;
     if !gain_f32.is_finite() {
-        return 0.0;
+        return None;
     }
-    gain_f32
+    Some(gain_f32)
+}
+
+/// Gain of one side of a split for a `d`-slope leaf (intercept in slot `d`),
+/// scored on the same system `solve_pl_leaf` solves. When that system cannot
+/// be solved the leaf falls back to the scalar Newton intercept, so the gain
+/// falls back to the scalar gain `0.5 · G² / (H + λ)` to match it.
+fn pl_side_gain(
+    xtg: &[f32; MAX_PL_REGRESSORS],
+    xt_hx: &[f32; MAX_PL_MATRIX_ENTRIES],
+    d: usize,
+    l2_lambda: f32,
+) -> f32 {
+    try_pl_gain_one_side(xtg, &with_slope_prior(xt_hx, d), d + 1, l2_lambda).unwrap_or_else(|| {
+        let g = f64::from(xtg[d]);
+        let h = f64::from(xt_hx[pl_matrix_index(d, d)]) + f64::from(l2_lambda);
+        let gain = 0.5 * g * g / h;
+        if h > 0.0 && gain.is_finite() {
+            gain as f32
+        } else {
+            0.0
+        }
+    })
 }
 
 /// Find the best numeric split for a single feature using the PL gain criterion.
@@ -308,8 +432,24 @@ pub fn best_split_linear_for_feature(
     options: SplitSelectionOptions,
     ctx: &LinearContext,
 ) -> Option<SplitCandidate> {
+    best_split_linear_for_bins(
+        linear_fh.feature_index,
+        &linear_fh.bins,
+        node_id,
+        options,
+        ctx,
+    )
+}
+
+pub(crate) fn best_split_linear_for_bins(
+    feature_index: u32,
+    bins: &[LinearHistogramBin],
+    node_id: u32,
+    options: SplitSelectionOptions,
+    ctx: &LinearContext,
+) -> Option<SplitCandidate> {
     let d = ctx.d();
-    if d == 0 || linear_fh.bins.len() < 2 {
+    if d == 0 || d > MAX_PL_SLOPE_REGRESSORS || bins.len() < 2 {
         return None;
     }
     let missing_bin_idx = options.missing_bin_index;
@@ -320,7 +460,7 @@ pub fn best_split_linear_for_feature(
     let mut p_grad = 0.0_f32;
     let mut p_hess = 0.0_f32;
     let mut p_count = 0_u32;
-    for bin in &linear_fh.bins {
+    for bin in bins {
         p_grad += bin.grad_sum;
         p_hess += bin.hess_sum;
         p_count += bin.count;
@@ -333,8 +473,8 @@ pub fn best_split_linear_for_feature(
     }
 
     // ── Missing-bin contribution ─────────────────────────────────────────────
-    let (m_xtg, m_xt_hx, m_grad, m_hess, m_count) = if missing_bin_idx < linear_fh.bins.len() {
-        let mb = &linear_fh.bins[missing_bin_idx];
+    let (m_xtg, m_xt_hx, m_grad, m_hess, m_count) = if missing_bin_idx < bins.len() {
+        let mb = &bins[missing_bin_idx];
         let mut mxthx = [0.0_f32; MAX_PL_MATRIX_ENTRIES];
         copy_xt_hx(&mb.xt_hx, &mut mxthx);
         (mb.xtg, mxthx, mb.grad_sum, mb.hess_sum, mb.count)
@@ -349,10 +489,10 @@ pub fn best_split_linear_for_feature(
     };
 
     // Parent gain (subtracted from every candidate to get net gain).
-    let parent_gain = compute_pl_gain_one_side(&p_xtg, &p_xt_hx, d, ctx.l2_lambda);
+    let parent_gain = pl_side_gain(&p_xtg, &p_xt_hx, d, ctx.l2_lambda);
 
     // ── Non-missing totals (for right-side via subtraction) ──────────────────
-    let scan_limit = linear_fh.bins.len().min(missing_bin_idx);
+    let scan_limit = bins.len().min(missing_bin_idx);
     let nm_grad = p_grad - m_grad;
     let nm_hess = p_hess - m_hess;
     let nm_count = p_count.saturating_sub(m_count);
@@ -372,7 +512,7 @@ pub fn best_split_linear_for_feature(
     let mut best_gain = 0.0_f32;
     let min_rows = options.min_rows_per_leaf as u32;
 
-    for (threshold_bin, bin) in linear_fh.bins.iter().enumerate().take(scan_limit) {
+    for (threshold_bin, bin) in bins.iter().enumerate().take(scan_limit) {
         // Accumulate left side.
         l_grad += bin.grad_sum;
         l_hess += bin.hess_sum;
@@ -454,15 +594,15 @@ pub fn best_split_linear_for_feature(
                 continue;
             }
 
-            let gain = compute_pl_gain_one_side(&eff_lxtg, &eff_lxthx, d, ctx.l2_lambda)
-                + compute_pl_gain_one_side(&eff_rxtg, &eff_rxthx, d, ctx.l2_lambda)
+            let gain = pl_side_gain(&eff_lxtg, &eff_lxthx, d, ctx.l2_lambda)
+                + pl_side_gain(&eff_rxtg, &eff_rxthx, d, ctx.l2_lambda)
                 - parent_gain;
 
             if gain > best_gain {
                 best_gain = gain;
                 best_candidate = Some(SplitCandidate {
                     node_id,
-                    feature_index: linear_fh.feature_index,
+                    feature_index,
                     threshold_bin: threshold_bin as u16,
                     gain,
                     default_left,
@@ -511,11 +651,35 @@ pub fn leaf_linear_stats_for_split(
     f32,
     f32,
 ) {
-    let scan_limit = linear_fh.bins.len().min(missing_bin_idx);
+    leaf_linear_stats_for_bins(
+        &linear_fh.bins,
+        threshold_bin,
+        missing_bin_idx,
+        default_left,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn leaf_linear_stats_for_bins(
+    bins: &[LinearHistogramBin],
+    threshold_bin: usize,
+    missing_bin_idx: usize,
+    default_left: bool,
+) -> (
+    [f32; MAX_PL_REGRESSORS],
+    [f32; MAX_PL_MATRIX_ENTRIES],
+    f32,
+    f32,
+    [f32; MAX_PL_REGRESSORS],
+    [f32; MAX_PL_MATRIX_ENTRIES],
+    f32,
+    f32,
+) {
+    let scan_limit = bins.len().min(missing_bin_idx);
 
     // Missing bin.
-    let (m_xtg, m_xt_hx, m_grad, m_hess) = if missing_bin_idx < linear_fh.bins.len() {
-        let mb = &linear_fh.bins[missing_bin_idx];
+    let (m_xtg, m_xt_hx, m_grad, m_hess) = if missing_bin_idx < bins.len() {
+        let mb = &bins[missing_bin_idx];
         let mut mxthx = [0.0_f32; MAX_PL_MATRIX_ENTRIES];
         copy_xt_hx(&mb.xt_hx, &mut mxthx);
         (mb.xtg, mxthx, mb.grad_sum, mb.hess_sum)
@@ -533,11 +697,7 @@ pub fn leaf_linear_stats_for_split(
     let mut l_xt_hx = [0.0_f32; MAX_PL_MATRIX_ENTRIES];
     let mut l_grad = 0.0_f32;
     let mut l_hess = 0.0_f32;
-    for bin in linear_fh
-        .bins
-        .iter()
-        .take(scan_limit.min(threshold_bin + 1))
-    {
+    for bin in bins.iter().take(scan_limit.min(threshold_bin + 1)) {
         l_grad += bin.grad_sum;
         l_hess += bin.hess_sum;
         add_xtg(&bin.xtg, &mut l_xtg);
@@ -549,7 +709,7 @@ pub fn leaf_linear_stats_for_split(
     let mut nm_xt_hx = [0.0_f32; MAX_PL_MATRIX_ENTRIES];
     let mut nm_grad = 0.0_f32;
     let mut nm_hess = 0.0_f32;
-    for bin in linear_fh.bins.iter().take(scan_limit) {
+    for bin in bins.iter().take(scan_limit) {
         nm_grad += bin.grad_sum;
         nm_hess += bin.hess_sum;
         add_xtg(&bin.xtg, &mut nm_xtg);
@@ -618,48 +778,150 @@ pub fn leaf_linear_stats_for_split(
     )
 }
 
+fn linear_leaf_l2_penalty(leaf: &LinearLeaf, learning_rate: f32, l2_lambda: f32) -> Option<f64> {
+    if !learning_rate.is_finite() || learning_rate <= 0.0 || !l2_lambda.is_finite() {
+        return None;
+    }
+    let scale = f64::from(learning_rate);
+    let intercept = f64::from(leaf.intercept) / scale;
+    let mut squared_norm = intercept * intercept;
+    for &weight in &leaf.weights {
+        let weight = f64::from(weight) / scale;
+        squared_norm += weight * weight;
+    }
+    squared_norm
+        .is_finite()
+        .then_some(0.5 * f64::from(l2_lambda) * squared_norm)
+}
+
+/// Measure the second-order reduction delivered by the actual solved PL
+/// intercept and slope updates, relative to an unsplit PL leaf.
+///
+/// The matrix gain used by the threshold scan solves intercept and slopes
+/// jointly, but it scores histogram statistics rather than the committed
+/// leaves (learning rate, output ceilings, fallbacks). This final guard
+/// evaluates the model that will actually be committed without retaining any
+/// additional histogram storage.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn realized_pl_split_gain(
+    binned_matrix: &BinnedMatrix,
+    gradients: &[alloygbm_core::GradientPair],
+    node: &alloygbm_core::NodeSlice,
+    raw_feature_values: &[f32],
+    feature_count: usize,
+    split: &SplitCandidate,
+    parent_leaf_value: f32,
+    parent_linear_leaf: Option<&LinearLeaf>,
+    left_leaf: &LinearLeaf,
+    right_leaf: &LinearLeaf,
+    learning_rate: f32,
+    l2_lambda: f32,
+    max_abs_leaf_value: f32,
+) -> Option<f32> {
+    if split.is_categorical || feature_count != binned_matrix.feature_count {
+        return None;
+    }
+    let inverse_learning_rate = 1.0_f64 / f64::from(learning_rate);
+    if !inverse_learning_rate.is_finite() {
+        return None;
+    }
+
+    let mut parent_reduction = 0.0_f64;
+    let mut child_reduction = 0.0_f64;
+    for &row in &node.row_indices {
+        let row = row as usize;
+        let gradient = gradients.get(row)?;
+        let row_offset = row.checked_mul(feature_count)?;
+        if row_offset + feature_count > raw_feature_values.len() {
+            return None;
+        }
+        let parent_update = f64::from(parent_linear_leaf.map_or(parent_leaf_value, |leaf| {
+            leaf.eval(raw_feature_values, row_offset)
+        })) * inverse_learning_rate;
+        let bin = binned_matrix.bin_at(row, split.feature_index as usize);
+        let child_leaf = if bin == binned_matrix.missing_bin() {
+            if split.default_left {
+                left_leaf
+            } else {
+                right_leaf
+            }
+        } else if bin <= split.threshold_bin {
+            left_leaf
+        } else {
+            right_leaf
+        };
+        let child_output = child_leaf.eval(raw_feature_values, row_offset);
+        if !child_output.is_finite()
+            || (max_abs_leaf_value.is_finite() && child_output.abs() > max_abs_leaf_value)
+        {
+            return None;
+        }
+        let child_update = f64::from(child_output) * inverse_learning_rate;
+        if !parent_update.is_finite() || !child_update.is_finite() {
+            return None;
+        }
+        let grad = f64::from(gradient.grad);
+        let hess = f64::from(gradient.hess);
+        parent_reduction += -grad * parent_update - 0.5 * hess * parent_update * parent_update;
+        child_reduction += -grad * child_update - 0.5 * hess * child_update * child_update;
+    }
+
+    parent_reduction -= if let Some(parent_leaf) = parent_linear_leaf {
+        linear_leaf_l2_penalty(parent_leaf, learning_rate, l2_lambda)?
+    } else {
+        let unit_value = f64::from(parent_leaf_value) * inverse_learning_rate;
+        0.5 * f64::from(l2_lambda) * unit_value * unit_value
+    };
+    child_reduction -= linear_leaf_l2_penalty(left_leaf, learning_rate, l2_lambda)?;
+    child_reduction -= linear_leaf_l2_penalty(right_leaf, learning_rate, l2_lambda)?;
+    let gain = child_reduction - parent_reduction;
+    let gain = gain as f32;
+    (gain.is_finite() && gain > 0.0).then_some(gain)
+}
+
 /// Solve for PL leaf weights: `α* = -(XᵀHX + λI)⁻¹ Xᵀg`.
 ///
 /// Returns the weight vector `[α_0, …, α_{d-1}]`. On an invalid,
 /// ill-conditioned, or non-finite system, returns all-zero (falls back to a
 /// scalar leaf).
+#[cfg_attr(not(test), allow(dead_code))]
 fn cholesky_solve_alpha(
     xtg: &[f32; MAX_PL_REGRESSORS],
     xt_hx: &[f32; MAX_PL_MATRIX_ENTRIES],
     d: usize,
     l2_lambda: f32,
 ) -> [f32; MAX_PL_REGRESSORS] {
-    if d == 0 {
-        return [0.0; MAX_PL_REGRESSORS];
-    }
+    try_cholesky_solve_alpha(xtg, xt_hx, d, l2_lambda).unwrap_or([0.0; MAX_PL_REGRESSORS])
+}
 
-    let l = match factor_regularized_pl_hessian(xt_hx, d, l2_lambda) {
-        Some(l) => l,
-        None => return [0.0; MAX_PL_REGRESSORS],
-    };
-    let mut y = match forward_solve_pl(&l, xtg, d) {
-        Some(y) => y,
-        None => return [0.0; MAX_PL_REGRESSORS],
-    };
+/// [`cholesky_solve_alpha`] that reports an unsolvable system as `None`.
+fn try_cholesky_solve_alpha(
+    xtg: &[f32; MAX_PL_REGRESSORS],
+    xt_hx: &[f32; MAX_PL_MATRIX_ENTRIES],
+    d: usize,
+    l2_lambda: f32,
+) -> Option<[f32; MAX_PL_REGRESSORS]> {
+    if d == 0 {
+        return None;
+    }
+    let l = factor_regularized_pl_hessian(xt_hx, d, l2_lambda)?;
+    let mut y = forward_solve_pl(&l, xtg, d)?;
     for yi in &mut y[..d] {
         if !yi.is_finite() {
-            return [0.0; MAX_PL_REGRESSORS];
+            return None;
         }
         *yi = -*yi;
     }
-    let alpha = match backward_solve_pl(&l, &y, d) {
-        Some(alpha) => alpha,
-        None => return [0.0; MAX_PL_REGRESSORS],
-    };
+    let alpha = backward_solve_pl(&l, &y, d)?;
     let mut alpha_f32 = [0.0_f32; MAX_PL_REGRESSORS];
     for i in 0..d {
         let value = alpha[i] as f32;
         if !value.is_finite() {
-            return [0.0; MAX_PL_REGRESSORS];
+            return None;
         }
         alpha_f32[i] = value;
     }
-    alpha_f32
+    Some(alpha_f32)
 }
 
 /// Build a [`LinearLeaf`] from the accumulated statistics for one side of a split.
@@ -674,30 +936,101 @@ pub fn solve_pl_leaf(
     params: LinearLeafSolveParams,
     regressor_features: &[u32],
     feature_scaler: &LinearFeatureScaler,
-) -> LinearLeaf {
+) -> Option<LinearLeaf> {
     let d = regressor_features.len();
     const LEAF_EPS: f32 = 1e-6;
 
-    // Standard Newton-Raphson intercept (same formula as scalar leaves).
-    let intercept =
-        -params.learning_rate * params.grad_sum / (params.hess_sum + params.l2_lambda + LEAF_EPS);
+    // The finite ceiling is checked against actual partition rows by the
+    // caller; reject an invalid NaN configuration here so solving always
+    // preserves the existing finiteness guarantee.
+    if params.max_abs_leaf_value.is_nan() {
+        return None;
+    }
 
-    // Linear correction weights α* = -(XᵀHX + λI)⁻¹ Xᵀg, scaled by lr.
-    let raw_alpha = cholesky_solve_alpha(xtg, xt_hx, d, params.l2_lambda);
-    let weights: Vec<f32> = raw_alpha[..d]
-        .iter()
-        .map(|&w| params.learning_rate * w)
-        .collect();
+    if d > MAX_PL_SLOPE_REGRESSORS {
+        return None;
+    }
+
+    // Intercept and slopes solve one ridge system, α* = -(XᵀHX + λI)⁻¹ Xᵀg,
+    // whose last column (slot `d`) is the constant 1 the histogram builders
+    // accumulate for every row. Solving them separately (a scalar Newton
+    // intercept plus slopes on uncentred regressors) let the slopes refit
+    // the leaf's mean gradient a second time. An unsolvable system keeps the
+    // scalar Newton leaf with no slopes.
+    let prior_xt_hx = with_slope_prior(xt_hx, d);
+    let (intercept, weights) =
+        match try_cholesky_solve_alpha(xtg, &prior_xt_hx, d + 1, params.l2_lambda) {
+            Some(alpha) => (
+                params.learning_rate * alpha[d],
+                alpha[..d]
+                    .iter()
+                    .map(|&w| params.learning_rate * w)
+                    .collect::<Vec<f32>>(),
+            ),
+            None => (
+                -params.learning_rate * params.grad_sum
+                    / (params.hess_sum + params.l2_lambda + LEAF_EPS),
+                vec![0.0; d],
+            ),
+        };
+
+    if !intercept.is_finite() || !weights.iter().all(|weight| weight.is_finite()) {
+        return None;
+    }
+
     let (feature_means, feature_inv_stds) =
         feature_scaler.leaf_means_and_inv_stds(regressor_features);
 
-    LinearLeaf::scaled(
+    Some(LinearLeaf::scaled(
         intercept,
         weights,
         regressor_features.to_vec(),
         feature_means,
         feature_inv_stds,
-    )
+    ))
+}
+
+/// Check a solved leaf's actual output on every row assigned to it.
+///
+/// A Hessian-weighted RMS estimate is not a maximum bound: low-Hessian,
+/// high-leverage rows can be arbitrarily far outside the estimate. The exact
+/// row-level check is therefore authoritative for finite output ceilings.
+fn leaf_outputs_within_ceiling(
+    leaf: &LinearLeaf,
+    raw_feature_values: &[f32],
+    feature_count: usize,
+    row_indices: &[u32],
+    max_abs_leaf_value: f32,
+) -> bool {
+    if feature_count == 0 {
+        return false;
+    }
+    if leaf
+        .regressor_features
+        .iter()
+        .any(|&feature| feature as usize >= feature_count)
+    {
+        return false;
+    }
+    for &row_u32 in row_indices {
+        let row = row_u32 as usize;
+        let Some(row_offset) = row.checked_mul(feature_count) else {
+            return false;
+        };
+        let Some(row_end) = row_offset.checked_add(feature_count) else {
+            return false;
+        };
+        if row_end > raw_feature_values.len() {
+            return false;
+        }
+        let output = leaf.eval(raw_feature_values, row_offset);
+        if !output.is_finite()
+            || (max_abs_leaf_value.is_finite() && output.abs() > max_abs_leaf_value)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -715,9 +1048,10 @@ pub fn solve_pl_leaf_pair_from_partitions(
     right_rows: &[u32],
     learning_rate: f32,
     l2_lambda: f32,
+    max_abs_leaf_value: f32,
 ) -> Option<(LinearLeaf, LinearLeaf)> {
     let d = regressor_features.len();
-    if d == 0 || d > MAX_PL_REGRESSORS || feature_count == 0 {
+    if d == 0 || d > MAX_PL_SLOPE_REGRESSORS || feature_count == 0 {
         return None;
     }
 
@@ -739,32 +1073,52 @@ pub fn solve_pl_leaf_pair_from_partitions(
         default_left,
     );
 
-    Some((
-        solve_pl_leaf(
-            &l_xtg,
-            &l_xthx,
-            LinearLeafSolveParams {
-                grad_sum: l_gs,
-                hess_sum: l_hs,
-                learning_rate,
-                l2_lambda,
-            },
-            regressor_features,
-            feature_scaler,
-        ),
-        solve_pl_leaf(
-            &r_xtg,
-            &r_xthx,
-            LinearLeafSolveParams {
-                grad_sum: r_gs,
-                hess_sum: r_hs,
-                learning_rate,
-                l2_lambda,
-            },
-            regressor_features,
-            feature_scaler,
-        ),
-    ))
+    // Both sides must produce finite leaves and pass an exact row-level
+    // output check; if either is rejected the caller falls back to scalar
+    // leaves for the whole split, keeping the two children on the same leaf
+    // model.
+    let left_leaf = solve_pl_leaf(
+        &l_xtg,
+        &l_xthx,
+        LinearLeafSolveParams {
+            grad_sum: l_gs,
+            hess_sum: l_hs,
+            learning_rate,
+            l2_lambda,
+            max_abs_leaf_value,
+        },
+        regressor_features,
+        feature_scaler,
+    )?;
+    let right_leaf = solve_pl_leaf(
+        &r_xtg,
+        &r_xthx,
+        LinearLeafSolveParams {
+            grad_sum: r_gs,
+            hess_sum: r_hs,
+            learning_rate,
+            l2_lambda,
+            max_abs_leaf_value,
+        },
+        regressor_features,
+        feature_scaler,
+    )?;
+    if !leaf_outputs_within_ceiling(
+        &left_leaf,
+        raw_feature_values,
+        feature_count,
+        left_rows,
+        max_abs_leaf_value,
+    ) || !leaf_outputs_within_ceiling(
+        &right_leaf,
+        raw_feature_values,
+        feature_count,
+        right_rows,
+        max_abs_leaf_value,
+    ) {
+        return None;
+    }
+    Some((left_leaf, right_leaf))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -802,6 +1156,10 @@ fn accumulate_selected_split_linear_histogram(
         bin.hess_sum += gp.hess;
         bin.count += 1;
 
+        let d = regressor_features.len();
+        if d > MAX_PL_SLOPE_REGRESSORS {
+            return None;
+        }
         let mut x = [0.0_f32; MAX_PL_REGRESSORS];
         for (slot, &feature_u32) in regressor_features.iter().enumerate() {
             let feature = feature_u32 as usize;
@@ -811,10 +1169,12 @@ fn accumulate_selected_split_linear_histogram(
                 0.0
             };
         }
+        // Intercept column.
+        x[d] = 1.0;
 
-        for j in 0..regressor_features.len() {
+        for j in 0..=d {
             bin.xtg[j] += gp.grad * x[j];
-            for k in 0..regressor_features.len() {
+            for k in 0..=d {
                 bin.xt_hx[pl_matrix_index(j, k)] += gp.hess * x[j] * x[k];
             }
         }
@@ -895,6 +1255,7 @@ mod tests {
         LinearContext {
             regressor_features: vec![0],
             l2_lambda: 1.0,
+            max_abs_leaf_value: f32::INFINITY,
         }
     }
 
@@ -980,6 +1341,21 @@ mod tests {
     }
 
     #[test]
+    fn side_gain_falls_back_to_scalar_gain_when_the_joint_system_fails() {
+        // One slope whose diagonal is a million times the intercept's: the
+        // joint system is rejected, so the leaf (and its gain) is scalar.
+        let mut xtg = [0.0_f32; MAX_PL_REGRESSORS];
+        let mut xt_hx = [0.0_f32; MAX_PL_MATRIX_ENTRIES];
+        xtg[0] = 1.0;
+        xtg[1] = -2.0;
+        xt_hx[pl_matrix_index(0, 0)] = 1.0e12;
+        xt_hx[pl_matrix_index(1, 1)] = 4.0;
+        assert!(try_pl_gain_one_side(&xtg, &with_slope_prior(&xt_hx, 1), 2, 0.0).is_none());
+        let gain = pl_side_gain(&xtg, &xt_hx, 1, 1.0);
+        assert!((gain - 0.5 * 4.0 / 5.0).abs() < 1e-6, "gain = {gain}");
+    }
+
+    #[test]
     fn gain_and_linear_weights_reject_ill_conditioned_positive_definite_matrix() {
         let mut xtg = [0.0_f32; MAX_PL_REGRESSORS];
         let mut xt_hx = [0.0_f32; MAX_PL_MATRIX_ENTRIES];
@@ -991,6 +1367,149 @@ mod tests {
         assert_eq!(
             cholesky_solve_alpha(&xtg, &xt_hx, 2, 0.0),
             [0.0; MAX_PL_REGRESSORS]
+        );
+    }
+
+    #[test]
+    fn ridge_floor_applies_only_when_below_caller_lambda() {
+        let mut xt_hx = [0.0_f32; MAX_PL_MATRIX_ENTRIES];
+        xt_hx[pl_matrix_index(0, 0)] = 1_000.0;
+        xt_hx[pl_matrix_index(1, 1)] = 3_000.0;
+        // mean diagonal = 2000 => floor = 2000 * 1e-6 = 2e-3
+        let floored = effective_pl_ridge(&xt_hx, 2, 0.0).expect("finite trace");
+        assert!((floored - 2e-3).abs() < 1e-9, "floored={floored}");
+
+        // An explicit lambda above the floor is used verbatim.
+        let explicit = effective_pl_ridge(&xt_hx, 2, 5.0).expect("finite trace");
+        assert_eq!(explicit, 5.0);
+
+        // A degenerate (all-zero) matrix has no usable scale.
+        let zero = [0.0_f32; MAX_PL_MATRIX_ENTRIES];
+        assert!(effective_pl_ridge(&zero, 2, 0.0).is_none());
+    }
+
+    #[test]
+    fn unregularized_collinear_system_is_bounded_by_the_ridge_floor() {
+        // Two near-duplicate regressors: positive definite and with a benign
+        // diagonal ratio, so neither pre-existing guard fires, but the system
+        // is near-singular. Without the ridge floor the solve returns
+        // enormous weights; with it the weights stay finite and small.
+        let mut xtg = [0.0_f32; MAX_PL_REGRESSORS];
+        let mut xt_hx = [0.0_f32; MAX_PL_MATRIX_ENTRIES];
+        xtg[0] = 1.0;
+        xtg[1] = -1.0;
+        xt_hx[pl_matrix_index(0, 0)] = 1_000.0;
+        xt_hx[pl_matrix_index(0, 1)] = 999.999_9;
+        xt_hx[pl_matrix_index(1, 1)] = 1_000.0;
+
+        let alpha = cholesky_solve_alpha(&xtg, &xt_hx, 2, 0.0);
+        assert!(
+            alpha.iter().all(|w| w.is_finite()),
+            "weights must stay finite: {alpha:?}"
+        );
+        assert!(
+            alpha.iter().all(|w| w.abs() < 1_000.0),
+            "ridge floor should bound the solve, got {alpha:?}"
+        );
+    }
+
+    #[test]
+    fn solve_pl_leaf_leaves_output_ceiling_to_exact_row_check() {
+        let mut xtg = [0.0_f32; MAX_PL_REGRESSORS];
+        let mut xt_hx = [0.0_f32; MAX_PL_MATRIX_ENTRIES];
+        xtg[0] = -50.0;
+        xt_hx[pl_matrix_index(0, 0)] = 100.0;
+        let scaler = LinearFeatureScaler::identity(1);
+        let params = |max_abs_leaf_value: f32| LinearLeafSolveParams {
+            grad_sum: 1.0,
+            hess_sum: 1.0,
+            learning_rate: 1.0,
+            l2_lambda: 0.0,
+            max_abs_leaf_value,
+        };
+
+        assert!(solve_pl_leaf(&xtg, &xt_hx, params(1e-3), &[0], &scaler).is_some());
+        assert!(solve_pl_leaf(&xtg, &xt_hx, params(f32::INFINITY), &[0], &scaler).is_some());
+    }
+
+    #[test]
+    fn direct_partition_leaf_pair_rejects_high_leverage_row_over_ceiling() {
+        // The high-leverage row has negligible Hessian weight, so the old
+        // Hessian-weighted RMS prefilter accepts the solved leaf even though
+        // its actual prediction exceeds the configured output ceiling.
+        let binned = BinnedMatrix::new(3, 1, 1, vec![0_u8, 0, 1]).expect("valid bins");
+        let gradients = vec![
+            alloygbm_core::GradientPair {
+                grad: 1.0e-6,
+                hess: 1.0e-6,
+            },
+            alloygbm_core::GradientPair {
+                grad: -1.0e-6,
+                hess: 1.0,
+            },
+            alloygbm_core::GradientPair {
+                grad: 0.0,
+                hess: 1.0,
+            },
+        ];
+        let raw_feature_values = vec![10_000.0_f32, 0.0, 0.0];
+        let scaler = LinearFeatureScaler::identity(1);
+
+        let linear_fh = accumulate_selected_split_linear_histogram(
+            &binned,
+            &gradients,
+            &raw_feature_values,
+            1,
+            0,
+            &[0],
+            &scaler,
+            &[0, 1],
+            &[2],
+        )
+        .expect("linear histogram accumulation succeeds");
+        let stats = leaf_linear_stats_for_split(&linear_fh, 0, binned.missing_bin() as usize, true);
+        let old_left = solve_pl_leaf(
+            &stats.0,
+            &stats.1,
+            LinearLeafSolveParams {
+                grad_sum: stats.2,
+                hess_sum: stats.3,
+                learning_rate: 1.0,
+                l2_lambda: 0.0,
+                max_abs_leaf_value: 0.5,
+            },
+            &[0],
+            &scaler,
+        )
+        .expect("the partition statistics produce a finite solved leaf");
+        let rms_bound =
+            old_left.intercept.abs() + old_left.weights[0].abs() * (stats.1[0] / stats.3).sqrt();
+        assert!(
+            rms_bound <= 0.5,
+            "the historical RMS heuristic would accept this leaf: {rms_bound}"
+        );
+        assert!(old_left.eval(&raw_feature_values, 0).abs() > 0.5);
+
+        let pair = solve_pl_leaf_pair_from_partitions(
+            &binned,
+            &gradients,
+            &raw_feature_values,
+            1,
+            0,
+            0,
+            true,
+            &[0],
+            &scaler,
+            &[0, 1],
+            &[2],
+            1.0,
+            0.0,
+            0.5,
+        );
+
+        assert!(
+            pair.is_none(),
+            "a partition row above max_abs_leaf_value must reject the PL pair"
         );
     }
 
@@ -1144,6 +1663,59 @@ mod tests {
             let net = gain_l + gain_r - gain_p;
             // Net gain can be negative if parent is already well-fit; just assert no NaN/inf.
             assert!(net.is_finite(), "gain should be finite, got {net}");
+        }
+    }
+
+    #[test]
+    fn shortlisted_linear_borrowed_scanner_matches_owned_oracle() {
+        for bin_count in [2_usize, 3, 8, 64, 255] {
+            let mut state = 0xA5A5_1F3D_u32 ^ bin_count as u32;
+            let mut bins = Vec::with_capacity(bin_count);
+            for _ in 0..bin_count {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let x = 0.25 + (state % 100) as f32 / 40.0;
+                let grad = ((state >> 8) as i16 as f32) / 8192.0;
+                let hess = 0.5 + (state % 37) as f32 / 20.0;
+                let mut bin = LinearHistogramBin {
+                    grad_sum: grad,
+                    hess_sum: hess,
+                    count: 1 + state % 5,
+                    ..LinearHistogramBin::default()
+                };
+                bin.xtg[0] = grad * x;
+                bin.xt_hx[0] = hess * x * x;
+                bins.push(bin);
+            }
+            let feature = LinearFeatureHistogram {
+                feature_index: 9,
+                bins,
+            };
+            for missing_bin_index in [bin_count, bin_count - 1] {
+                let options = SplitSelectionOptions {
+                    l1_alpha: 0.1,
+                    l2_lambda: 0.5,
+                    min_child_hessian: 0.1,
+                    min_rows_per_leaf: 1,
+                    missing_bin_index,
+                    ..SplitSelectionOptions::default()
+                };
+                let context = LinearContext {
+                    regressor_features: vec![0],
+                    l2_lambda: 0.5,
+                    max_abs_leaf_value: f32::INFINITY,
+                };
+                assert_eq!(
+                    best_split_linear_for_bins(
+                        feature.feature_index,
+                        &feature.bins,
+                        23,
+                        options,
+                        &context,
+                    ),
+                    best_split_linear_for_feature(&feature, 23, options, &context),
+                    "borrowed scanner mismatch for bins={bin_count} missing={missing_bin_index}",
+                );
+            }
         }
     }
 

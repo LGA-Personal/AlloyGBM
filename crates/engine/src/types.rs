@@ -109,6 +109,26 @@ pub struct IterationControls {
     pub requested_rounds: usize,
     /// Public policy mode requested by the caller.
     pub requested_policy_mode: TrainingPolicyMode,
+    /// L2 leaf regularization chosen by the auto policy. Applied only when
+    /// the caller set no explicit regularization (`lambda_l2`, `lambda_l1`
+    /// and `min_child_hessian` all zero). `0.0` means "no auto value".
+    pub auto_lambda_l2: f32,
+    /// Minimum child Hessian sum chosen by the auto policy, under the same
+    /// rule as `auto_lambda_l2`. `0.0` means "no auto value".
+    pub auto_min_child_hessian: f32,
+    /// Extra Newton steps the auto policy runs on each leaf after a tree is
+    /// built (binary log loss only; see `refine_binary_newton_leaf_values`).
+    /// `0` keeps the builder's single step.
+    pub auto_leaf_newton_steps: usize,
+    /// Strength of the random split-score noise (see [`crate::SplitNoise`]);
+    /// set by the auto policy for multiclass softmax. `0.0` disables it.
+    pub split_noise_strength: f32,
+    /// Seed for the split-score noise. The trainer derives it from the fit's
+    /// sampling seed (and, for multiclass, the class).
+    pub split_noise_seed: u64,
+    /// Relative validation tolerance for early stopping; see
+    /// `TrainParams::early_stopping_relative_tolerance`. `0.0` disables it.
+    pub relative_validation_improvement: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +144,30 @@ pub enum IterationStopReason {
     MaxLeavesReached,
     ValidationLossPlateau,
     CustomMetricPlateau,
+    TimeBudgetReached,
+    /// A [`crate::RoundObserver`] asked training to stop after a round.
+    CallbackRequested,
+}
+
+/// What a [`crate::RoundObserver`] sees after each accepted boosting round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundEvent {
+    /// Number of rounds completed in this fit so far (1-based, counts
+    /// skipped warmup rounds the same way `rounds_completed` does).
+    pub round: usize,
+    /// Training loss after this round.
+    pub training_loss: f32,
+    /// Validation loss after this round, when a validation set is present.
+    pub validation_loss: Option<f32>,
+    /// Custom validation metric after this round, when one is configured.
+    pub custom_metric: Option<f32>,
+}
+
+/// Whether training continues after a [`crate::RoundObserver`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundControl {
+    Continue,
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,9 +236,17 @@ pub struct IterationDiagnostics {
     pub neutralization_effectiveness: Option<f32>,
     /// Number of training rows sampled for this round (after row_subsample).
     pub n_active_rows: usize,
-    /// Number of split-feature tiles available for this round (after
-    /// col_subsample).
+    /// Number of features eligible for splitting this round (after
+    /// `col_subsample`).
+    ///
+    /// This is a property of the data and the sampling seed, not of the
+    /// runtime: it does not vary with `n_jobs`. (Before v1.0.0 this
+    /// reported the internal split-feature *tile* count, which changed
+    /// with the thread count.)
     pub n_active_features: usize,
+    /// The gradient-regularized Newton term added to this round's leaf
+    /// solve. `None` when `grn_strength == 0` or on the joint trainer.
+    pub grn_lambda: Option<f32>,
 }
 
 impl IterationDiagnostics {
@@ -226,6 +278,7 @@ impl IterationDiagnostics {
             neutralization_effectiveness: effectiveness,
             n_active_rows,
             n_active_features,
+            grn_lambda: None,
         }
     }
 
@@ -255,6 +308,7 @@ impl IterationDiagnostics {
             neutralization_effectiveness: max_opt(|d| d.neutralization_effectiveness),
             n_active_rows: class_entries[0].n_active_rows,
             n_active_features: class_entries[0].n_active_features,
+            grn_lambda: class_entries[0].grn_lambda,
         }
     }
 }
@@ -320,6 +374,24 @@ pub enum TrainingPolicyMode {
     Auto,
 }
 
+/// Coarse objective family the auto training policy keys its defaults on.
+///
+/// Gradients and Hessians have different scales and meanings per family, so
+/// a regularization default that suits one can be wrong for another: log-loss
+/// Hessians are bounded by 0.25 per row, squared-error Hessians are exactly 1,
+/// and ranking Hessians are pairwise and often far below 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectiveFamily {
+    /// Squared error, quantile, GLM and custom objectives.
+    Regression,
+    /// Binary cross-entropy.
+    BinaryClassification,
+    /// Multiclass softmax.
+    MulticlassClassification,
+    /// Pairwise, LambdaMART, XE-NDCG, YetiRank and QueryRMSE.
+    Ranking,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedTrainingPolicy {
     pub requested_mode: TrainingPolicyMode,
@@ -331,6 +403,8 @@ pub struct ResolvedTrainingPolicy {
     pub col_subsample: f32,
     pub auto_split_l2_applied: bool,
     pub effective_split_l2: f32,
+    /// Split-score noise strength the fit used (0 when off).
+    pub split_noise_strength: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,6 +511,12 @@ impl IterationControls {
             training_loss_gate_enabled: false,
             requested_rounds: rounds,
             requested_policy_mode: TrainingPolicyMode::Manual,
+            auto_lambda_l2: 0.0,
+            auto_min_child_hessian: 0.0,
+            auto_leaf_newton_steps: 0,
+            split_noise_strength: 0.0,
+            split_noise_seed: 0,
+            relative_validation_improvement: 0.0,
         })
     }
 
@@ -504,6 +584,19 @@ impl IterationControls {
         }
         self.early_stopping_rounds = Some(early_stopping_rounds);
         self.min_validation_improvement = min_validation_improvement;
+        Ok(self)
+    }
+
+    /// Also stop once `early_stopping_rounds` consecutive rounds fail to beat
+    /// the best validation loss by `tolerance` of it (relative). Has no effect
+    /// without validation early stopping.
+    pub fn with_relative_validation_improvement(mut self, tolerance: f64) -> EngineResult<Self> {
+        if !tolerance.is_finite() || !(0.0..1.0).contains(&tolerance) {
+            return Err(EngineError::InvalidConfig(
+                "relative validation improvement must be finite and in [0, 1)".to_string(),
+            ));
+        }
+        self.relative_validation_improvement = tolerance;
         Ok(self)
     }
 }

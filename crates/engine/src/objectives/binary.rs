@@ -1,8 +1,10 @@
 use alloygbm_core::GradientPair;
 
+use super::fill_rowwise_gradients;
 use crate::binary_crossentropy_loss;
 use crate::error::{EngineError, EngineResult};
 use crate::traits::ObjectiveOps;
+use crate::types::ObjectiveFamily;
 
 /// Binary cross-entropy (log loss) objective for binary classification.
 /// Targets must be 0.0 or 1.0. Predictions are in log-odds (logit) space.
@@ -23,6 +25,10 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
 impl ObjectiveOps for BinaryCrossEntropyObjective {
     fn objective_name(&self) -> &str {
         "binary_crossentropy"
+    }
+
+    fn objective_family(&self) -> ObjectiveFamily {
+        ObjectiveFamily::BinaryClassification
     }
 
     fn initial_prediction(
@@ -135,17 +141,13 @@ impl ObjectiveOps for BinaryCrossEntropyObjective {
                 targets.len()
             )));
         }
-        buffer.clear();
-        if buffer.capacity() < predictions.len() {
-            buffer.reserve(predictions.len() - buffer.capacity());
-        }
-        for index in 0..predictions.len() {
+        fill_rowwise_gradients(buffer, predictions.len(), |index| {
             let weight = sample_weights.map_or(1.0, |weights| weights[index]);
             let p = sigmoid(predictions[index]);
             let grad = (p - targets[index]) * weight;
             let hess = (p * (1.0 - p)).max(1e-7) * weight;
-            buffer.push(GradientPair { grad, hess });
-        }
+            GradientPair { grad, hess }
+        });
         Ok(())
     }
 

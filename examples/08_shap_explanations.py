@@ -4,8 +4,8 @@ AlloyGBM ships a native TreeSHAP implementation that computes exact
 Shapley values in polynomial time.  Two entry points:
 
 - ``model.shap_values(X)`` — per-row, per-feature attributions
-  satisfying ``sum(values) + expected_value == predict(x)`` (exact for
-  ``leaf_model="constant"``; best-effort for ``leaf_model="linear"``).
+  satisfying ``sum(values) + expected_value == predict(x)`` within a small
+  floating-point tolerance, for constant and linear leaves alike.
 - ``model.feature_importances(X)`` — global SHAP-based importance,
   aggregating per-row attributions across the dataset.
 """
@@ -59,11 +59,9 @@ def main() -> None:
             f"diff={abs(float(p) - reconstructed):.2e}"
         )
 
-    # Global importance — sorted descending so the top features
-    # surface first.  Note: the SHAP additivity check has a tight
-    # absolute tolerance (1e-5) that can be exceeded by f32 round-off
-    # on large samples (see docs/limitations.md), so we keep the
-    # explain set to a representative 300-row subsample.
+    # Global importance (mean |SHAP|) on a 200-row subsample to keep the
+    # example fast; feature_importances already returns pairs sorted
+    # largest first.
     importance = model.feature_importances(X_test[:200])
     importance_sorted = sorted(importance, key=lambda pair: pair[1], reverse=True)
 

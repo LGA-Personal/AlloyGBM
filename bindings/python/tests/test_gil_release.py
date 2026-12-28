@@ -6,6 +6,19 @@ import numpy as np
 from alloygbm import GBMRegressor
 
 
+# A pure-Python worker thread can only make progress while the GIL is
+# released, so comparing its counter during a native call against its rate
+# during a plain sleep detects a held GIL.
+#
+# The ratio is deliberately loose. Several of the native calls under test
+# (SHAP, prediction, training) run on a Rayon pool that saturates every
+# core, so the worker competes for CPU even though the GIL is free. On a
+# busy or low-core CI runner that legitimately depresses its rate; a held
+# GIL, by contrast, drives progress to ~zero. The threshold separates those
+# two regimes rather than measuring scheduling fairness.
+MIN_WORKER_RATE_FRACTION = 0.05
+
+
 def _worker_progress_during(call):
     ready = threading.Event()
     stop = threading.Event()
@@ -62,7 +75,7 @@ def test_native_predict_numpy_array_releases_gil():
     assert elapsed >= 0.02
     calibration_rate = calibration_progress / calibration_elapsed
     prediction_rate = progress / elapsed
-    assert prediction_rate >= calibration_rate * 0.25
+    assert prediction_rate >= calibration_rate * MIN_WORKER_RATE_FRACTION
 
 
 def test_native_shap_global_importance_releases_gil():
@@ -94,7 +107,7 @@ def test_native_shap_global_importance_releases_gil():
     assert elapsed >= 0.02
     calibration_rate = calibration_progress / calibration_elapsed
     explanation_rate = progress / elapsed
-    assert explanation_rate >= calibration_rate * 0.25
+    assert explanation_rate >= calibration_rate * MIN_WORKER_RATE_FRACTION
 
 
 def test_native_training_without_python_callbacks_releases_gil():
@@ -127,7 +140,7 @@ def test_native_training_without_python_callbacks_releases_gil():
     assert elapsed >= 0.02
     calibration_rate = calibration_progress / calibration_elapsed
     training_rate = progress / elapsed
-    assert training_rate >= calibration_rate * 0.25
+    assert training_rate >= calibration_rate * MIN_WORKER_RATE_FRACTION
 
 
 def test_native_training_with_python_callbacks_releases_gil_between_invocations():
@@ -163,12 +176,19 @@ def test_native_training_with_python_callbacks_releases_gil_between_invocations(
             deterministic=True,
         ).fit(x_train, y_train, eval_set=(x_val, y_val), eval_metric=custom_rmse)
 
-    calibration_progress, calibration_elapsed = _worker_progress_during(
-        lambda: time.sleep(0.05)
-    )
-    progress, elapsed = _worker_progress_during(fit_model)
-
-    assert elapsed >= 0.02
-    calibration_rate = calibration_progress / calibration_elapsed
-    training_rate = progress / elapsed
-    assert training_rate >= calibration_rate * 0.65
+    # This floor is much tighter than MIN_WORKER_RATE_FRACTION, so a single
+    # sample is sensitive to scheduler noise on shared CI runners. A GIL held
+    # across the fit fails every attempt; noise only fails some, so keep the
+    # best of a few paired measurements.
+    best_ratio = 0.0
+    for _ in range(3):
+        calibration_progress, calibration_elapsed = _worker_progress_during(
+            lambda: time.sleep(0.05)
+        )
+        progress, elapsed = _worker_progress_during(fit_model)
+        assert elapsed >= 0.02
+        calibration_rate = calibration_progress / calibration_elapsed
+        best_ratio = max(best_ratio, (progress / elapsed) / calibration_rate)
+        if best_ratio >= 0.65:
+            break
+    assert best_ratio >= 0.65

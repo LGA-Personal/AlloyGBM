@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use crate::error::CoreResult;
 use crate::validate_binned_matrix;
 use crate::{CoreError, FeatureBundleMap};
@@ -10,6 +12,14 @@ pub const MISSING_BIN_U16: u16 = 65535;
 pub enum BinStorage {
     U8(Vec<u8>),
     U16(Vec<u16>),
+}
+
+/// A borrowed column of bins in its storage width; see
+/// [`BinnedMatrix::col_bins`].
+#[derive(Debug, Clone, Copy)]
+pub enum BinColumn<'a> {
+    U8(&'a [u8]),
+    U16(&'a [u16]),
 }
 
 impl BinStorage {
@@ -69,6 +79,42 @@ pub enum BinnedLayout {
     Dual,
 }
 
+/// A value derived lazily from the bins alone, such as the
+/// [`CompactHistogramLayout`].
+///
+/// It is a cache, not part of the matrix's value: two matrices with the same
+/// bins compare equal whether or not either has computed it yet.
+#[derive(Debug, Clone)]
+pub(crate) struct LazyCache<T>(OnceLock<T>);
+
+impl<T> Default for LazyCache<T> {
+    fn default() -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl<T> PartialEq for LazyCache<T> {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<T> Eq for LazyCache<T> {}
+
+pub(crate) type CompactLayoutCache = LazyCache<Option<CompactHistogramLayout>>;
+
+/// Per-feature dominant bins and the rows outside them; see
+/// [`BinnedMatrix::dominant_bins`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SparseColumns {
+    dominant: Vec<Option<u16>>,
+    other_rows: Vec<Vec<u32>>,
+}
+
+/// A feature's bin holding at least this share of rows is its dominant bin;
+/// see [`BinnedMatrix::dominant_bins`].
+pub const DOMINANT_BIN_MIN_SHARE: f64 = 0.8;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinnedMatrix {
     pub row_count: usize,
@@ -85,6 +131,27 @@ pub struct BinnedMatrix {
     pub(crate) bins_adaptive: BinStorage,
     /// Required column-major adaptive storage used by histogram construction.
     pub(crate) bins_col_adaptive: BinStorage,
+    /// Lazily computed compact histogram layout; see
+    /// [`BinnedMatrix::compact_histogram_layout`]. Cleared by every mutation.
+    pub(crate) compact_layout: CompactLayoutCache,
+    /// Lazily computed per-feature dominant bins and the rows outside them;
+    /// see [`BinnedMatrix::dominant_bins`]. Cleared by every mutation.
+    pub(crate) sparse_columns: LazyCache<SparseColumns>,
+}
+
+/// Per-feature histogram sizes for the compact histogram layout.
+///
+/// Feature `f` stores `data_bins[f]` data bins (bins `0..data_bins[f]`, the
+/// highest bin any row uses plus one) followed by one missing bin, instead of
+/// the matrix-wide bin count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactHistogramLayout {
+    /// Data bins per feature: the largest non-missing bin present, plus one.
+    pub data_bins: Vec<u16>,
+    /// The scan limit a uniform histogram of this matrix would use,
+    /// `min(max_bin + 1, missing_bin)`; split scans keep their last-threshold
+    /// rule relative to it.
+    pub edge_limit: usize,
 }
 
 impl BinnedMatrix {
@@ -120,6 +187,8 @@ impl BinnedMatrix {
             feature_bundle_map: None,
             bins_adaptive,
             bins_col_adaptive: BinStorage::U8(bins_col),
+            compact_layout: CompactLayoutCache::default(),
+            sparse_columns: LazyCache::default(),
         };
         validate_binned_matrix(&matrix)?;
         Ok(matrix)
@@ -142,6 +211,8 @@ impl BinnedMatrix {
             feature_bundle_map: None,
             bins_adaptive: BinStorage::U8(Vec::new()),
             bins_col_adaptive: BinStorage::U8(bins_col),
+            compact_layout: CompactLayoutCache::default(),
+            sparse_columns: LazyCache::default(),
         };
         validate_binned_matrix(&matrix)?;
         Ok(matrix)
@@ -189,6 +260,8 @@ impl BinnedMatrix {
             feature_bundle_map: None,
             bins_adaptive,
             bins_col_adaptive: BinStorage::U16(bins_col_u16),
+            compact_layout: CompactLayoutCache::default(),
+            sparse_columns: LazyCache::default(),
         };
         validate_binned_matrix(&matrix)?;
         Ok(matrix)
@@ -212,6 +285,8 @@ impl BinnedMatrix {
             feature_bundle_map: None,
             bins_adaptive: BinStorage::U16(Vec::new()),
             bins_col_adaptive: BinStorage::U16(bins_col_u16),
+            compact_layout: CompactLayoutCache::default(),
+            sparse_columns: LazyCache::default(),
         };
         validate_binned_matrix(&matrix)?;
         Ok(matrix)
@@ -273,6 +348,23 @@ impl BinnedMatrix {
             .map_or(self.nan_bin_index, FeatureBundleMap::logical_missing_bin)
     }
 
+    /// One feature's column-major bins as a typed slice, for kernels that
+    /// read a whole column and should not re-dispatch on the storage width
+    /// per row. `None` when the matrix has no column-major copy or stores
+    /// bundled features (whose bins need decoding).
+    #[inline]
+    pub fn col_bins(&self, feature: usize) -> Option<BinColumn<'_>> {
+        if self.feature_bundle_map.is_some() || !self.has_col_major() {
+            return None;
+        }
+        let start = feature * self.row_count;
+        let end = start + self.row_count;
+        match &self.bins_col_adaptive {
+            BinStorage::U8(bins) => bins.get(start..end).map(BinColumn::U8),
+            BinStorage::U16(bins) => bins.get(start..end).map(BinColumn::U16),
+        }
+    }
+
     /// Whether column-major adaptive storage is available (non-empty).
     #[inline]
     pub fn has_col_major(&self) -> bool {
@@ -313,9 +405,152 @@ impl BinnedMatrix {
             self.bins_adaptive.set(row_idx, value);
         }
         self.bins_col_adaptive.set(col_idx, value);
+        self.compact_layout = CompactLayoutCache::default();
+        self.sparse_columns = LazyCache::default();
         if value != self.nan_bin_index {
             self.storage_max_bin = self.storage_max_bin.max(value);
         }
+    }
+
+    /// Set `max_bin`, clearing what was derived from the old value. Use this
+    /// rather than assigning the field once a matrix may have been used.
+    pub fn set_max_bin(&mut self, max_bin: u16) {
+        self.max_bin = max_bin;
+        self.compact_layout = CompactLayoutCache::default();
+    }
+
+    /// The compact histogram layout for this matrix, or `None` when histograms
+    /// should keep the uniform layout: bundled features (their bins are
+    /// decoded per row), no column-major copy, no feature narrower than the
+    /// uniform width, or a data bin at or past the missing bin.
+    ///
+    /// Computed once (one pass over the column-major bins) and cached.
+    pub fn compact_histogram_layout(&self) -> Option<&CompactHistogramLayout> {
+        self.compact_layout
+            .0
+            .get_or_init(|| self.compute_compact_histogram_layout())
+            .as_ref()
+    }
+
+    fn compute_compact_histogram_layout(&self) -> Option<CompactHistogramLayout> {
+        if self.feature_bundle_map.is_some() || !self.has_col_major() || self.row_count == 0 {
+            return None;
+        }
+        let missing = usize::from(self.nan_bin_index);
+        let uniform_bins = usize::from(self.max_bin) + 1;
+        // The uniform scan stops at the missing bin or the histogram's end,
+        // whichever comes first. When the missing bin lies past the uniform
+        // histogram (the usual case: `max_bin` 254 with missing bin 255), no
+        // row can be missing, so the compact missing slot stays empty and its
+        // zero statistics match the uniform layout's "not covered" missing
+        // stats.
+        let edge_limit = missing.min(uniform_bins);
+        let mut data_bins = Vec::with_capacity(self.feature_count);
+        for feature in 0..self.feature_count {
+            let start = feature * self.row_count;
+            let end = start + self.row_count;
+            let max_data_bin = match &self.bins_col_adaptive {
+                BinStorage::U8(bins) => bins[start..end]
+                    .iter()
+                    .map(|&bin| usize::from(bin))
+                    .filter(|&bin| bin != missing)
+                    .max(),
+                BinStorage::U16(bins) => bins[start..end]
+                    .iter()
+                    .map(|&bin| usize::from(bin))
+                    .filter(|&bin| bin != missing)
+                    .max(),
+            };
+            let used = max_data_bin.map_or(0, |bin| bin + 1);
+            if used > edge_limit {
+                return None;
+            }
+            data_bins.push(used as u16);
+        }
+        // Compact pays off only when some feature is narrower than the
+        // uniform width; otherwise both layouts are the same size.
+        if data_bins
+            .iter()
+            .all(|&used| usize::from(used) + 1 >= uniform_bins)
+        {
+            return None;
+        }
+        Some(CompactHistogramLayout {
+            data_bins,
+            edge_limit,
+        })
+    }
+
+    /// Per feature, the bin that at least [`DOMINANT_BIN_MIN_SHARE`] of rows
+    /// fall in (most often the bin of zero in sparse data), or `None`. Empty
+    /// when the matrix has bundled features or no column-major copy.
+    ///
+    /// Histogram kernels skip a dominant bin's rows and fill the bin in from
+    /// the node totals instead.
+    ///
+    /// Computed once (one pass over the column-major bins) and cached.
+    pub fn dominant_bins(&self) -> &[Option<u16>] {
+        &self.sparse_columns().dominant
+    }
+
+    /// The rows, ascending, whose bin is not `feature`'s dominant bin. Empty
+    /// for a feature without one.
+    pub fn non_dominant_rows(&self, feature: usize) -> &[u32] {
+        self.sparse_columns()
+            .other_rows
+            .get(feature)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn sparse_columns(&self) -> &SparseColumns {
+        self.sparse_columns
+            .0
+            .get_or_init(|| self.compute_sparse_columns())
+    }
+
+    fn compute_sparse_columns(&self) -> SparseColumns {
+        if self.feature_bundle_map.is_some() || !self.has_col_major() || self.row_count == 0 {
+            return SparseColumns::default();
+        }
+        let min_rows = ((self.row_count as f64 * DOMINANT_BIN_MIN_SHARE).ceil() as usize).max(1);
+        let mut counts = Vec::new();
+        let mut columns = SparseColumns::default();
+        for feature in 0..self.feature_count {
+            let start = feature * self.row_count;
+            let end = start + self.row_count;
+            counts.clear();
+            match &self.bins_col_adaptive {
+                BinStorage::U8(bins) => {
+                    counts.resize(256, 0_usize);
+                    for &bin in &bins[start..end] {
+                        counts[usize::from(bin)] += 1;
+                    }
+                }
+                BinStorage::U16(bins) => {
+                    for &bin in &bins[start..end] {
+                        let bin = usize::from(bin);
+                        if bin >= counts.len() {
+                            counts.resize(bin + 1, 0);
+                        }
+                        counts[bin] += 1;
+                    }
+                }
+            }
+            let dominant = counts
+                .iter()
+                .position(|&count| count >= min_rows)
+                .map(|bin| bin as u16);
+            let other_rows = match dominant {
+                Some(dominant) => (0..self.row_count)
+                    .filter(|&row| self.bins_col_adaptive.get(start + row) != dominant)
+                    .map(|row| row as u32)
+                    .collect(),
+                None => Vec::new(),
+            };
+            columns.dominant.push(dominant);
+            columns.other_rows.push(other_rows);
+        }
+        columns
     }
 
     pub fn effective_feature_count(&self) -> usize {
@@ -413,6 +648,8 @@ impl BinnedMatrix {
                 BinStorage::U16(Vec::new())
             },
             bins_col_adaptive,
+            compact_layout: CompactLayoutCache::default(),
+            sparse_columns: LazyCache::default(),
         };
         validate_binned_matrix(&bundled)?;
         Ok(bundled)

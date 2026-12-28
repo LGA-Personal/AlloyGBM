@@ -1,23 +1,17 @@
 # AlloyGBM Docs
 
-This documentation is split into two layers:
+This directory holds two kinds of material:
 
-- user-facing package documentation in `docs/user/`
-- internal project documentation in the rest of `docs/`
-- a Read the Docs style Sphinx site source tree in `docs/site/`
+- **Published documentation:** the user guide in `docs/user/`, plus
+  `index.md`, `api.rst`, `architecture.md`, `limitations.md` and
+  `changelog.md`. Sphinx (`docs/conf.py`) builds these into the site on
+  Read the Docs; everything else here is excluded from the site.
+- **Internal project material:** plans, reviews, benchmark write-ups and the
+  archive.
 
 ## User Docs
 
-Start here if you want to install or use AlloyGBM:
-
-1. `docs/user/installation.md`
-2. `docs/user/quickstart.md`
-3. `docs/user/gbmregressor.md`
-4. `docs/user/gbmclassifier.md`
-5. `docs/user/gbmranker.md`
-6. `docs/user/validation.md`
-7. `docs/user/explanations.md`
-8. `docs/user/benchmarks.md`
+Start with [docs/user/README.md](user/README.md).
 
 ## Internal Docs
 
@@ -32,11 +26,16 @@ and repository evolution:
   - Research notes, inspiration, and candidate follow-ups.
 - `reference/`
   - Stable pointers into the codebase and developer-facing entry points.
+  - Includes `release_checklist.md`, the operating manual for cutting a release.
+- `reviews/`
+  - Periodic deep-dive code reviews (design, efficiency, correctness) and the
+    matching `*-resolutions.md` follow-ups recording how findings were closed.
+    See `reviews/README.md` for the naming and metadata conventions.
 - `archive/`
   - Legacy material from the previous planning/documentation system.
   - Includes `v0.1_plans/` with pre-v0.2.0 limitation analysis and implementation plans.
 - `limitations.md`
-  - Current limitations, the resolved-since-v0.1 list, and v0.7.x follow-ups.
+  - Current limitations (published on the site).
 
 If you are trying to understand the project as a maintainer, start here:
 
@@ -47,8 +46,11 @@ If you are trying to understand the project as a maintainer, start here:
 If you are working on the hosted documentation site itself, start here:
 
 1. `.readthedocs.yaml`
-2. `docs/site/source/index.rst`
-3. `docs/site/source/conf.py`
+2. `docs/conf.py` (which pages are published, extensions)
+3. `docs/index.md` (landing page and table of contents)
+
+Build it with `sphinx-build -W -b html docs docs/_build/html` after
+`pip install -r docs/requirements.txt`.
 
 If you are cutting a release, follow:
 

@@ -54,40 +54,101 @@ pub(crate) struct RoundRowSelection {
     pub(crate) excluded: Vec<u32>,
 }
 
+fn round_seed_for(seed_base: u64, round_index: u64) -> u64 {
+    mixed_hash(seed_base ^ round_index.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// Rank key for one index: rows are ordered by a hash of (round seed, index),
+/// so which rows are sampled depends only on the seed and the round -- never
+/// on the thread count or on iteration order.
+///
+/// Indices are unique, so the (hash, index) pair is a strict total order and
+/// the cut between kept and dropped rows is never ambiguous.
+#[inline]
+fn selection_key(round_seed: u64, index: usize) -> (u64, u32) {
+    let index_seed = (index as u64).wrapping_mul(0xD6E8_FD50_89A4_7A4D);
+    (mixed_hash(round_seed ^ index_seed), index as u32)
+}
+
+/// Split `0..total_count` into a kept sample of `keep_count` and its
+/// complement, both in ascending index order.
+///
+/// The rank order is found with `select_nth_unstable` (O(n)) purely to locate
+/// the pivot key; the two output lists then come from a single ascending scan.
+/// The obvious alternative -- collect both halves out of the partitioned
+/// buffer and sort each -- costs an O(n log n) sort of the whole index space
+/// every round to recover an order the scan produces for free. Rehashing each
+/// index in the scan is far cheaper than that sort.
 fn sampled_index_partition(
     total_count: usize,
     subsample: f32,
     seed_base: u64,
     round_index: u64,
-) -> (Vec<usize>, Vec<usize>) {
+) -> (Vec<u32>, Vec<u32>) {
     if total_count == 0 {
         return (Vec::new(), Vec::new());
     }
     let keep_count = sampled_count(total_count, subsample);
     if keep_count >= total_count {
-        return ((0..total_count).collect(), Vec::new());
+        return ((0..total_count as u32).collect(), Vec::new());
     }
-    let round_seed = mixed_hash(seed_base ^ round_index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let mut scored = (0..total_count)
-        .map(|index| {
-            let index_seed = (index as u64).wrapping_mul(0xD6E8_FD50_89A4_7A4D);
-            (index, mixed_hash(round_seed ^ index_seed))
-        })
-        .collect::<Vec<_>>();
-    scored.select_nth_unstable_by(keep_count, |lhs, rhs| {
-        lhs.1.cmp(&rhs.1).then_with(|| lhs.0.cmp(&rhs.0))
-    });
-    let mut selected = scored[..keep_count]
-        .iter()
-        .map(|(index, _)| *index)
-        .collect::<Vec<_>>();
-    let mut excluded = scored[keep_count..]
-        .iter()
-        .map(|(index, _)| *index)
-        .collect::<Vec<_>>();
-    selected.sort_unstable();
-    excluded.sort_unstable();
+    let round_seed = round_seed_for(seed_base, round_index);
+    let hashes: Vec<u64> = (0..total_count)
+        .map(|index| selection_key(round_seed, index).0)
+        .collect();
+    let pivot = selection_pivot(&hashes, keep_count);
+
+    // Branch-free split: each index is written to both lists and only the
+    // matching list's length advances (the sample is close to a coin flip
+    // per row, so a branch here mispredicts often). Both lists come out in
+    // ascending index order.
+    let mut selected = vec![0_u32; keep_count + 1];
+    let mut excluded = vec![0_u32; total_count - keep_count + 1];
+    let mut selected_len = 0;
+    let mut excluded_len = 0;
+    for (index, &hash) in hashes.iter().enumerate() {
+        let keep = (hash, index as u32) < pivot;
+        selected[selected_len] = index as u32;
+        excluded[excluded_len] = index as u32;
+        selected_len += usize::from(keep);
+        excluded_len += usize::from(!keep);
+    }
+    selected.truncate(selected_len);
+    excluded.truncate(excluded_len);
     (selected, excluded)
+}
+
+/// The `keep_count`-th smallest `(hash, index)` key (0-based), i.e. the key
+/// `select_nth_unstable(keep_count)` would place at `keep_count`.
+///
+/// Keys are bucketed by their top hash bits; only the bucket holding that
+/// rank is materialized and selected within. Keys are unique, so the
+/// result is exactly the pivot a full selection finds, at the cost of two
+/// linear passes over the hashes instead of a selection over every key.
+fn selection_pivot(hashes: &[u64], keep_count: usize) -> (u64, u32) {
+    const BUCKET_BITS: u32 = 12;
+    let shift = u64::BITS - BUCKET_BITS;
+    let mut bucket_counts = vec![0_usize; 1 << BUCKET_BITS];
+    for &hash in hashes {
+        bucket_counts[(hash >> shift) as usize] += 1;
+    }
+    let mut rank = keep_count;
+    let mut target_bucket = 0;
+    for (bucket, &count) in bucket_counts.iter().enumerate() {
+        if rank < count {
+            target_bucket = bucket as u64;
+            break;
+        }
+        rank -= count;
+    }
+    let mut bucket_keys: Vec<(u64, u32)> = hashes
+        .iter()
+        .enumerate()
+        .filter(|&(_, &hash)| hash >> shift == target_bucket)
+        .map(|(index, &hash)| (hash, index as u32))
+        .collect();
+    bucket_keys.select_nth_unstable(rank);
+    bucket_keys[rank]
 }
 
 pub(crate) fn sampled_indices(
@@ -96,7 +157,11 @@ pub(crate) fn sampled_indices(
     seed_base: u64,
     round_index: u64,
 ) -> Vec<usize> {
-    sampled_index_partition(total_count, subsample, seed_base, round_index).0
+    sampled_index_partition(total_count, subsample, seed_base, round_index)
+        .0
+        .into_iter()
+        .map(|index| index as usize)
+        .collect()
 }
 
 #[allow(dead_code)]
@@ -133,6 +198,10 @@ pub(crate) fn sampled_row_indices(
 ///   is applied separately in the iteration loop
 ///   (`fit_iterations_with_optional_validation_summary`) before
 ///   gradient computation.  See `crates/engine/src/dart.rs`.
+/// * `BoostingMode::Mvs` — Minimal Variance Sampling (Ibragimov & Gusev,
+///   NeurIPS 2019).  Importance-samples rows using `row_subsample` and
+///   a deterministic log-spaced histogram threshold solver, reweighting
+///   selected gradients/hessians in place by `1 / p`.
 ///
 /// Returns the sorted selected and excluded row partitions for this round.
 pub(crate) fn select_row_indices_for_round(
@@ -144,6 +213,11 @@ pub(crate) fn select_row_indices_for_round(
     gradients: &mut [GradientPair],
 ) -> RoundRowSelection {
     match boosting_mode {
+        BoostingMode::Mvs { reg } => {
+            debug_assert_eq!(gradients.len(), row_count);
+            let mut planes = [gradients];
+            mvs_partition_and_reweight(&mut planes, row_subsample, reg, seed_base, round_index)
+        }
         BoostingMode::Goss {
             top_rate,
             other_rate,
@@ -172,30 +246,26 @@ pub(crate) fn select_row_indices_for_round(
             }
         }
         BoostingMode::Standard | BoostingMode::Dart { .. } => {
+            // Every row usually has a positive hessian, and then the sample is
+            // just a partition of `0..row_count`. Test that with a
+            // short-circuiting scan rather than building the index list first:
+            // materializing it costs a row_count-sized allocation every round
+            // and is thrown away immediately in the common case.
+            if gradients.iter().all(|pair| pair.hess > 0.0) {
+                let (selected, excluded) =
+                    sampled_index_partition(row_count, row_subsample, seed_base, round_index);
+                return RoundRowSelection { selected, excluded };
+            }
             let active = gradients
                 .iter()
                 .enumerate()
                 .filter_map(|(index, pair)| (pair.hess > 0.0).then_some(index))
                 .collect::<Vec<_>>();
-            if active.len() == row_count {
-                let (selected, excluded) =
-                    sampled_index_partition(row_count, row_subsample, seed_base, round_index);
-                return RoundRowSelection {
-                    selected: selected
-                        .into_iter()
-                        .map(|row_index| row_index as u32)
-                        .collect(),
-                    excluded: excluded
-                        .into_iter()
-                        .map(|row_index| row_index as u32)
-                        .collect(),
-                };
-            }
             let (selected_positions, _) =
                 sampled_index_partition(active.len(), row_subsample, seed_base, round_index);
             let selected = selected_positions
                 .into_iter()
-                .map(|position| active[position])
+                .map(|position| active[position as usize])
                 .collect::<Vec<_>>();
             let mut selected_mask = vec![false; row_count];
             for &row_index in &selected {
@@ -240,6 +310,23 @@ pub(crate) fn select_row_indices_for_round_multiclass(
     class_gradient_buffers: &mut [Vec<GradientPair>],
 ) -> RoundRowSelection {
     match boosting_mode {
+        BoostingMode::Mvs { reg } => {
+            assert!(
+                !class_gradient_buffers.is_empty(),
+                "multiclass MVS requires at least one class gradient buffer"
+            );
+            debug_assert!(
+                class_gradient_buffers
+                    .iter()
+                    .all(|buf| buf.len() == row_count),
+                "every class gradient buffer must have length row_count"
+            );
+            let mut refs: Vec<&mut [GradientPair]> = class_gradient_buffers
+                .iter_mut()
+                .map(Vec::as_mut_slice)
+                .collect();
+            mvs_partition_and_reweight(&mut refs, row_subsample, reg, seed_base, round_index)
+        }
         BoostingMode::Goss {
             top_rate,
             other_rate,
@@ -287,6 +374,20 @@ pub(crate) fn select_row_indices_for_round_multiclass(
             }
         }
         BoostingMode::Standard | BoostingMode::Dart { .. } => {
+            // As in the single-output path: test for a fully active row set
+            // with a short-circuiting scan instead of building the index list
+            // and comparing its length, which allocates row_count entries per
+            // round only to discard them in the common case.
+            let all_active = (0..row_count).all(|index| {
+                class_gradient_buffers
+                    .iter()
+                    .any(|gradients| gradients[index].hess > 0.0)
+            });
+            if all_active {
+                let (selected, excluded) =
+                    sampled_index_partition(row_count, row_subsample, seed_base, round_index);
+                return RoundRowSelection { selected, excluded };
+            }
             let active = (0..row_count)
                 .filter(|&index| {
                     class_gradient_buffers
@@ -294,25 +395,11 @@ pub(crate) fn select_row_indices_for_round_multiclass(
                         .any(|gradients| gradients[index].hess > 0.0)
                 })
                 .collect::<Vec<_>>();
-            if active.len() == row_count {
-                let (selected, excluded) =
-                    sampled_index_partition(row_count, row_subsample, seed_base, round_index);
-                return RoundRowSelection {
-                    selected: selected
-                        .into_iter()
-                        .map(|row_index| row_index as u32)
-                        .collect(),
-                    excluded: excluded
-                        .into_iter()
-                        .map(|row_index| row_index as u32)
-                        .collect(),
-                };
-            }
             let (selected_positions, _) =
                 sampled_index_partition(active.len(), row_subsample, seed_base, round_index);
             let selected = selected_positions
                 .into_iter()
-                .map(|position| active[position])
+                .map(|position| active[position as usize])
                 .collect::<Vec<_>>();
             let mut selected_mask = vec![false; row_count];
             for &row_index in &selected {
@@ -476,4 +563,269 @@ pub(crate) fn goss_sample_indices(
         round_index,
     );
     (selection.top, selection.other, selection.amplification)
+}
+
+const MVS_HIST_BINS: usize = 1024;
+const MVS_PROB_FLOOR_RATIO: f64 = 1e-4;
+
+/// Deterministic Minimal Variance Sampling (Ibragimov & Gusev, NeurIPS 2019).
+///
+/// Assigns each row an importance weight `w_i = sqrt(sum_k (g_{i,k}^2 + lambda * h_{i,k}^2))`,
+/// solves the sampling threshold `mu` via a deterministic 1024-bin log-spaced
+/// histogram and 60-iteration bisection so `E[|selected|] ~= row_subsample * n`,
+/// draws each row independently using a stateless `mixed_hash` Bernoulli sample,
+/// and rescales selected gradients and hessians in place by `1 / p` in `f64`
+/// for unbiasedness. All passes are strictly sequential for thread-count
+/// determinism.
+pub(crate) fn mvs_partition_and_reweight(
+    planes: &mut [&mut [GradientPair]],
+    row_subsample: f32,
+    reg: Option<f32>,
+    seed_base: u64,
+    round_index: u64,
+) -> RoundRowSelection {
+    assert!(
+        !planes.is_empty(),
+        "MVS requires at least one gradient plane"
+    );
+    let n = planes[0].len();
+    debug_assert!(
+        planes.iter().all(|plane| plane.len() == n),
+        "every gradient plane must share length n"
+    );
+    if n == 0 {
+        return RoundRowSelection {
+            selected: Vec::new(),
+            excluded: Vec::new(),
+        };
+    }
+
+    if row_subsample >= 1.0 {
+        let all_active = (0..n).all(|i| planes.iter().any(|plane| plane[i].hess > 0.0));
+        if all_active {
+            return RoundRowSelection {
+                selected: (0..n as u32).collect(),
+                excluded: Vec::new(),
+            };
+        }
+        let mut selected = Vec::with_capacity(n);
+        let mut excluded = Vec::new();
+        for i in 0..n {
+            if planes.iter().any(|plane| plane[i].hess > 0.0) {
+                selected.push(i as u32);
+            } else {
+                excluded.push(i as u32);
+            }
+        }
+        return RoundRowSelection { selected, excluded };
+    }
+
+    if row_subsample <= 0.0 || !row_subsample.is_finite() {
+        return RoundRowSelection {
+            selected: (0..n as u32).collect(),
+            excluded: Vec::new(),
+        };
+    }
+
+    let f = f64::from(row_subsample);
+    let p_floor = MVS_PROB_FLOOR_RATIO * f;
+
+    // Sequential pass 1: global gradient/hessian squared sums for adaptive lambda.
+    let mut sum_g2 = 0.0_f64;
+    let mut sum_h2 = 0.0_f64;
+    for plane in planes.iter() {
+        for pair in plane.iter() {
+            let g = f64::from(pair.grad);
+            let h = f64::from(pair.hess);
+            sum_g2 += g * g;
+            sum_h2 += h * h;
+        }
+    }
+    if !sum_g2.is_finite() || !sum_h2.is_finite() {
+        return RoundRowSelection {
+            selected: (0..n as u32).collect(),
+            excluded: Vec::new(),
+        };
+    }
+
+    let lambda = match reg {
+        Some(r) => f64::from(r),
+        None => (sum_g2 / sum_h2.max(1e-12)).max(1e-6),
+    };
+
+    // Sequential pass 2: per-row importance weights.
+    let mut weights = vec![0.0_f64; n];
+    let mut w_min_pos = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for (i, w_slot) in weights.iter_mut().enumerate() {
+        let mut sq = 0.0_f64;
+        for plane in planes.iter() {
+            let g = f64::from(plane[i].grad);
+            let h = f64::from(plane[i].hess);
+            sq += g * g + lambda * h * h;
+        }
+        let w = sq.sqrt();
+        *w_slot = w;
+        if w > 0.0 && w < w_min_pos {
+            w_min_pos = w;
+        }
+        if w > w_max {
+            w_max = w;
+        }
+    }
+
+    let mu = if w_max > 1e-30 && w_max.is_finite() {
+        let lo_floor = w_min_pos.max(w_max * 1e-15);
+        let log_min = lo_floor.ln();
+        let raw_log_max = (w_max * (1.0 + 1e-12)).ln();
+        let log_max = if raw_log_max > log_min + 1e-12 {
+            raw_log_max
+        } else {
+            log_min + 1e-12
+        };
+        let inv_log_w = (MVS_HIST_BINS - 1) as f64 / (log_max - log_min);
+        let exp_log_min = log_min.exp();
+
+        let mut hist_cnt = [0_u64; MVS_HIST_BINS + 1];
+        let mut hist_sum = [0.0_f64; MVS_HIST_BINS + 1];
+        for &w in &weights {
+            let b = if w <= exp_log_min {
+                0
+            } else {
+                (1 + ((w.ln() - log_min) * inv_log_w) as isize).clamp(1, MVS_HIST_BINS as isize)
+                    as usize
+            };
+            hist_cnt[b] += 1;
+            hist_sum[b] += w;
+        }
+
+        let log_step = (log_max - log_min) / (MVS_HIST_BINS - 1) as f64;
+        let mut bin_w_rep = [0.0_f64; MVS_HIST_BINS + 1];
+        for (b, rep) in bin_w_rep.iter_mut().enumerate() {
+            *rep = if hist_cnt[b] > 0 {
+                hist_sum[b] / hist_cnt[b] as f64
+            } else if b == 0 {
+                0.0
+            } else {
+                (log_min + (b as f64 - 0.5) * log_step).exp()
+            };
+        }
+
+        let target = f * n as f64;
+        let eval_expected = |cand_mu: f64| -> f64 {
+            let mut total = 0.0_f64;
+            for b in 0..=MVS_HIST_BINS {
+                if hist_cnt[b] > 0 {
+                    total += hist_cnt[b] as f64 * (bin_w_rep[b] / cand_mu).clamp(p_floor, 1.0);
+                }
+            }
+            total
+        };
+
+        let lo = (w_min_pos * 0.5).clamp(f64::MIN_POSITIVE, 1e-30_f64);
+        let mut hi = w_max / (f - p_floor).max(1e-12);
+        if !hi.is_finite() {
+            hi = f64::MAX * 0.5;
+        }
+        while eval_expected(hi) > target && hi < 1e200 {
+            let next_hi = hi * 2.0;
+            if !next_hi.is_finite() {
+                break;
+            }
+            hi = next_hi;
+        }
+        let mut log_lo = lo.ln();
+        let mut log_hi = hi.ln();
+        if eval_expected(log_lo.exp()) <= target {
+            Some(lo)
+        } else if eval_expected(log_hi.exp()) >= target {
+            Some(hi)
+        } else {
+            for _ in 0..64 {
+                let log_mid = 0.5 * (log_lo + log_hi);
+                let mid = log_mid.exp();
+                if eval_expected(mid) > target {
+                    log_lo = log_mid;
+                } else {
+                    log_hi = log_mid;
+                }
+            }
+            Some((0.5 * (log_lo + log_hi)).exp())
+        }
+    } else {
+        None
+    };
+
+    // Sequential pass 3: stateless Bernoulli draw + unbiased 1/p reweighting.
+    let round_seed = round_seed_for(seed_base, round_index) ^ 0x4D56_5331_9E37_79B9_u64;
+    let est_selected = ((f * n as f64).ceil() as usize).min(n);
+    let mut selected = Vec::with_capacity(est_selected);
+    let mut excluded = Vec::with_capacity(n.saturating_sub(est_selected));
+    for (i, &w) in weights.iter().enumerate() {
+        let h = mixed_hash(round_seed ^ (i as u64).wrapping_mul(0xD6E8_FD50_89A4_7A4D));
+        let u = ((h >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
+        let p = match mu {
+            Some(m) if m > 0.0 => (w / m).clamp(p_floor, 1.0),
+            Some(_) => 1.0,
+            None => f,
+        };
+        if u < p {
+            selected.push(i as u32);
+            if p < 1.0 {
+                let inv_p = 1.0 / p;
+                for plane in planes.iter_mut() {
+                    plane[i].grad = (f64::from(plane[i].grad) * inv_p) as f32;
+                    plane[i].hess = (f64::from(plane[i].hess) * inv_p) as f32;
+                }
+            }
+        } else {
+            excluded.push(i as u32);
+        }
+    }
+
+    if selected.is_empty() {
+        return RoundRowSelection {
+            selected: (0..n as u32).collect(),
+            excluded: Vec::new(),
+        };
+    }
+
+    RoundRowSelection { selected, excluded }
+}
+
+#[cfg(test)]
+mod pivot_tests {
+    use super::{round_seed_for, selection_key, selection_pivot};
+
+    #[test]
+    fn bucketed_pivot_matches_full_selection() {
+        for total_count in [1_usize, 2, 7, 100, 4_097, 40_000] {
+            for round in 0..3_u64 {
+                let round_seed = round_seed_for(17, round);
+                let hashes: Vec<u64> = (0..total_count)
+                    .map(|index| selection_key(round_seed, index).0)
+                    .collect();
+                let mut keys: Vec<(u64, u32)> = (0..total_count)
+                    .map(|index| selection_key(round_seed, index))
+                    .collect();
+                for keep_count in [0, total_count / 3, total_count.saturating_sub(1)] {
+                    keys.select_nth_unstable(keep_count);
+                    assert_eq!(selection_pivot(&hashes, keep_count), keys[keep_count]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bucketed_pivot_handles_one_crowded_bucket() {
+        // Every hash shares its top bits, so the whole input lands in one bucket.
+        let hashes: Vec<u64> = (0..500_u64).map(|value| (value * 7919) % 500).collect();
+        let mut keys: Vec<(u64, u32)> = hashes
+            .iter()
+            .enumerate()
+            .map(|(index, &hash)| (hash, index as u32))
+            .collect();
+        keys.select_nth_unstable(250);
+        assert_eq!(selection_pivot(&hashes, 250), keys[250]);
+    }
 }

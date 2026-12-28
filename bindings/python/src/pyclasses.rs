@@ -105,6 +105,8 @@ pub(crate) struct NativeResolvedTrainingPolicy {
     auto_split_l2_applied: bool,
     #[pyo3(get)]
     effective_split_l2: f32,
+    #[pyo3(get)]
+    split_noise_strength: f32,
 }
 
 impl From<&ResolvedTrainingPolicy> for NativeResolvedTrainingPolicy {
@@ -122,6 +124,7 @@ impl From<&ResolvedTrainingPolicy> for NativeResolvedTrainingPolicy {
             col_subsample: value.col_subsample,
             auto_split_l2_applied: value.auto_split_l2_applied,
             effective_split_l2: value.effective_split_l2,
+            split_noise_strength: value.split_noise_strength,
         }
     }
 }
@@ -195,6 +198,8 @@ pub(crate) struct NativeIterationDiagnostics {
     n_active_rows: usize,
     #[pyo3(get)]
     n_active_features: usize,
+    #[pyo3(get)]
+    grn_lambda: Option<f32>,
 }
 
 impl From<&IterationDiagnostics> for NativeIterationDiagnostics {
@@ -208,6 +213,7 @@ impl From<&IterationDiagnostics> for NativeIterationDiagnostics {
             neutralization_effectiveness: value.neutralization_effectiveness,
             n_active_rows: value.n_active_rows,
             n_active_features: value.n_active_features,
+            grn_lambda: value.grn_lambda,
         }
     }
 }
@@ -272,4 +278,13 @@ pub(crate) struct NativeTrainingResult {
     #[pyo3(get)]
     pub(crate) native_cat_mappings:
         std::collections::HashMap<usize, std::collections::HashMap<String, u32>>,
+    /// Per-feature category→bin mappings for target-encoded categorical
+    /// features. Prediction feeds the bin index (as a float) in place of the
+    /// category; the binning metadata maps it back to the same bin.
+    #[pyo3(get)]
+    pub(crate) target_encoding_bins:
+        std::collections::HashMap<usize, std::collections::HashMap<String, u32>>,
+    /// Per-feature bin for categories not seen in training.
+    #[pyo3(get)]
+    pub(crate) target_encoding_unknown_bins: std::collections::HashMap<usize, u32>,
 }

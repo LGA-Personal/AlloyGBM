@@ -144,6 +144,7 @@ class GBMRegressorContractTests(unittest.TestCase):
             ({"categorical_min_samples_leaf": 0}, "categorical_min_samples_leaf"),
             ({"continuous_binning_strategy": "invalid"}, "continuous_binning_strategy"),
             ({"continuous_binning_max_bins": 1}, "continuous_binning_max_bins"),
+            ({"continuous_binning_max_bins": 2}, "continuous_binning_max_bins"),
             ({"continuous_binning_max_bins": 65536}, "continuous_binning_max_bins"),
             ({"feature_bundling": "approximate"}, "feature_bundling"),
             ({"leaf_solver": "invalid"}, "leaf_solver"),
@@ -163,9 +164,10 @@ class GBMRegressorContractTests(unittest.TestCase):
     def test_get_params_and_set_params_roundtrip(self) -> None:
         model = GBMRegressor()
         params = model.get_params()
-        self.assertEqual(params["learning_rate"], 0.1)
-        self.assertEqual(params["max_depth"], 6)
-        self.assertEqual(params["n_estimators"], 6)
+        self.assertEqual(params["dart_max_drop"], 5)
+        self.assertEqual(params["learning_rate"], "auto")
+        self.assertEqual(params["max_depth"], "auto")
+        self.assertEqual(params["n_estimators"], "auto")
         self.assertEqual(params["row_subsample"], 1.0)
         self.assertEqual(params["col_subsample"], 1.0)
         self.assertIsNone(params["early_stopping_rounds"])
@@ -357,6 +359,7 @@ class GBMRegressorContractTests(unittest.TestCase):
                         "max_depth": 4,
                         "row_subsample": 0.75,
                         "col_subsample": 0.5,
+                        "colsample_bynode": 1.0,
                         "min_validation_improvement": 0.01,
                         "seed": 7,
                         "deterministic": False,
@@ -369,18 +372,22 @@ class GBMRegressorContractTests(unittest.TestCase):
                         "categorical_smoothing": 20.0,
                         "categorical_min_samples_leaf": 1,
                         "categorical_time_aware": False,
+                        "categorical_encoding_folds": 5,
                         "time_index": None,
                         "continuous_binning_strategy": "quantile",
                         "continuous_binning_max_bins": 256,
                         "quantile_sketch_max_rows": None,
+                        "tail_bin_fraction": 0.0,
                         "objective": "squared_error",
                         "leaf_model": "constant",
+                        "pl_split_candidates": 0,
                         "leaf_solver": "standard",
                         "dro_radius": 0.05,
                         "dro_metric": "wasserstein",
                         "neutralization": "none",
                         "factor_neutralization_lambda": 1e-6,
                         "factor_penalty": 0.0,
+                        "neutralization_per_era": False,
                         "factor_exposure_values": None,
                         "factor_exposure_row_count": None,
                         "factor_exposure_factor_count": None,
@@ -391,6 +398,8 @@ class GBMRegressorContractTests(unittest.TestCase):
                         "dart_max_drop": None,
                         "dart_normalize_type": None,
                         "dart_sample_type": None,
+                        "dart_skip_drop": None,
+                        "mvs_reg": None,
                         "tweedie_variance_power": None,
                         "poisson_max_delta_step": None,
                         "quantile_alpha": None,
@@ -404,7 +413,7 @@ class GBMRegressorContractTests(unittest.TestCase):
             )
 
     def test_fit_requires_eval_set_when_early_stopping_is_enabled(self) -> None:
-        model = GBMRegressor(early_stopping_rounds=3)
+        model = GBMRegressor(n_estimators=10, early_stopping_rounds=3)
         with self.assertRaisesRegex(ValueError, "early_stopping_rounds"):
             model.fit([[1.0], [2.0]], [1.0, 2.0])
 
@@ -765,7 +774,10 @@ class GBMRegressorContractTests(unittest.TestCase):
                 flat_values, row_count=4, feature_count=3, max_bins=4
             )
 
-        self.assertEqual(cuts, [[2.0, 3.0, 4.0], [5.0, 7.0], [10.0, 20.0, 30.0]])
+        # max_bins=4 reserves one slot for missing values, leaving 3 data bins
+        # delimited by at most 2 cuts. Greedy borders sit halfway between
+        # neighbouring values; feature 1 has only two distinct values.
+        self.assertEqual(cuts, [[2.5, 3.5], [6.0], [15.0, 25.0]])
 
     def test_native_dense_payload_reuses_contiguous_float32_array(self) -> None:
         values = np.arange(12, dtype=np.float32).reshape(4, 3)
@@ -1374,6 +1386,115 @@ class GBMRegressorContractTests(unittest.TestCase):
                 GBMRegressor.predict_from_artifact(b"artifact", [[1.0, 0.0]])
         finally:
             base_module._load_native_predictor_predict_batch = original_loader
+
+
+# -- colsample_bynode (per-node feature subsampling) -------------------------
+
+import pytest
+
+from alloygbm import GBMClassifier, GBMRanker
+
+
+def _wide_xy(seed=0, n=400, f=20):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, f))
+    y = X[:, 0] * 1.3 - X[:, 2] ** 2 + 0.5 * X[:, 5] + rng.normal(scale=0.3, size=n)
+    return X, y
+
+
+@pytest.mark.parametrize("est", [GBMRegressor, GBMClassifier, GBMRanker])
+def test_colsample_bynode_in_param_surface(est):
+    m = est(colsample_bynode=0.5)
+    assert m.colsample_bynode == 0.5
+    assert m.get_params()["colsample_bynode"] == 0.5
+    assert "colsample_bynode=0.5" in repr(m)
+    m.set_params(colsample_bynode=0.7)
+    assert m.get_params()["colsample_bynode"] == 0.7
+
+
+@pytest.mark.parametrize("val", [0.0, -0.1, 1.5])
+def test_colsample_bynode_rejects_out_of_range(val):
+    with pytest.raises(ValueError):
+        GBMRegressor(colsample_bynode=val).fit(*_wide_xy())
+
+
+def test_colsample_bynode_default_is_byte_identical():
+    X, y = _wide_xy()
+    a = GBMRegressor(n_estimators=40, max_depth=5, seed=3).fit(X, y).predict(X)
+    b = (
+        GBMRegressor(n_estimators=40, max_depth=5, seed=3, colsample_bynode=1.0)
+        .fit(X, y)
+        .predict(X)
+    )
+    np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_colsample_bynode_below_one_changes_and_stays_finite():
+    X, y = _wide_xy()
+    a = np.asarray(GBMRegressor(n_estimators=40, max_depth=5, seed=3).fit(X, y).predict(X))
+    b = np.asarray(
+        GBMRegressor(n_estimators=40, max_depth=5, seed=3, colsample_bynode=0.5)
+        .fit(X, y)
+        .predict(X)
+    )
+    assert not np.array_equal(a, b)
+    assert np.all(np.isfinite(b))
+
+
+def test_node_with_exactly_two_leaves_worth_of_rows_still_splits():
+    """A node holding exactly 2 * min_data_in_leaf rows must still split.
+
+    Split-finding is skipped for nodes that cannot yield two valid children,
+    which is a strict `rows < 2 * min_data_in_leaf` test. This pins the
+    boundary: at exactly twice the minimum a split into two minimum-sized
+    leaves is legal, and refusing it would silently under-grow every tree --
+    a change that costs accuracy while looking like a speedup.
+    """
+    min_rows = 25
+    rows = 2 * min_rows
+    # Two cleanly separated groups of exactly `min_rows` each, so the only
+    # useful split puts one group on each side and both children land exactly
+    # on the threshold.
+    X = np.array([[0.0]] * min_rows + [[1.0]] * min_rows, dtype=np.float64)
+    y = np.array([-1.0] * min_rows + [1.0] * min_rows, dtype=np.float64)
+
+    model = GBMRegressor(
+        n_estimators=1,
+        max_depth=4,
+        learning_rate=1.0,
+        min_data_in_leaf=min_rows,
+        training_policy="manual",
+        seed=0,
+    ).fit(X, y)
+
+    predictions = np.asarray(model.predict(X))
+    assert predictions[0] != predictions[-1], (
+        "the root holds exactly 2 * min_rows_per_leaf rows, so it must split; "
+        "identical predictions mean the tree was left as a single leaf"
+    )
+    assert predictions[0] < predictions[-1]
+
+
+def test_node_below_two_leaves_worth_of_rows_stays_a_leaf():
+    """One row short of the boundary, no legal split exists."""
+    min_rows = 25
+    X = np.array([[0.0]] * min_rows + [[1.0]] * (min_rows - 1), dtype=np.float64)
+    y = np.array([-1.0] * min_rows + [1.0] * (min_rows - 1), dtype=np.float64)
+
+    model = GBMRegressor(
+        n_estimators=1,
+        max_depth=4,
+        learning_rate=1.0,
+        min_data_in_leaf=min_rows,
+        training_policy="manual",
+        seed=0,
+    ).fit(X, y)
+
+    predictions = np.asarray(model.predict(X))
+    assert np.allclose(predictions, predictions[0]), (
+        "no split can leave both children at or above min_data_in_leaf, so "
+        "every row must receive the same prediction"
+    )
 
 
 if __name__ == "__main__":

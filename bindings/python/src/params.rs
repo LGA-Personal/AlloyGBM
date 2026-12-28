@@ -1,6 +1,7 @@
 use alloygbm_core::{
-    BoostingMode, DartNormalize, DartSampleType, DroConfig, DroMetric, FactorExposureMatrix,
-    FactorNeutralizationConfig, LeafModelKind, LeafSolverKind, LrSchedule, MorphConfig,
+    BoostingMode, DartNormalize, DartSampleType, DroConfig, DroMetric, EraSplitConfig,
+    EraSplitMode, FactorExposureMatrix, FactorNeutralizationConfig, LeafModelKind, LeafSolverKind,
+    LrSchedule, MorphConfig, MulticlassHessian, MulticlassSketch, MulticlassStrategy,
     NeutralizationKind, TrainParams, TreeGrowth,
 };
 use alloygbm_engine::{EngineError, TrainingPolicyMode};
@@ -24,6 +25,40 @@ pub(crate) fn parse_tree_growth(value: &str) -> Result<TreeGrowth, EngineError> 
         "leaf" => Ok(TreeGrowth::Leaf),
         other => Err(EngineError::InvalidConfig(format!(
             "tree_growth must be 'level' or 'leaf', received '{other}'"
+        ))),
+    }
+}
+
+pub(crate) fn parse_multiclass_hessian(value: &str) -> Result<MulticlassHessian, EngineError> {
+    match value {
+        "diagonal" => Ok(MulticlassHessian::Diagonal),
+        "full" => Ok(MulticlassHessian::Full),
+        "abs_residual" => Ok(MulticlassHessian::AbsResidual),
+        other => Err(EngineError::InvalidConfig(format!(
+            "multiclass_hessian must be 'diagonal', 'full' or 'abs_residual', received '{other}'"
+        ))),
+    }
+}
+
+pub(crate) fn parse_multiclass_sketch(value: &str) -> Result<MulticlassSketch, EngineError> {
+    match value {
+        "none" => Ok(MulticlassSketch::None),
+        "top_outputs" => Ok(MulticlassSketch::TopOutputs),
+        "random_sampling" => Ok(MulticlassSketch::RandomSampling),
+        "random_projection" => Ok(MulticlassSketch::RandomProjection),
+        other => Err(EngineError::InvalidConfig(format!(
+            "multiclass_sketch must be 'none', 'top_outputs', 'random_sampling' or \
+             'random_projection', received '{other}'"
+        ))),
+    }
+}
+
+pub(crate) fn parse_multiclass_strategy(value: &str) -> Result<MulticlassStrategy, EngineError> {
+    match value {
+        "per_class_trees" => Ok(MulticlassStrategy::PerClassTrees),
+        "vector_leaves" => Ok(MulticlassStrategy::VectorLeaves),
+        other => Err(EngineError::InvalidConfig(format!(
+            "multiclass_strategy must be 'per_class_trees' or 'vector_leaves', received '{other}'"
         ))),
     }
 }
@@ -120,10 +155,13 @@ pub(crate) fn build_train_params(
     leaf_solver: LeafSolverKind,
     dro_config: Option<DroConfig>,
     neutralization_config: Option<FactorNeutralizationConfig>,
+    neutralization_per_era: bool,
     boosting_mode: BoostingMode,
     tweedie_variance_power: f32,
     poisson_max_delta_step: f32,
     quantile_alpha: f32,
+    pl_split_candidates: usize,
+    colsample_bynode: f32,
 ) -> TrainParams {
     TrainParams {
         seed,
@@ -149,10 +187,30 @@ pub(crate) fn build_train_params(
         leaf_solver,
         dro_config,
         neutralization_config,
+        neutralization_per_era,
         boosting_mode,
         tweedie_variance_power,
         poisson_max_delta_step,
         quantile_alpha,
+        pl_split_candidates,
+        colsample_bynode,
+        // Joint-only opt-in flag (see `train_joint_multi_label_ranker_in_fit_pool`
+        // in `bindings/python/src/joint.rs`, which builds its own `TrainParams`
+        // literal and sets this field directly). Single-output training never
+        // reads it, so it's hardcoded off here rather than threading a dead
+        // kwarg through `GBMRegressor`/`GBMClassifier`/`GBMRanker`.
+        joint_dro_robust_split_gain: false,
+        early_stopping_relative_tolerance: 0.0,
+        split_noise_strength: None,
+        multiclass_strategy: alloygbm_core::MulticlassStrategy::PerClassTrees,
+        multiclass_hessian: alloygbm_core::MulticlassHessian::Diagonal,
+        glm_hessian: alloygbm_core::GlmHessian::Exact,
+        grn_strength: 0.0,
+        grn_form: alloygbm_core::GrnForm::PerLeaf,
+        quantized_grad_bits: None,
+        multiclass_sketch: alloygbm_core::MulticlassSketch::None,
+        multiclass_sketch_dim: 5,
+        era_split_config: None,
     }
 }
 
@@ -167,6 +225,8 @@ pub(crate) fn build_train_params(
 ///   `dart_normalize_type`, `dart_sample_type`.  Fully supported by
 ///   the single-output trainer as of v0.9.0; multiclass softmax + DART
 ///   and DART + warm-start are still rejected (v0.10.x follow-ups).
+/// * `"mvs"` — Minimal Variance Sampling using `row_subsample` and
+///   optional `mvs_reg` (adaptive per-round estimate when `None`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_boosting_mode(
     boosting_mode: &str,
@@ -176,6 +236,8 @@ pub(crate) fn parse_boosting_mode(
     dart_max_drop: Option<usize>,
     dart_normalize_type: Option<&str>,
     dart_sample_type: Option<&str>,
+    dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
 ) -> PyResult<BoostingMode> {
     match boosting_mode {
         "standard" => Ok(alloygbm_core::BoostingMode::Standard),
@@ -216,15 +278,23 @@ pub(crate) fn parse_boosting_mode(
                     )));
                 }
             };
+            let skip_drop = dart_skip_drop.unwrap_or(0.0);
+            if !skip_drop.is_finite() || !(0.0..=1.0).contains(&skip_drop) {
+                return Err(PyValueError::new_err(
+                    "dart_skip_drop must be in [0.0, 1.0]",
+                ));
+            }
             Ok(alloygbm_core::BoostingMode::Dart {
                 drop_rate,
                 max_drop,
                 normalize_type,
                 sample_type,
+                skip_drop,
             })
         }
+        "mvs" => Ok(alloygbm_core::BoostingMode::Mvs { reg: mvs_reg }),
         other => Err(PyValueError::new_err(format!(
-            "boosting_mode must be 'standard', 'goss', or 'dart', got {other:?}"
+            "boosting_mode must be 'standard', 'goss', 'dart', or 'mvs', got {other:?}"
         ))),
     }
 }
@@ -239,9 +309,10 @@ pub(crate) fn parse_neutralization_config(
         "pre_target" => NeutralizationKind::PreTarget,
         "per_round_gradient" => NeutralizationKind::PerRoundGradient,
         "split_penalty" => NeutralizationKind::SplitPenalty,
+        "exposure_penalty" => NeutralizationKind::ExposurePenalty,
         other => {
             return Err(PyValueError::new_err(format!(
-                "neutralization must be 'none', 'pre_target', 'per_round_gradient', or 'split_penalty', got '{other}'"
+                "neutralization must be 'none', 'pre_target', 'per_round_gradient', 'split_penalty', or 'exposure_penalty', got '{other}'"
             )));
         }
     };
@@ -255,9 +326,13 @@ pub(crate) fn parse_neutralization_config(
             "factor_penalty must be finite and >= 0",
         ));
     }
-    if kind != NeutralizationKind::SplitPenalty && factor_penalty != 0.0 {
+    if !matches!(
+        kind,
+        NeutralizationKind::SplitPenalty | NeutralizationKind::ExposurePenalty
+    ) && factor_penalty != 0.0
+    {
         return Err(PyValueError::new_err(
-            "factor_penalty is only valid with neutralization='split_penalty'",
+            "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'",
         ));
     }
     Ok(match kind {
@@ -427,4 +502,25 @@ pub(crate) fn parse_morph_config_from_pydict(
         ));
     }
     Ok(cfg)
+}
+
+pub(crate) fn parse_era_split_config(
+    era_split_mode: &str,
+    era_split_buckets: usize,
+    era_split_min_eras: usize,
+    era_split_beta: f32,
+    era_split_directional_power: f32,
+) -> PyResult<Option<EraSplitConfig>> {
+    let mode = EraSplitMode::parse(era_split_mode)
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    if mode == EraSplitMode::None {
+        return Ok(None);
+    }
+    Ok(Some(EraSplitConfig {
+        mode,
+        max_buckets: era_split_buckets,
+        min_active_eras: era_split_min_eras,
+        boltzmann_beta: era_split_beta,
+        directional_power: era_split_directional_power,
+    }))
 }

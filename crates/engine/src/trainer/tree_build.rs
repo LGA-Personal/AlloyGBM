@@ -8,21 +8,24 @@
 
 use alloygbm_categorical::fit_transform_target_encoder;
 use alloygbm_core::{
-    BinnedMatrix, DatasetMatrix, FactorExposureMatrix, FeatureTile, GradientPair, HistogramBundle,
-    LeafModelKind, LeafValue, LinearFeatureScaler, LinearLeaf, MAX_PL_REGRESSORS, NodeSlice,
-    PartitionResult, SplitCandidate, TrainParams, TrainingDataset, leaf_effective_gradient,
+    BinnedMatrix, DatasetMatrix, EraSplitConfig, FactorExposureMatrix, FeatureTile, GradientPair,
+    HistogramBundle, LeafModelKind, LeafValue, LinearFeatureScaler, LinearLeaf,
+    MAX_PL_SLOPE_REGRESSORS, NodeSlice, NodeStats, PartitionResult, SplitCandidate, TrainParams,
+    TrainingDataset, leaf_effective_gradient, leaf_gain_term,
 };
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
+use crate::colsample::{ColsampleBynode, filter_histograms_for_node};
 use crate::error::{EngineError, EngineResult};
 use crate::morph_state::MorphTreeContext;
 use crate::round::apply_partition_leaf_updates;
-use crate::split_options::{CategoricalFeatureInfo, SplitSelectionOptions};
-use crate::trainer::interaction::{
-    InteractionConstraintIndex, filter_histogram_bundle_by_features,
+use crate::split_options::{
+    CategoricalFeatureInfo, EraSplitContext, FactorSplitContext, LinearContext,
+    PreparedLinearSplit, SplitNoise, SplitSelectionOptions, feature_weighted_gain,
 };
+use crate::trainer::interaction::InteractionConstraintIndex;
 use crate::trainer::monotone::{
     BoundedChildren, MonotoneBounds, has_active_monotone_constraints,
     monotone_constraint_for_feature, reconstruct_bounded_child,
@@ -106,6 +109,13 @@ impl LevelNodeOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EraTreeContext<'a> {
+    pub(crate) era_buckets: &'a [u8],
+    pub(crate) num_buckets: usize,
+    pub(crate) config: EraSplitConfig,
+}
+
 struct LevelProposalContext<'a, B> {
     backend: &'a B,
     binned_matrix: &'a BinnedMatrix,
@@ -119,10 +129,12 @@ struct LevelProposalContext<'a, B> {
     feature_weights: &'a [f32],
     categorical_features: &'a [CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'a>>,
+    era: Option<EraTreeContext<'a>>,
     raw_feature_values: &'a [f32],
     feature_scaler: &'a LinearFeatureScaler,
     factor_exposures: Option<&'a FactorExposureMatrix>,
     constraint_index: Option<&'a InteractionConstraintIndex>,
+    colsample_bynode: Option<ColsampleBynode>,
     histogram_execution: HistogramExecution,
 }
 
@@ -134,6 +146,11 @@ type LinearLeafPairSplit = (
     Option<(LinearLeaf, LinearLeaf)>,
     Option<(LinearLeaf, LinearLeaf)>,
 );
+
+struct SelectedNodeSplit {
+    split: SplitCandidate,
+    prepared_linear_leaf_pair: Option<(LinearLeaf, LinearLeaf)>,
+}
 
 pub(crate) fn apply_single_categorical_target_encoding(
     dataset: &TrainingDataset,
@@ -183,7 +200,7 @@ pub(crate) fn apply_single_categorical_target_encoding(
     };
 
     let mut encoded_binned_matrix = binned_matrix.clone();
-    encoded_binned_matrix.max_bin = encoded_binned_matrix.max_bin.max(encoded_max_bin);
+    encoded_binned_matrix.set_max_bin(encoded_binned_matrix.max_bin.max(encoded_max_bin));
     for (row_index, &encoded_bin) in encoded_bins.iter().enumerate() {
         encoded_binned_matrix.set_bin(row_index, spec.feature_index, u16::from(encoded_bin));
     }
@@ -237,6 +254,12 @@ pub(crate) fn encode_bins_from_encoded_values(
 /// variant based on whether a [`MorphTreeContext`] is supplied. Centralizes
 /// the choice so all call sites in `build_tree_level_wise` /
 /// `build_tree_leaf_wise` stay consistent.
+/// The split-score noise `controls` ask for, if any.
+fn split_noise(controls: &IterationControls) -> Option<SplitNoise> {
+    SplitNoise::new(controls.split_noise_strength, controls.split_noise_seed)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn find_best_split_dispatch<B: BackendOps>(
     backend: &B,
     histograms: &HistogramBundle,
@@ -245,6 +268,7 @@ pub(crate) fn find_best_split_dispatch<B: BackendOps>(
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<&MorphTreeContext<'_>>,
     factor_context: Option<&crate::split_options::FactorSplitContext<'_>>,
+    noise: Option<SplitNoise>,
 ) -> EngineResult<Option<SplitCandidate>> {
     if let Some(m) = morph {
         let ctx = m
@@ -259,12 +283,13 @@ pub(crate) fn find_best_split_dispatch<B: BackendOps>(
             factor_context,
         )
     } else {
-        backend.best_split_with_factor_context(
+        backend.best_split_with_noise(
             histograms,
             options,
             feature_weights,
             categorical_features,
             factor_context,
+            noise,
         )
     }
 }
@@ -276,16 +301,168 @@ fn linear_regressor_path_features(
     feature_count: usize,
 ) -> Vec<u32> {
     let split_feature_iter = (!split_is_categorical).then_some(split_feature).into_iter();
-    let mut selected = Vec::with_capacity(MAX_PL_REGRESSORS);
+    let mut selected = Vec::with_capacity(MAX_PL_SLOPE_REGRESSORS);
     for feature in path_features.iter().copied().chain(split_feature_iter) {
         if (feature as usize) < feature_count
             && !selected.contains(&feature)
-            && selected.len() < MAX_PL_REGRESSORS
+            && selected.len() < MAX_PL_SLOPE_REGRESSORS
         {
             selected.push(feature);
         }
     }
     selected
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_node_split<B: BackendOps>(
+    backend: &B,
+    binned_matrix: &BinnedMatrix,
+    gradients: &[GradientPair],
+    node: &NodeSlice,
+    histograms: &HistogramBundle,
+    path_features: &[u32],
+    options: SplitSelectionOptions,
+    params: &TrainParams,
+    feature_weights: &[f32],
+    categorical_features: &[CategoricalFeatureInfo],
+    morph: Option<&MorphTreeContext<'_>>,
+    era_context: Option<EraTreeContext<'_>>,
+    min_split_gain: f32,
+    factor_context: Option<&FactorSplitContext<'_>>,
+    raw_feature_values: &[f32],
+    feature_scaler: &LinearFeatureScaler,
+    parent_leaf_value: f32,
+    parent_linear_leaf: Option<&LinearLeaf>,
+    max_abs_leaf_value: f32,
+    noise: Option<SplitNoise>,
+) -> EngineResult<Option<SelectedNodeSplit>> {
+    if let Some(era) = era_context {
+        let ctx = EraSplitContext {
+            binned_matrix,
+            gradients,
+            row_indices: &node.row_indices,
+            era_buckets: era.era_buckets,
+            num_buckets: era.num_buckets,
+            config: era.config,
+            min_split_gain,
+            monotone_constraints: &params.monotone_constraints,
+        };
+        return backend
+            .best_split_era(
+                histograms,
+                options,
+                feature_weights,
+                categorical_features,
+                &ctx,
+                noise,
+            )
+            .map(|split| {
+                split.map(|split| SelectedNodeSplit {
+                    split,
+                    prepared_linear_leaf_pair: None,
+                })
+            });
+    }
+    let legacy_path = params.leaf_model != LeafModelKind::Linear
+        || params.pl_split_candidates == 0
+        || raw_feature_values.is_empty()
+        || morph.is_some()
+        || factor_context.is_some();
+    if legacy_path {
+        return find_best_split_dispatch(
+            backend,
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            morph,
+            factor_context,
+            noise,
+        )
+        .map(|split| {
+            split.map(|split| SelectedNodeSplit {
+                split,
+                prepared_linear_leaf_pair: None,
+            })
+        });
+    }
+
+    let shortlist = backend.shortlist_standard_splits(
+        histograms,
+        options,
+        feature_weights,
+        categorical_features,
+        params.pl_split_candidates,
+    )?;
+    let standard = match shortlist.best_overall {
+        Some(split) => split,
+        None => return Ok(None),
+    };
+    if standard.is_categorical {
+        return Ok(Some(SelectedNodeSplit {
+            split: standard,
+            prepared_linear_leaf_pair: None,
+        }));
+    }
+
+    let evaluated = shortlist
+        .numeric_candidates
+        .par_iter()
+        .map(|candidate| {
+            let regressor_features = linear_regressor_path_features(
+                path_features,
+                candidate.feature_index,
+                false,
+                binned_matrix.feature_count,
+            );
+            let linear_context = LinearContext {
+                regressor_features,
+                l2_lambda: options.l2_lambda,
+                max_abs_leaf_value,
+            };
+            backend.evaluate_shortlisted_linear_feature(
+                binned_matrix,
+                gradients,
+                node,
+                candidate.feature_index,
+                &linear_context,
+                feature_scaler,
+                raw_feature_values,
+                binned_matrix.row_count,
+                binned_matrix.feature_count,
+                options,
+                params.learning_rate,
+                parent_leaf_value,
+                parent_linear_leaf,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut best: Option<PreparedLinearSplit> = None;
+    for prepared in evaluated {
+        let Some(prepared) = prepared? else {
+            continue;
+        };
+        let replace = best.as_ref().is_none_or(|current| {
+            let trial = feature_weighted_gain(&prepared.split, feature_weights);
+            let retained = feature_weighted_gain(&current.split, feature_weights);
+            let tolerance = 1e-6_f32 * trial.abs().max(retained.abs()).max(1.0);
+            trial > retained + tolerance
+        });
+        if replace {
+            best = Some(prepared);
+        }
+    }
+
+    Ok(Some(match best {
+        Some(prepared) => SelectedNodeSplit {
+            split: prepared.split,
+            prepared_linear_leaf_pair: Some((prepared.left_leaf, prepared.right_leaf)),
+        },
+        None => SelectedNodeSplit {
+            split: standard,
+            prepared_linear_leaf_pair: None,
+        },
+    }))
 }
 
 fn should_parallelize_level(
@@ -334,25 +511,58 @@ fn propose_level_node<B: BackendOps>(
         &node.row_indices,
     );
     let parent_row_count = node.row_indices.len();
-    let filtered_histograms_storage;
-    let histograms_for_split = match (context.constraint_index, node_active_groups) {
-        (Some(index), Some(active_groups)) => {
-            filtered_histograms_storage =
-                filter_histogram_bundle_by_features(&histograms, |feature| {
-                    index.feature_allowed(active_groups, feature)
-                });
-            &filtered_histograms_storage
-        }
-        _ => &histograms,
-    };
-    let Some(mut split) = find_best_split_dispatch(
+
+    // A node with fewer than two leaves' worth of rows cannot produce a split
+    // that both children survive, so every candidate it could offer is already
+    // known to be rejected below. Deciding that here skips a full scan of every
+    // feature's bins for the node.
+    //
+    // This matters most exactly where it is cheapest to check: split-finding
+    // cost is `nodes x features x bins` and does not fall with node size, so on
+    // deep trees it is the dominant term -- 62% of a depth-12 fit -- and the
+    // deepest levels are precisely where nodes are too small to split.
+    //
+    // The tree is unchanged: such a node becomes a leaf either way, and for the
+    // same recorded reason.
+    if parent_row_count < context.controls.min_rows_per_leaf.saturating_mul(2) {
+        return Ok(LevelNodeOutcome::rejected(
+            local_node_id,
+            IterationStopReason::LeafRowsBelowThreshold,
+        ));
+    }
+
+    let filtered_histograms_storage = filter_histograms_for_node(
+        &histograms,
+        context.constraint_index,
+        node_active_groups,
+        context.colsample_bynode,
+        node_id as u64,
+    );
+    let histograms_for_split = filtered_histograms_storage.as_ref().unwrap_or(&histograms);
+    let Some(SelectedNodeSplit {
+        mut split,
+        prepared_linear_leaf_pair,
+    }) = select_node_split(
         context.backend,
+        context.binned_matrix,
+        context.gradients,
+        &node,
         histograms_for_split,
+        &path_features,
         context.split_options,
+        context.params,
         context.feature_weights,
         context.categorical_features,
         context.morph.as_ref(),
+        context.era,
+        context.controls.min_split_gain,
         factor_context.as_ref(),
+        context.raw_feature_values,
+        context.feature_scaler,
+        parent_leaf_value,
+        parent_linear_leaf.as_ref(),
+        context.controls.max_abs_leaf_value,
+        split_noise(context.controls),
     )?
     else {
         return Ok(LevelNodeOutcome::no_split(local_node_id));
@@ -383,6 +593,18 @@ fn propose_level_node<B: BackendOps>(
         return Ok(LevelNodeOutcome::rejected(
             local_node_id,
             IterationStopReason::LeafRowsBelowThreshold,
+        ));
+    }
+    if !quantized_split_keeps_float_gain(
+        context.params,
+        &context.split_options,
+        context.controls,
+        &left_stats,
+        &right_stats,
+    ) {
+        return Ok(LevelNodeOutcome::rejected(
+            local_node_id,
+            IterationStopReason::GainBelowThreshold,
         ));
     }
     if left_stats.hess_sum <= 0.0 || right_stats.hess_sum <= 0.0 {
@@ -511,23 +733,25 @@ fn propose_level_node<B: BackendOps>(
             split.is_categorical,
             context.binned_matrix.feature_count,
         );
-        context
-            .backend
-            .compute_linear_leaf_pair_from_partitions(
-                context.binned_matrix,
-                context.gradients,
-                context.raw_feature_values,
-                context.binned_matrix.feature_count,
-                split.feature_index,
-                split.threshold_bin,
-                split.default_left,
-                &regressor_features,
-                context.feature_scaler,
-                &partition.left_row_indices,
-                &partition.right_row_indices,
-                scheduled_lr,
-                context.split_options.l2_lambda,
-            )
+        prepared_linear_leaf_pair
+            .or_else(|| {
+                context.backend.compute_linear_leaf_pair_from_partitions(
+                    context.binned_matrix,
+                    context.gradients,
+                    context.raw_feature_values,
+                    context.binned_matrix.feature_count,
+                    split.feature_index,
+                    split.threshold_bin,
+                    split.default_left,
+                    &regressor_features,
+                    context.feature_scaler,
+                    &partition.left_row_indices,
+                    &partition.right_row_indices,
+                    scheduled_lr,
+                    context.split_options.l2_lambda,
+                    context.controls.max_abs_leaf_value,
+                )
+            })
             .map(|(mut left_absolute, mut right_absolute)| {
                 left_absolute.intercept *= morph_scale;
                 right_absolute.intercept *= morph_scale;
@@ -706,8 +930,10 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'_>>,
+    era: Option<EraTreeContext<'_>>,
     raw_feature_values: &[f32],
     factor_exposures: Option<&FactorExposureMatrix>,
+    colsample_bynode: Option<ColsampleBynode>,
 ) -> EngineResult<(Vec<TrainedStump>, IterationStopReason)> {
     let mut candidate_round_stumps = Vec::new();
     let mut round_rejection_reason = IterationStopReason::NoSplitCandidate;
@@ -757,11 +983,28 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
         }
 
         let parallelize_nodes = should_parallelize_level(&active_nodes, feature_tiles);
-        let histogram_execution = if parallelize_nodes {
-            HistogramExecution::Sequential
-        } else {
-            HistogramExecution::Parallel
-        };
+        // Node-level and tile-level parallelism used to be strictly
+        // either/or, which starved the shallow levels: level-wise growth has
+        // 2 nodes at depth 1, 4 at depth 2, 8 at depth 3, so on a 10-core box
+        // those levels ran 2-, 4-, and 8-wide while tile parallelism sat
+        // switched off -- and each level touches roughly the whole row set, so
+        // they are not cheap levels to under-fill.
+        //
+        // Nest the two only when the node loop cannot fill the pool on its
+        // own. Once there are at least as many nodes as threads the outer
+        // loop already saturates, and adding an inner fork/join there just
+        // buys contention (the same effect that made nested split-finding a
+        // regression). Below that point the inner tile work is a histogram
+        // pass over many rows -- substantial enough to be worth stealing.
+        //
+        // Neither choice affects the trained model: tiles accumulate disjoint
+        // features, so per-feature bin sums are identical either way.
+        let histogram_execution =
+            if parallelize_nodes && active_nodes.len() >= rayon::current_num_threads() {
+                HistogramExecution::Sequential
+            } else {
+                HistogramExecution::Parallel
+            };
         let context = LevelProposalContext {
             backend,
             binned_matrix,
@@ -775,10 +1018,12 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
             feature_weights,
             categorical_features,
             morph,
+            era,
             raw_feature_values,
             feature_scaler: &feature_scaler,
             factor_exposures,
             constraint_index: constraint_index.as_ref(),
+            colsample_bynode,
             histogram_execution,
         };
         let work_items = active_nodes
@@ -924,6 +1169,7 @@ pub(crate) struct PendingSplit {
     row_indices: Vec<u32>,
     path_features: Vec<u32>,
     split_candidate: SplitCandidate,
+    prepared_linear_leaf_pair: Option<(LinearLeaf, LinearLeaf)>,
     histograms: HistogramBundle,
     parent_leaf_value: f32,
     /// Absolute linear leaf of the parent (used to compute weight deltas for linear-leaf trees).
@@ -978,8 +1224,10 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'_>>,
+    era: Option<EraTreeContext<'_>>,
     raw_feature_values: &[f32],
     factor_exposures: Option<&FactorExposureMatrix>,
+    colsample_bynode: Option<ColsampleBynode>,
 ) -> EngineResult<(Vec<TrainedStump>, IterationStopReason)> {
     let max_leaves = controls.max_leaves.unwrap_or(usize::MAX);
     let max_depth = params.max_depth as usize;
@@ -1018,30 +1266,42 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         factor_exposures,
         &root_node.row_indices,
     );
-    let root_filtered_storage;
-    let root_histograms_for_split = match (
+    let root_filtered_storage = filter_histograms_for_node(
+        &root_histograms,
         constraint_index.as_ref(),
         node_active_groups.get(&0).copied(),
-    ) {
-        (Some(idx), Some(ag)) => {
-            root_filtered_storage = filter_histogram_bundle_by_features(&root_histograms, |f| {
-                idx.feature_allowed(ag, f)
-            });
-            &root_filtered_storage
-        }
-        _ => &root_histograms,
-    };
-    let root_split = find_best_split_dispatch(
+        colsample_bynode,
+        root_node_id as u64,
+    );
+    let root_histograms_for_split = root_filtered_storage.as_ref().unwrap_or(&root_histograms);
+    let root_selection = select_node_split(
         backend,
+        binned_matrix,
+        gradients,
+        &root_node,
         root_histograms_for_split,
+        &[],
         split_options,
+        params,
         feature_weights,
         categorical_features,
         morph.as_ref(),
+        era,
+        controls.min_split_gain,
         root_factor_context.as_ref(),
+        raw_feature_values,
+        &feature_scaler,
+        0.0,
+        None,
+        controls.max_abs_leaf_value,
+        split_noise(controls),
     )?;
 
-    let Some(root_split) = root_split else {
+    let Some(SelectedNodeSplit {
+        split: root_split,
+        prepared_linear_leaf_pair: root_prepared_linear_leaf_pair,
+    }) = root_selection
+    else {
         return Ok((Vec::new(), IterationStopReason::NoSplitCandidate));
     };
     if !root_split.gain.is_finite() || root_split.gain <= controls.min_split_gain {
@@ -1054,6 +1314,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         row_indices: root_node.row_indices,
         path_features: Vec::new(),
         split_candidate: root_split,
+        prepared_linear_leaf_pair: root_prepared_linear_leaf_pair,
         histograms: root_histograms,
         parent_leaf_value: 0.0,
         parent_linear_leaf: None,
@@ -1072,6 +1333,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
             row_indices,
             path_features,
             split_candidate: split,
+            prepared_linear_leaf_pair,
             mut histograms,
             parent_leaf_value,
             parent_linear_leaf,
@@ -1111,6 +1373,16 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
             || partition.right_row_indices.len() < controls.min_rows_per_leaf
         {
             last_rejection = IterationStopReason::LeafRowsBelowThreshold;
+            continue;
+        }
+        if !quantized_split_keeps_float_gain(
+            params,
+            &split_options,
+            controls,
+            &left_stats,
+            &right_stats,
+        ) {
+            last_rejection = IterationStopReason::GainBelowThreshold;
             continue;
         }
 
@@ -1237,22 +1509,25 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 split.is_categorical,
                 binned_matrix.feature_count,
             );
-            backend
-                .compute_linear_leaf_pair_from_partitions(
-                    binned_matrix,
-                    gradients,
-                    raw_feature_values,
-                    binned_matrix.feature_count,
-                    split.feature_index,
-                    split.threshold_bin,
-                    split.default_left,
-                    &regressor_features,
-                    &feature_scaler,
-                    &partition.left_row_indices,
-                    &partition.right_row_indices,
-                    scheduled_lr,
-                    split_options.l2_lambda,
-                )
+            prepared_linear_leaf_pair
+                .or_else(|| {
+                    backend.compute_linear_leaf_pair_from_partitions(
+                        binned_matrix,
+                        gradients,
+                        raw_feature_values,
+                        binned_matrix.feature_count,
+                        split.feature_index,
+                        split.threshold_bin,
+                        split.default_left,
+                        &regressor_features,
+                        &feature_scaler,
+                        &partition.left_row_indices,
+                        &partition.right_row_indices,
+                        scheduled_lr,
+                        split_options.l2_lambda,
+                        controls.max_abs_leaf_value,
+                    )
+                })
                 .map(|(mut ll_abs, mut rl_abs)| {
                     ll_abs.intercept *= morph_scale;
                     rl_abs.intercept *= morph_scale;
@@ -1460,26 +1735,40 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 factor_exposures,
                 &smaller_node.row_indices,
             );
-            let smaller_filtered_storage;
-            let smaller_histograms_for_split =
-                match (constraint_index.as_ref(), child_active_groups) {
-                    (Some(idx), Some(ag)) => {
-                        smaller_filtered_storage =
-                            filter_histogram_bundle_by_features(&smaller_histograms, |f| {
-                                idx.feature_allowed(ag, f)
-                            });
-                        &smaller_filtered_storage
-                    }
-                    _ => &smaller_histograms,
-                };
-            if let Some(child_split) = find_best_split_dispatch(
+            let smaller_filtered_storage = filter_histograms_for_node(
+                &smaller_histograms,
+                constraint_index.as_ref(),
+                child_active_groups,
+                colsample_bynode,
+                smaller_node_id as u64,
+            );
+            let smaller_histograms_for_split = smaller_filtered_storage
+                .as_ref()
+                .unwrap_or(&smaller_histograms);
+            if let Some(SelectedNodeSplit {
+                split: child_split,
+                prepared_linear_leaf_pair: child_prepared_linear_leaf_pair,
+            }) = select_node_split(
                 backend,
+                binned_matrix,
+                gradients,
+                &smaller_node,
                 smaller_histograms_for_split,
+                &child_path_features,
                 split_options,
+                params,
                 feature_weights,
                 categorical_features,
                 morph.as_ref(),
+                era,
+                controls.min_split_gain,
                 smaller_factor_context.as_ref(),
+                raw_feature_values,
+                &feature_scaler,
+                smaller_parent_val,
+                smaller_parent_ll.as_ref(),
+                controls.max_abs_leaf_value,
+                split_noise(controls),
             )? && child_split.gain.is_finite()
                 && child_split.gain > controls.min_split_gain
             {
@@ -1488,6 +1777,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                     row_indices: smaller_node.row_indices,
                     path_features: child_path_features.clone(),
                     split_candidate: child_split,
+                    prepared_linear_leaf_pair: child_prepared_linear_leaf_pair,
                     histograms: smaller_histograms,
                     parent_leaf_value: smaller_parent_val,
                     parent_linear_leaf: smaller_parent_ll,
@@ -1496,40 +1786,56 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 });
             }
 
+            let larger_node = NodeSlice::new(larger_node_id, larger_indices)?;
             let larger_factor_context = factor_split_context_for_node(
                 params,
                 binned_matrix,
                 factor_exposures,
-                &larger_indices,
+                &larger_node.row_indices,
             );
-            let larger_filtered_storage;
-            let larger_histograms_for_split = match (constraint_index.as_ref(), child_active_groups)
-            {
-                (Some(idx), Some(ag)) => {
-                    larger_filtered_storage =
-                        filter_histogram_bundle_by_features(&larger_histograms, |f| {
-                            idx.feature_allowed(ag, f)
-                        });
-                    &larger_filtered_storage
-                }
-                _ => &larger_histograms,
-            };
-            if let Some(child_split) = find_best_split_dispatch(
+            let larger_filtered_storage = filter_histograms_for_node(
+                &larger_histograms,
+                constraint_index.as_ref(),
+                child_active_groups,
+                colsample_bynode,
+                larger_node_id as u64,
+            );
+            let larger_histograms_for_split = larger_filtered_storage
+                .as_ref()
+                .unwrap_or(&larger_histograms);
+            if let Some(SelectedNodeSplit {
+                split: child_split,
+                prepared_linear_leaf_pair: child_prepared_linear_leaf_pair,
+            }) = select_node_split(
                 backend,
+                binned_matrix,
+                gradients,
+                &larger_node,
                 larger_histograms_for_split,
+                &child_path_features,
                 split_options,
+                params,
                 feature_weights,
                 categorical_features,
                 morph.as_ref(),
+                era,
+                controls.min_split_gain,
                 larger_factor_context.as_ref(),
+                raw_feature_values,
+                &feature_scaler,
+                larger_parent_val,
+                larger_parent_ll.as_ref(),
+                controls.max_abs_leaf_value,
+                split_noise(controls),
             )? && child_split.gain.is_finite()
                 && child_split.gain > controls.min_split_gain
             {
                 queue.push(PendingSplit {
                     local_node_id: larger_local,
-                    row_indices: larger_indices,
+                    row_indices: larger_node.row_indices,
                     path_features: child_path_features.clone(),
                     split_candidate: child_split,
+                    prepared_linear_leaf_pair: child_prepared_linear_leaf_pair,
                     histograms: larger_histograms,
                     parent_leaf_value: larger_parent_val,
                     parent_linear_leaf: larger_parent_ll,
@@ -1626,6 +1932,12 @@ pub(crate) fn validate_iteration_controls(controls: IterationControls) -> Engine
             "row_subsample must be in (0.0, 1.0]".to_string(),
         ));
     }
+    if !controls.split_noise_strength.is_finite() || controls.split_noise_strength < 0.0 {
+        return Err(EngineError::InvalidConfig(format!(
+            "split_noise_strength must be finite and >= 0, got {}",
+            controls.split_noise_strength
+        )));
+    }
     if !(0.0..=1.0).contains(&controls.col_subsample) || controls.col_subsample == 0.0 {
         return Err(EngineError::InvalidConfig(
             "col_subsample must be in (0.0, 1.0]".to_string(),
@@ -1647,9 +1959,218 @@ pub(crate) fn validate_iteration_controls(controls: IterationControls) -> Engine
     Ok(())
 }
 
+/// Under quantized gradients a split is chosen on rounded gradients, whose
+/// noise gives converged nodes (true gain at or below zero) a spurious
+/// positive gain. Re-scoring the chosen split on the float child sums keeps
+/// those nodes leaves, as the float trainer would: trees stay the size they
+/// would be without quantization. Always true when quantization is off.
+fn quantized_split_keeps_float_gain(
+    params: &TrainParams,
+    options: &SplitSelectionOptions,
+    controls: &IterationControls,
+    left: &NodeStats,
+    right: &NodeStats,
+) -> bool {
+    if params.quantized_grad_bits.is_none() {
+        return true;
+    }
+    let term = |grad: f32, hess: f32| {
+        2.0 * leaf_gain_term(
+            grad,
+            hess,
+            0.0,
+            0,
+            options.l1_alpha,
+            options.l2_lambda,
+            None,
+        )
+    };
+    let gain = term(left.grad_sum, left.hess_sum) + term(right.grad_sum, right.hess_sum)
+        - term(
+            left.grad_sum + right.grad_sum,
+            left.hess_sum + right.hess_sum,
+        );
+    gain.is_finite() && gain > controls.min_split_gain
+}
+
 #[cfg(test)]
 mod linear_leaf_path_tests {
     use super::*;
+    use crate::split_options::SplitShortlist;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    struct ShortlistRecordingBackend {
+        shortlist_calls: AtomicUsize,
+        evaluation_calls: AtomicUsize,
+        standard_split: SplitCandidate,
+        candidates: Vec<SplitCandidate>,
+    }
+
+    impl BackendOps for ShortlistRecordingBackend {
+        fn build_histograms(
+            &self,
+            _binned_matrix: &BinnedMatrix,
+            _gradients: &[GradientPair],
+            _node: &NodeSlice,
+            _feature_tiles: &[FeatureTile],
+        ) -> EngineResult<HistogramBundle> {
+            unreachable!("selector tests provide histograms directly")
+        }
+
+        fn best_split(
+            &self,
+            _histograms: &HistogramBundle,
+        ) -> EngineResult<Option<SplitCandidate>> {
+            Ok(Some(self.standard_split.clone()))
+        }
+
+        fn shortlist_standard_splits(
+            &self,
+            _histograms: &HistogramBundle,
+            _options: SplitSelectionOptions,
+            _feature_weights: &[f32],
+            _categorical_features: &[CategoricalFeatureInfo],
+            max_numeric_features: usize,
+        ) -> EngineResult<SplitShortlist> {
+            self.shortlist_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(SplitShortlist {
+                best_overall: Some(self.standard_split.clone()),
+                numeric_candidates: self
+                    .candidates
+                    .iter()
+                    .take(max_numeric_features)
+                    .cloned()
+                    .collect(),
+            })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn evaluate_shortlisted_linear_feature(
+            &self,
+            _binned_matrix: &BinnedMatrix,
+            _gradients: &[GradientPair],
+            _node: &NodeSlice,
+            split_feature_index: u32,
+            linear_context: &LinearContext,
+            _feature_scaler: &LinearFeatureScaler,
+            _raw_feature_values: &[f32],
+            _row_count: usize,
+            _feature_count: usize,
+            _options: SplitSelectionOptions,
+            _learning_rate: f32,
+            _parent_leaf_value: f32,
+            _parent_linear_leaf: Option<&LinearLeaf>,
+        ) -> EngineResult<Option<PreparedLinearSplit>> {
+            self.evaluation_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            let candidate = self
+                .candidates
+                .iter()
+                .find(|candidate| candidate.feature_index == split_feature_index)
+                .expect("shortlisted feature is recorded")
+                .clone();
+            let leaf = LinearLeaf::identity_scaled(
+                split_feature_index as f32,
+                vec![1.0; linear_context.regressor_features.len()],
+                linear_context.regressor_features.clone(),
+            );
+            Ok(Some(PreparedLinearSplit {
+                split: candidate,
+                left_leaf: leaf.clone(),
+                right_leaf: leaf,
+            }))
+        }
+
+        fn apply_split(
+            &self,
+            _binned_matrix: &BinnedMatrix,
+            _node: &NodeSlice,
+            _split: &SplitCandidate,
+        ) -> EngineResult<PartitionResult> {
+            unreachable!("selector tests do not partition")
+        }
+
+        fn reduce_sums(
+            &self,
+            _gradients: &[GradientPair],
+            _row_indices: &[u32],
+        ) -> EngineResult<alloygbm_core::NodeStats> {
+            unreachable!("selector tests do not reduce")
+        }
+    }
+
+    fn selector_candidate(feature_index: u32, gain: f32, categorical: bool) -> SplitCandidate {
+        SplitCandidate {
+            node_id: 0,
+            feature_index,
+            threshold_bin: 0,
+            gain,
+            default_left: false,
+            is_categorical: categorical,
+            categorical_bitset: categorical.then(|| vec![1]),
+            left_stats: alloygbm_core::NodeStats {
+                grad_sum: -1.0,
+                hess_sum: 1.0,
+                grad_sq_sum: 1.0,
+                row_count: 1,
+            },
+            right_stats: alloygbm_core::NodeStats {
+                grad_sum: 1.0,
+                hess_sum: 1.0,
+                grad_sq_sum: 1.0,
+                row_count: 1,
+            },
+        }
+    }
+
+    fn run_selector(
+        backend: &ShortlistRecordingBackend,
+        params: &TrainParams,
+        feature_weights: &[f32],
+    ) -> SelectedNodeSplit {
+        let binned_matrix =
+            BinnedMatrix::new(2, 3, 1, vec![0, 0, 0, 1, 1, 1]).expect("selector matrix is valid");
+        let gradients = vec![
+            GradientPair::new(-1.0, 1.0).expect("gradient is valid"),
+            GradientPair::new(1.0, 1.0).expect("gradient is valid"),
+        ];
+        let node = NodeSlice::new(0, vec![0, 1]).expect("selector node is valid");
+        let histograms =
+            HistogramBundle::from_soa(0, vec![0], 1, vec![0.0], vec![2.0], None, vec![2])
+                .expect("selector histogram is valid");
+        let options = SplitSelectionOptions {
+            l2_lambda: 0.0,
+            l1_alpha: 0.0,
+            min_child_hessian: 0.0,
+            min_rows_per_leaf: 1,
+            min_leaf_magnitude: 0.0,
+            dro_config: None,
+            missing_bin_index: 255,
+        };
+        select_node_split(
+            backend,
+            &binned_matrix,
+            &gradients,
+            &node,
+            &histograms,
+            &[],
+            options,
+            params,
+            feature_weights,
+            &[],
+            None,
+            None,
+            0.0,
+            None,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &LinearFeatureScaler::identity(3),
+            0.0,
+            None,
+            f32::INFINITY,
+            None,
+        )
+        .expect("selector succeeds")
+        .expect("selector returns a split")
+    }
 
     #[test]
     fn linear_regressor_features_follow_split_path_not_first_columns() {
@@ -1659,15 +2180,90 @@ mod linear_leaf_path_tests {
 
     #[test]
     fn linear_regressor_features_cap_at_max_pl_regressors() {
+        // One of the eight statistic slots is the intercept column.
         let path = vec![9, 8, 7, 6, 5, 4, 3, 2];
         let selected = linear_regressor_path_features(&path, 1, false, 20);
-        assert_eq!(selected, vec![9, 8, 7, 6, 5, 4, 3, 2]);
+        assert_eq!(selected, vec![9, 8, 7, 6, 5, 4, 3]);
     }
 
     #[test]
     fn linear_regressor_path_skips_categorical_split_features() {
         let selected = linear_regressor_path_features(&[10, 3], 12, true, 20);
         assert_eq!(selected, vec![10, 3]);
+    }
+
+    #[test]
+    fn linear_selector_rescores_only_the_requested_shortlist_and_reuses_leaf_solves() {
+        let backend = ShortlistRecordingBackend {
+            shortlist_calls: AtomicUsize::new(0),
+            evaluation_calls: AtomicUsize::new(0),
+            standard_split: selector_candidate(0, 10.0, false),
+            candidates: vec![
+                selector_candidate(0, 10.0, false),
+                selector_candidate(1, 8.0, false),
+                selector_candidate(2, 7.0, false),
+            ],
+        };
+        let params = TrainParams {
+            leaf_model: LeafModelKind::Linear,
+            pl_split_candidates: 2,
+            ..TrainParams::default()
+        };
+
+        let selected = run_selector(&backend, &params, &[0.5, 1.0, 1.0]);
+
+        assert_eq!(backend.shortlist_calls.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(backend.evaluation_calls.load(AtomicOrdering::Relaxed), 2);
+        assert_eq!(selected.split.feature_index, 1);
+        let (left, right) = selected
+            .prepared_linear_leaf_pair
+            .expect("winning PL solve is retained");
+        assert_eq!(left.intercept, 1.0);
+        assert_eq!(right.intercept, 1.0);
+    }
+
+    #[test]
+    fn zero_candidate_limit_uses_the_legacy_dispatcher_exactly() {
+        let backend = ShortlistRecordingBackend {
+            shortlist_calls: AtomicUsize::new(0),
+            evaluation_calls: AtomicUsize::new(0),
+            standard_split: selector_candidate(2, 4.0, false),
+            candidates: vec![selector_candidate(0, 10.0, false)],
+        };
+        let params = TrainParams {
+            leaf_model: LeafModelKind::Linear,
+            pl_split_candidates: 0,
+            ..TrainParams::default()
+        };
+
+        let selected = run_selector(&backend, &params, &[]);
+
+        assert_eq!(selected.split.feature_index, 2);
+        assert!(selected.prepared_linear_leaf_pair.is_none());
+        assert_eq!(backend.shortlist_calls.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(backend.evaluation_calls.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    fn categorical_standard_winner_bypasses_linear_rescoring() {
+        let backend = ShortlistRecordingBackend {
+            shortlist_calls: AtomicUsize::new(0),
+            evaluation_calls: AtomicUsize::new(0),
+            standard_split: selector_candidate(2, 12.0, true),
+            candidates: vec![selector_candidate(0, 10.0, false)],
+        };
+        let params = TrainParams {
+            leaf_model: LeafModelKind::Linear,
+            pl_split_candidates: 8,
+            ..TrainParams::default()
+        };
+
+        let selected = run_selector(&backend, &params, &[]);
+
+        assert!(selected.split.is_categorical);
+        assert!(selected.prepared_linear_leaf_pair.is_none());
+        assert_eq!(backend.shortlist_calls.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(backend.evaluation_calls.load(AtomicOrdering::Relaxed), 0);
     }
 
     #[test]

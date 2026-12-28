@@ -18,6 +18,7 @@ _RANKING_OBJECTIVES = frozenset({
     "rank:ndcg",
     "rank:xendcg",
     "queryrmse",
+    "rank:ndcg_smoothed",
     "yetirank",
     "poisson",
     "gamma",
@@ -30,12 +31,23 @@ _OBJECTIVE_NAME_MAP = {
     "rank:ndcg": "rank_ndcg",
     "rank:xendcg": "rank_xendcg",
     "queryrmse": "queryrmse",
+    "rank:ndcg_smoothed": "rank_ndcg_smoothed",
     "yetirank": "yetirank",
     "poisson": "poisson",
     "gamma": "gamma",
     "tweedie": "tweedie",
     "quantile": "quantile",
 }
+
+
+# LightGBM's lambdarank_truncation_level default. NDCG is top-heavy, so
+# pairs deep in the ranking contribute little while all-pairs scoring is
+# O(n^2) per query group.
+DEFAULT_LAMBDARANK_TRUNCATION_LEVEL = 30
+
+# LightGBM's `lambdarank_norm` default. Per-query lambda normalization keeps
+# queries with very different document counts contributing comparably.
+DEFAULT_LAMBDARANK_NORMALIZE = True
 
 
 class GBMRanker(_GBMEstimatorCore):
@@ -54,7 +66,11 @@ class GBMRanker(_GBMEstimatorCore):
         * ``"rank:ndcg"`` -- LambdaMART with NDCG weighting
         * ``"rank:xendcg"`` -- Cross-entropy approximation to NDCG
         * ``"queryrmse"`` -- Query-grouped RMSE
-        * ``"yetirank"`` -- YetiRank (stochastic NDCG-weighted pairwise)
+        * ``"yetirank"`` -- YetiRank (Gulin et al., as in CatBoost): pairwise
+          logistic loss on neighbouring documents of Logistic-noise-perturbed
+          rankings, weighted by label gap and a 0.85 position decay
+        * ``"rank:ndcg_smoothed"`` -- LambdaMART NDCG on uniform-noise-smoothed
+          scores; this was ``"yetirank"`` before 1.0
         * ``"poisson"`` -- Poisson deviance (count regression)
         * ``"gamma"`` -- Gamma deviance (strictly positive regression)
         * ``"tweedie"`` -- Tweedie deviance (compound Poisson-Gamma regression)
@@ -62,16 +78,37 @@ class GBMRanker(_GBMEstimatorCore):
 
     ranking_sigma : float, default ``1.0``
         Sigmoid sharpness for pairwise ranking-family objectives
-        (``"rank:pairwise"``, ``"rank:ndcg"``, and ``"yetirank"``).
+        (``"rank:pairwise"``, ``"rank:ndcg"``, ``"rank:ndcg_smoothed"``, and
+        ``"yetirank"``).
         Higher values make pairwise score margins steeper.
-    lambdarank_truncation_level : int | None, default ``None``
+    lambdarank_truncation_level : int | None, default ``30``
         For ``"rank:ndcg"``, restrict pairwise LambdaMART gradients to pairs
-        where at least one document is currently ranked in the top-k positions.
-        ``None`` scores all pairs.
-    lambdarank_normalize : bool, default ``False``
-        For ``"rank:ndcg"``, apply per-query LambdaMART lambda normalization.
-        This can improve behavior on unbalanced query groups. ``False``
-        preserves the original unnormalized objective.
+        where at least one document is currently ranked in the top-k
+        positions. The default matches LightGBM's
+        ``lambdarank_truncation_level``.
+
+        This is a speed/quality trade-off, and which side wins depends on
+        your group sizes. Scoring all pairs (``None``) is ``O(n^2)`` per
+        query group, so it dominates fit time once groups get large, but it
+        also uses more of the ranking signal. On a synthetic benchmark with
+        50 groups of 2,000 documents, ``30`` fit in 2.05 s for NDCG 0.9735
+        while ``None`` took 3.65 s for NDCG 0.9901 (LightGBM's default:
+        0.47 s, NDCG 0.9727).
+
+        Rule of thumb: with small groups (tens of documents, typical of
+        search relevance data) a truncation level at or above the group size
+        is effectively all-pairs and costs nothing, so the default is
+        harmless. With large groups (thousands of documents, typical of
+        financial cross-sections) the default discards most pairs — raise it
+        or pass ``None`` if ranking quality matters more than fit time.
+    lambdarank_normalize : bool, default ``True``
+        For ``"rank:ndcg"``, apply per-query LambdaMART lambda normalization,
+        which keeps queries with very different document counts contributing
+        comparably. Matches LightGBM's ``lambdarank_norm`` default. Measured
+        NDCG@10 improvement on the benchmark suite: 0.6524 to 0.6907 on
+        ``california_ranking`` (uneven groups, median 120 / max 3307 docs) and
+        0.9649 to 0.9697 on uniform 50-document groups. Pass ``False`` for the
+        unnormalized objective.
     """
 
     def __init__(
@@ -79,8 +116,8 @@ class GBMRanker(_GBMEstimatorCore):
         *,
         ranking_objective: str = "rank:ndcg",
         ranking_sigma: float = 1.0,
-        lambdarank_truncation_level: int | None = None,
-        lambdarank_normalize: bool = False,
+        lambdarank_truncation_level: int | None = DEFAULT_LAMBDARANK_TRUNCATION_LEVEL,
+        lambdarank_normalize: bool = DEFAULT_LAMBDARANK_NORMALIZE,
         **kwargs: object,
     ) -> None:
         super().__init__(**kwargs)
@@ -119,7 +156,7 @@ class GBMRanker(_GBMEstimatorCore):
         _inspect.Parameter(
             "lambdarank_truncation_level",
             _inspect.Parameter.KEYWORD_ONLY,
-            default=None,
+            default=DEFAULT_LAMBDARANK_TRUNCATION_LEVEL,
             annotation=int | None,
         )
     )
@@ -127,7 +164,7 @@ class GBMRanker(_GBMEstimatorCore):
         _inspect.Parameter(
             "lambdarank_normalize",
             _inspect.Parameter.KEYWORD_ONLY,
-            default=False,
+            default=DEFAULT_LAMBDARANK_NORMALIZE,
             annotation=bool,
         )
     )
@@ -161,9 +198,11 @@ class GBMRanker(_GBMEstimatorCore):
         categorical_feature_values: object | None = None,
         categorical_feature_values_list: object | None = None,
         time_index: object | None = None,
+        eras: object | None = None,
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
+        callbacks: object | None = None,
     ) -> "GBMRanker":
         """Fit the ranker.
 
@@ -185,6 +224,9 @@ class GBMRanker(_GBMEstimatorCore):
             ``eval_set`` is provided.
         eval_metric : callable or None, optional
             Custom evaluation metric. See :meth:`GBMRegressor.fit` for details.
+        callbacks : callable, list of callables or None, optional
+            Per-round callbacks. See :meth:`GBMRegressor.fit` and
+            :mod:`alloygbm.callbacks`.
         """
         self._validate_hyperparameters()
         if group is None:
@@ -231,6 +273,12 @@ class GBMRanker(_GBMEstimatorCore):
         if time_index is not None:
             ti_arr = np.asarray(time_index).ravel()
             sorted_time_index = ti_arr[sort_idx]
+
+        # Validate and sort eras to match if present.
+        sorted_eras = None
+        if eras is not None:
+            validated_eras = self._validate_eras(eras, len(y))
+            sorted_eras = np.asarray(validated_eras, dtype=np.int64)[sort_idx]
 
         # Sort categorical_feature_values to match if present.
         sorted_categorical_feature_values = categorical_feature_values
@@ -292,9 +340,11 @@ class GBMRanker(_GBMEstimatorCore):
             categorical_feature_values=sorted_categorical_feature_values,
             categorical_feature_values_list=sorted_categorical_feature_values_list,
             time_index=sorted_time_index,
+            eras=sorted_eras,
             init_model=init_model,
             eval_metric=eval_metric,
             factor_exposures=sorted_factor_exposures,
+            callbacks=callbacks,
         )
         return self
 
@@ -303,8 +353,10 @@ class GBMRanker(_GBMEstimatorCore):
     def predict(self, X: object) -> np.ndarray:
         """Predict relevance scores for samples in X.
 
-        Returns raw model scores (higher = more relevant). No post-transform
-        is applied for ranking objectives.
+        Returns raw model scores (higher = more relevant); only their order
+        within a query matters. For the ``"poisson"``, ``"gamma"`` and
+        ``"tweedie"`` objectives the scores are ``exp(raw)``, the expected
+        value.
         """
         return np.asarray(super().predict(X), dtype=np.float32).reshape(-1)
 
@@ -317,11 +369,12 @@ class GBMRanker(_GBMEstimatorCore):
             f"ranking_sigma={self.ranking_sigma}, "
             f"lambdarank_truncation_level={self.lambdarank_truncation_level}, "
             f"lambdarank_normalize={self.lambdarank_normalize}, "
-            f"learning_rate={self.learning_rate}, "
-            f"max_depth={self.max_depth}, "
-            f"n_estimators={self.n_estimators}, "
+            f"learning_rate={self.learning_rate!r}, "
+            f"max_depth={self.max_depth!r}, "
+            f"n_estimators={self.n_estimators!r}, "
             f"row_subsample={self.row_subsample}, "
             f"col_subsample={self.col_subsample}, "
+            f"colsample_bynode={self.colsample_bynode}, "
             f"early_stopping_rounds={self.early_stopping_rounds}, "
             f"min_validation_improvement={self.min_validation_improvement}, "
             f"min_data_in_leaf={self.min_data_in_leaf}, "
@@ -334,6 +387,7 @@ class GBMRanker(_GBMEstimatorCore):
             f"continuous_binning_strategy='{self.continuous_binning_strategy}', "
             f"continuous_binning_max_bins={self.continuous_binning_max_bins}, "
             f"quantile_sketch_max_rows={self.quantile_sketch_max_rows}, "
+            f"tail_bin_fraction={self.tail_bin_fraction}, "
             f"feature_bundling='{self.feature_bundling}', "
             f"categorical_feature_index={self.categorical_feature_index}, "
             f"categorical_feature_indices={self.categorical_feature_indices}, "
@@ -357,12 +411,14 @@ class GBMRanker(_GBMEstimatorCore):
             f"lr_schedule='{self.lr_schedule}', "
             f"lr_warmup_frac={self.lr_warmup_frac}, "
             f"leaf_model='{self.leaf_model}', "
+            f"pl_split_candidates={self.pl_split_candidates}, "
             f"leaf_solver='{self.leaf_solver}', "
             f"dro_radius={self.dro_radius}, "
             f"dro_metric='{self.dro_metric}', "
             f"neutralization='{self.neutralization}', "
             f"factor_neutralization_lambda={self.factor_neutralization_lambda}, "
             f"factor_penalty={self.factor_penalty}, "
+            f"neutralization_per_era={self.neutralization_per_era}, "
             f"factor_exposure_transform='{self.factor_exposure_transform}', "
             f"boosting_mode='{self.boosting_mode}', "
             f"goss_top_rate={self.goss_top_rate}, "
@@ -371,7 +427,24 @@ class GBMRanker(_GBMEstimatorCore):
             f"dart_max_drop={self.dart_max_drop}, "
             f"dart_normalize_type='{self.dart_normalize_type}', "
             f"dart_sample_type='{self.dart_sample_type}', "
-            f"n_jobs={self.n_jobs}"
+            f"mvs_reg={self.mvs_reg}, "
+            f"n_jobs={self.n_jobs}, "
+            f"random_strength={self.random_strength}, "
+            f"multiclass_strategy='{self.multiclass_strategy}', "
+            f"multiclass_hessian='{self.multiclass_hessian}', "
+            f"glm_hessian='{self.glm_hessian}', "
+            f"grn_strength={self.grn_strength}, "
+            f"grn_form='{self.grn_form}', "
+            f"quantized_grad={self.quantized_grad}, "
+            f"quantized_grad_bits={self.quantized_grad_bits}, "
+            f"multiclass_sketch='{self.multiclass_sketch}', "
+            f"multiclass_sketch_dim={self.multiclass_sketch_dim}, "
+            f"era_split_mode='{self.era_split_mode}', "
+            f"era_split_buckets={self.era_split_buckets}, "
+            f"era_split_min_eras={self.era_split_min_eras}, "
+            f"era_split_beta={self.era_split_beta}, "
+            f"era_split_directional_power={self.era_split_directional_power}, "
+            f"categorical_encoding_folds={self.categorical_encoding_folds}"
             ")"
         )
 

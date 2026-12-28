@@ -1,9 +1,10 @@
 use alloygbm_backend_cpu::CpuBackend;
 use alloygbm_core::{
-    BinnedMatrix, FeatureHistogram, FeatureTile, GradientPair, HistogramBin, HistogramBundle,
+    BinnedMatrix, DroConfig, DroMetric, FeatureHistogram, FeatureTile, GradientPair, HistogramBin,
+    HistogramBundle, LinearFeatureScaler, LinearHistogramBin, MorphConfig, MorphPrecomputed,
     NodeSlice,
 };
-use alloygbm_engine::BackendOps;
+use alloygbm_engine::{BackendOps, MorphContext, SplitSelectionOptions};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -138,14 +139,52 @@ fn build_histograms_baseline_reference(
         .expect("reference histograms have a valid layout")
 }
 
+fn run_pl_histogram_storage_case(backend: &CpuBackend, feature_count: usize) {
+    let fixture = build_fixture(1_024, feature_count, 63, 8);
+    let raw_feature_values: Vec<f32> = (0..fixture.binned_matrix.row_count * feature_count)
+        .map(|index| ((index % 97) as f32 - 48.0) / 13.0)
+        .collect();
+    let regressor_features: Vec<u32> = (0..feature_count.min(8) as u32).collect();
+    let bundle = backend
+        .build_linear_histograms(
+            &fixture.binned_matrix,
+            &fixture.gradients,
+            &fixture.node,
+            &fixture.feature_tiles,
+            &regressor_features,
+            &LinearFeatureScaler::identity(feature_count),
+            &raw_feature_values,
+            fixture.binned_matrix.row_count,
+            feature_count,
+        )
+        .expect("PL histogram storage benchmark should succeed");
+    let retained_bin_capacity: usize = bundle
+        .feature_histograms
+        .iter()
+        .map(|histogram| histogram.bins.capacity())
+        .sum();
+    let retained_bytes = retained_bin_capacity * std::mem::size_of::<LinearHistogramBin>();
+    println!(
+        "pl_histogram_storage: production_base=ea4df36 features={feature_count} bins_per_feature={} bin_size_bytes={} retained_bundle_bytes={retained_bytes}",
+        fixture.binned_matrix.max_bin as usize + 2,
+        std::mem::size_of::<LinearHistogramBin>(),
+    );
+    black_box(bundle);
+}
+
 fn main() {
     let backend = CpuBackend;
+    println!("production_base: ea4df36");
     println!("runtime_target_arch: {}", std::env::consts::ARCH);
     println!("runtime_avx2_enabled: {}", runtime_avx2_enabled());
     println!(
         "runtime_avx2_override: {}",
         std::env::var(DISABLE_AVX2_ENV_VAR).unwrap_or_else(|_| "unset".to_string())
     );
+
+    for feature_count in [8, 32, 128] {
+        run_pl_histogram_storage_case(&backend, feature_count);
+    }
 
     let tiny_fixture = build_fixture(256, 8, 31, 4);
     run_case("histogram_build_tiny_baseline_ref", 10, 220, || {
@@ -170,6 +209,7 @@ fn main() {
     });
 
     let small_fixture = build_fixture(1_024, 16, 63, 4);
+    let morph_16_fixture = build_fixture(1_024, 16, 15, 4);
     run_case("histogram_build_small_baseline_ref", 8, 140, || {
         let histograms = build_histograms_baseline_reference(
             &small_fixture.binned_matrix,
@@ -221,6 +261,14 @@ fn main() {
             &small_fixture.feature_tiles,
         )
         .expect("small split benchmark histogram precompute should succeed");
+    let split_histograms_16 = backend
+        .build_histograms(
+            &morph_16_fixture.binned_matrix,
+            &morph_16_fixture.gradients,
+            &morph_16_fixture.node,
+            &morph_16_fixture.feature_tiles,
+        )
+        .expect("16-bin split benchmark histogram precompute should succeed");
     let split_histograms_medium = backend
         .build_histograms(
             &medium_fixture.binned_matrix,
@@ -229,6 +277,33 @@ fn main() {
             &medium_fixture.feature_tiles,
         )
         .expect("medium split benchmark histogram precompute should succeed");
+    let dro_histograms_16 = backend
+        .build_histograms_with_grad_sq(
+            &morph_16_fixture.binned_matrix,
+            &morph_16_fixture.gradients,
+            &morph_16_fixture.node,
+            &morph_16_fixture.feature_tiles,
+            true,
+        )
+        .expect("16-bin DRO split benchmark histogram precompute should succeed");
+    let dro_histograms_64 = backend
+        .build_histograms_with_grad_sq(
+            &small_fixture.binned_matrix,
+            &small_fixture.gradients,
+            &small_fixture.node,
+            &small_fixture.feature_tiles,
+            true,
+        )
+        .expect("64-bin DRO split benchmark histogram precompute should succeed");
+    let dro_histograms_255 = backend
+        .build_histograms_with_grad_sq(
+            &medium_fixture.binned_matrix,
+            &medium_fixture.gradients,
+            &medium_fixture.node,
+            &medium_fixture.feature_tiles,
+            true,
+        )
+        .expect("255-bin DRO split benchmark histogram precompute should succeed");
     run_case("best_split_small", 12, 500, || {
         let split = backend
             .best_split(&split_histograms_small)
@@ -239,6 +314,66 @@ fn main() {
         let split = backend
             .best_split(&split_histograms_medium)
             .expect("best split benchmark should succeed");
+        black_box(split);
+    });
+
+    let dro_options = SplitSelectionOptions {
+        l1_alpha: 0.1,
+        l2_lambda: 1.0,
+        dro_config: Some(DroConfig {
+            radius: 0.05,
+            metric: DroMetric::Wasserstein,
+        }),
+        ..SplitSelectionOptions::default()
+    };
+    run_case("best_split_dro_16", 12, 500, || {
+        let split = backend
+            .best_split_with_options(&dro_histograms_16, dro_options, &[], &[])
+            .expect("16-bin DRO split benchmark should succeed");
+        black_box(split);
+    });
+    run_case("best_split_dro_64", 12, 500, || {
+        let split = backend
+            .best_split_with_options(&dro_histograms_64, dro_options, &[], &[])
+            .expect("64-bin DRO split benchmark should succeed");
+        black_box(split);
+    });
+    run_case("best_split_dro_255", 12, 500, || {
+        let split = backend
+            .best_split_with_options(&dro_histograms_255, dro_options, &[], &[])
+            .expect("255-bin DRO split benchmark should succeed");
+        black_box(split);
+    });
+
+    let morph_config = MorphConfig {
+        morph_warmup_iters: 0,
+        ..MorphConfig::default()
+    };
+    let morph = MorphContext {
+        iteration: 50,
+        total_iterations: 100,
+        grad_mean: 0.0,
+        grad_std: 1.0,
+        config: morph_config,
+        precomputed: MorphPrecomputed::for_iteration(50, 100, &morph_config),
+    };
+    let split_options = SplitSelectionOptions::default();
+    run_case("best_split_morph_16", 12, 500, || {
+        let split = backend
+            .best_split_morph(&split_histograms_16, split_options, &[], &[], &morph)
+            .expect("16-bin Morph split benchmark should succeed");
+        black_box(split);
+    });
+    run_case("best_split_morph_64", 12, 500, || {
+        let split = backend
+            .best_split_morph(&split_histograms_small, split_options, &[], &[], &morph)
+            .expect("64-bin Morph split benchmark should succeed");
+        black_box(split);
+    });
+    run_case("best_split_morph_255", 12, 500, || {
+        let split = backend
+            .best_split_morph(&split_histograms_medium, split_options, &[], &[], &morph)
+            .expect("255-bin Morph split benchmark should succeed");
         black_box(split);
     });
 }

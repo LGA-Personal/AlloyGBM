@@ -141,6 +141,19 @@ pub enum ModelSectionKind {
     /// gradients/targets/split-gains; the trained leaf values already bake in
     /// the projection). Absent when `neutralization_config` is None / inert.
     NeutralizationMetadata,
+    /// Optional artifact section recording the `exposure_penalty`
+    /// neutralization settings (penalty, ridge lambda, per-era and
+    /// feature-only flags) that were active during training. Metadata only:
+    /// prediction never reads it. Kept apart from `NeutralizationMetadata`
+    /// (kind 14) so 1.x readers that predate it skip it as an unknown section
+    /// instead of rejecting an unknown kind-14 payload.
+    ExposurePenaltyMetadata,
+    /// v1.1.0+: Optional section recording how raw feature values map to the
+    /// bin indices stored in the trees (quantile cuts, linear bounds, or
+    /// pre-binned integers). Lets artifact-only prediction bin raw inputs.
+    /// Written when the artifact is exported from Python; training and the
+    /// in-process predictor never read it. Older readers skip it.
+    FeatureBinning,
     Unknown(u32),
 }
 
@@ -161,6 +174,8 @@ impl ModelSectionKind {
             Self::DartTreeWeights => 12,
             Self::MultiOutputLeafValues => 13,
             Self::NeutralizationMetadata => 14,
+            Self::ExposurePenaltyMetadata => 15,
+            Self::FeatureBinning => 16,
             Self::Unknown(value) => value,
         }
     }
@@ -181,6 +196,8 @@ impl ModelSectionKind {
             12 => Self::DartTreeWeights,
             13 => Self::MultiOutputLeafValues,
             14 => Self::NeutralizationMetadata,
+            15 => Self::ExposurePenaltyMetadata,
+            16 => Self::FeatureBinning,
             other => Self::Unknown(other),
         }
     }
@@ -946,9 +963,29 @@ pub fn decode_optional_dro_metadata_artifact_section(
 
 /// Optional artifact section recording the factor neutralization configuration.
 /// Metadata only — prediction never reads it. Mirrors `DroMetadataPayload`.
+///
+/// `per_era` and `feature_only` only apply to `NeutralizationKind::ExposurePenalty`,
+/// which is written to its own `ExposurePenaltyMetadata` section (kind 15); the
+/// kind-14 codec ignores them and decodes them as `false`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NeutralizationMetadataPayload {
     pub config: FactorNeutralizationConfig,
+    /// `exposure_penalty` was computed per era (`neutralization_per_era=True`).
+    pub per_era: bool,
+    /// `exposure_penalty` neutralized against the training features because no
+    /// `factor_exposures` were supplied.
+    pub feature_only: bool,
+}
+
+impl NeutralizationMetadataPayload {
+    /// Payload for a non-exposure-penalty config (both flags `false`).
+    pub fn from_config(config: FactorNeutralizationConfig) -> Self {
+        Self {
+            config,
+            per_era: false,
+            feature_only: false,
+        }
+    }
 }
 
 pub fn encode_neutralization_metadata_payload(payload: &NeutralizationMetadataPayload) -> Vec<u8> {
@@ -959,6 +996,10 @@ pub fn encode_neutralization_metadata_payload(payload: &NeutralizationMetadataPa
         NeutralizationKind::PreTarget => 1,
         NeutralizationKind::PerRoundGradient => 2,
         NeutralizationKind::SplitPenalty => 3,
+        // ExposurePenalty omits the NeutralizationMetadata section to keep
+        // v1.0.0 binary artifacts forward-compatible; fall back to 0 if a
+        // caller invokes this helper directly.
+        NeutralizationKind::ExposurePenalty => 0,
     });
     buf.extend_from_slice(&payload.config.ridge_lambda.to_le_bytes());
     buf.extend_from_slice(&payload.config.split_penalty.to_le_bytes());
@@ -1003,12 +1044,81 @@ pub fn decode_neutralization_metadata_payload(
             "neutralization metadata split_penalty must be finite and >= 0".to_string(),
         ));
     }
-    Ok(NeutralizationMetadataPayload {
-        config: FactorNeutralizationConfig {
+    Ok(NeutralizationMetadataPayload::from_config(
+        FactorNeutralizationConfig {
             kind,
             ridge_lambda,
             split_penalty,
         },
+    ))
+}
+
+const EXPOSURE_PENALTY_METADATA_LEN: usize = 11;
+const EXPOSURE_PENALTY_FLAG_PER_ERA: u8 = 0b01;
+const EXPOSURE_PENALTY_FLAG_FEATURE_ONLY: u8 = 0b10;
+
+/// Encode the `ExposurePenaltyMetadata` section (kind 15): a `u16` version,
+/// a flags byte (bit 0 per-era, bit 1 feature-only), then the penalty
+/// (`split_penalty`) and `ridge_lambda` as little-endian `f32`.
+pub fn encode_exposure_penalty_metadata_payload(
+    payload: &NeutralizationMetadataPayload,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(EXPOSURE_PENALTY_METADATA_LEN);
+    buf.extend_from_slice(&1u16.to_le_bytes()); // version
+    let mut flags = 0u8;
+    if payload.per_era {
+        flags |= EXPOSURE_PENALTY_FLAG_PER_ERA;
+    }
+    if payload.feature_only {
+        flags |= EXPOSURE_PENALTY_FLAG_FEATURE_ONLY;
+    }
+    buf.push(flags);
+    buf.extend_from_slice(&payload.config.split_penalty.to_le_bytes());
+    buf.extend_from_slice(&payload.config.ridge_lambda.to_le_bytes());
+    buf
+}
+
+pub fn decode_exposure_penalty_metadata_payload(
+    bytes: &[u8],
+) -> CoreResult<NeutralizationMetadataPayload> {
+    if bytes.len() != EXPOSURE_PENALTY_METADATA_LEN {
+        return Err(CoreError::Validation(format!(
+            "exposure penalty metadata section length must be {EXPOSURE_PENALTY_METADATA_LEN} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let version = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if version != 1 {
+        return Err(CoreError::Validation(format!(
+            "unsupported exposure penalty metadata version: {version}"
+        )));
+    }
+    let flags = bytes[2];
+    if flags & !(EXPOSURE_PENALTY_FLAG_PER_ERA | EXPOSURE_PENALTY_FLAG_FEATURE_ONLY) != 0 {
+        return Err(CoreError::Validation(format!(
+            "exposure penalty metadata contains unknown flags: {flags}"
+        )));
+    }
+    let split_penalty = f32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
+    if !split_penalty.is_finite() || split_penalty < 0.0 {
+        return Err(CoreError::Validation(
+            "exposure penalty metadata penalty must be finite and >= 0".to_string(),
+        ));
+    }
+    let ridge_lambda = f32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]);
+    if !ridge_lambda.is_finite() || ridge_lambda < 0.0 {
+        return Err(CoreError::Validation(
+            "exposure penalty metadata ridge_lambda must be finite and >= 0".to_string(),
+        ));
+    }
+    Ok(NeutralizationMetadataPayload {
+        config: FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda,
+            split_penalty,
+        },
+        per_era: flags & EXPOSURE_PENALTY_FLAG_PER_ERA != 0,
+        feature_only: flags & EXPOSURE_PENALTY_FLAG_FEATURE_ONLY != 0,
     })
 }
 
@@ -1023,6 +1133,45 @@ pub fn decode_optional_neutralization_metadata_artifact_section(
     Ok(Some(decode_neutralization_metadata_payload(
         &section.payload,
     )?))
+}
+
+/// Read the training-time neutralization record from either the
+/// `NeutralizationMetadata` (kind 14) or the `ExposurePenaltyMetadata`
+/// (kind 15) section. An artifact carries at most one of the two.
+pub fn decode_optional_any_neutralization_metadata_artifact_section(
+    sections: &[ModelArtifactSection],
+) -> CoreResult<Option<NeutralizationMetadataPayload>> {
+    let standard = decode_optional_neutralization_metadata_artifact_section(sections)?;
+    let exposure =
+        match optional_single_section(sections, ModelSectionKind::ExposurePenaltyMetadata)? {
+            Some(section) => Some(decode_exposure_penalty_metadata_payload(&section.payload)?),
+            None => None,
+        };
+    match (standard, exposure) {
+        (Some(_), Some(_)) => Err(CoreError::Validation(
+            "artifact must not contain both NeutralizationMetadata and ExposurePenaltyMetadata sections"
+                .to_string(),
+        )),
+        (standard, exposure) => Ok(standard.or(exposure)),
+    }
+}
+
+/// Encode a neutralization record as `(section kind, payload)`: exposure
+/// penalty goes to its own kind-15 section, every other kind to kind 14.
+pub fn encode_any_neutralization_metadata_section(
+    payload: &NeutralizationMetadataPayload,
+) -> (ModelSectionKind, Vec<u8>) {
+    if payload.config.kind == NeutralizationKind::ExposurePenalty {
+        (
+            ModelSectionKind::ExposurePenaltyMetadata,
+            encode_exposure_penalty_metadata_payload(payload),
+        )
+    } else {
+        (
+            ModelSectionKind::NeutralizationMetadata,
+            encode_neutralization_metadata_payload(payload),
+        )
+    }
 }
 
 // ── Linear-leaf coefficients section ─────────────────────────────────────────
@@ -1857,4 +2006,110 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> CoreResult<u32> {
         bytes[offset + 2],
         bytes[offset + 3],
     ]))
+}
+
+// ── Feature binning section (v1.1.0+) ────────────────────────────────────────
+
+/// Format version of the `FeatureBinning` section payload.
+pub const FEATURE_BINNING_FORMAT_V1: u32 = 1;
+
+/// How raw feature values map to the bin indices stored in the trees.
+///
+/// Recorded in the optional `FeatureBinning` artifact section so that a raw
+/// artifact can predict from raw feature values on its own. `strategy` is one
+/// of:
+///
+/// * `"quantile"`: `cuts[f]` are feature `f`'s ascending borders
+///   (`bin = number of cuts <= value`);
+/// * `"linear"`: equal-width bins between `mins[f]` and `maxs[f]` over
+///   `max_data_bin` bins;
+/// * `"prebinned"`: inputs are already integer bin indices;
+/// * `"unsupported"`: the model's binning can't be reproduced from the
+///   artifact (see `unsupported_reason`).
+///
+/// `categorical_features` lists columns whose values are category codes that
+/// the Python estimator maps before prediction; raw-artifact prediction can't
+/// map them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FeatureBinningPayload {
+    pub format_version: u32,
+    pub strategy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_data_bin: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuts: Option<Vec<Vec<f32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mins: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maxs: Option<Vec<f32>>,
+    #[serde(default)]
+    pub categorical_features: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+}
+
+pub fn encode_feature_binning_payload(payload: &FeatureBinningPayload) -> Vec<u8> {
+    serde_json::to_vec(payload).expect("serializing feature binning payload should not fail")
+}
+
+pub fn decode_feature_binning_payload(bytes: &[u8]) -> CoreResult<FeatureBinningPayload> {
+    let payload: FeatureBinningPayload = serde_json::from_slice(bytes).map_err(|err| {
+        CoreError::Serialization(format!("invalid feature binning payload: {err}"))
+    })?;
+    if payload.format_version != FEATURE_BINNING_FORMAT_V1 {
+        return Err(CoreError::Serialization(format!(
+            "unsupported feature binning payload version {}",
+            payload.format_version
+        )));
+    }
+    Ok(payload)
+}
+
+/// JSON has no infinities or NaN (serde_json writes them as `null`, which
+/// then fails to decode), so every stored bound and cut must be finite.
+pub fn validate_feature_binning_payload(payload: &FeatureBinningPayload) -> CoreResult<()> {
+    let non_finite = |values: &[f32]| values.iter().any(|value| !value.is_finite());
+    let bad_cuts = payload
+        .cuts
+        .as_deref()
+        .is_some_and(|cuts| cuts.iter().any(|feature| non_finite(feature)));
+    let bad_bounds = payload.mins.as_deref().is_some_and(non_finite)
+        || payload.maxs.as_deref().is_some_and(non_finite);
+    if bad_cuts || bad_bounds {
+        return Err(CoreError::Validation(
+            "feature binning cuts and bounds must be finite".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn decode_optional_feature_binning_section(
+    sections: &[ModelArtifactSection],
+) -> CoreResult<Option<FeatureBinningPayload>> {
+    match optional_single_section(sections, ModelSectionKind::FeatureBinning)? {
+        Some(section) => Ok(Some(decode_feature_binning_payload(&section.payload)?)),
+        None => Ok(None),
+    }
+}
+
+/// Return `artifact_bytes` with its `FeatureBinning` section replaced by
+/// `payload` (added when absent). Every other section is kept unchanged.
+pub fn artifact_with_feature_binning_section(
+    artifact_bytes: &[u8],
+    payload: &FeatureBinningPayload,
+) -> CoreResult<Vec<u8>> {
+    validate_feature_binning_payload(payload)?;
+    let parsed = deserialize_model_artifact_v1(artifact_bytes)?;
+    let metadata = deserialize_metadata_json(&parsed.metadata_json)?;
+    let mut sections: Vec<(ModelSectionKind, Vec<u8>)> = parsed
+        .sections
+        .into_iter()
+        .filter(|section| section.descriptor.kind != ModelSectionKind::FeatureBinning)
+        .map(|section| (section.descriptor.kind, section.payload))
+        .collect();
+    sections.push((
+        ModelSectionKind::FeatureBinning,
+        encode_feature_binning_payload(payload),
+    ));
+    serialize_model_artifact_v1(&metadata, &sections)
 }

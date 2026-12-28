@@ -13,8 +13,10 @@ mod threading;
 mod train;
 use crate::joint::{JointPredictorHandle, train_joint_multi_label_ranker};
 use crate::predict::{
-    NativePredictorHandle, predictor_predict_batch, predictor_predict_batch_canonical,
+    NativePredictorHandle, artifact_feature_binning_strategy, artifact_with_feature_binning,
+    predictor_predict_batch, predictor_predict_batch_canonical,
     predictor_predict_batch_canonical_dense, predictor_predict_batch_dense,
+    predictor_predict_raw_dense,
 };
 use crate::pyclasses::{
     NativeContinuousBinningMetadata, NativeFeatureBundlingDiagnostics, NativeIterationDiagnostics,
@@ -46,10 +48,12 @@ pub(crate) const MAX_SUPPORTED_TRAIN_ROUNDS: usize = 4096;
 pub(crate) const PRE_BINNED_INTEGER_TOLERANCE: f32 = 1e-6;
 pub(crate) const MAX_CONTINUOUS_QUANTIZED_BIN_U8: u16 = 254;
 pub(crate) const MAX_CONTINUOUS_QUANTIZED_BIN_U16: u16 = 65534;
-pub(crate) const MIN_CONTINUOUS_QUANTIZED_BINS: usize = 2;
+pub(crate) const MIN_CONTINUOUS_QUANTIZED_BINS: usize = 3;
 pub(crate) const LINEAR_TAIL_RANK_ENV_VAR: &str = "ALLOYGBM_EXPERIMENT_LINEAR_TAIL_RANK";
 pub(crate) const LINEAR_TAIL_CORE_SPAN_RATIO_ENV_VAR: &str =
     "ALLOYGBM_EXPERIMENT_LINEAR_TAIL_CORE_SPAN_RATIO";
+pub(crate) const EQUAL_FREQUENCY_BINS_ENV_VAR: &str = "ALLOYGBM_EXPERIMENT_EQUAL_FREQUENCY_BINS";
+pub(crate) const GREEDY_LOG_SUM_BINS_ENV_VAR: &str = "ALLOYGBM_EXPERIMENT_GREEDY_LOG_SUM_BINS";
 pub(crate) const DEFAULT_LINEAR_TAIL_CORE_SPAN_RATIO_THRESHOLD: f32 = 0.10;
 
 #[pyfunction]
@@ -87,6 +91,9 @@ fn _alloygbm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(native_runtime_info, m)?)?;
     m.add_function(wrap_pyfunction!(predictor_predict_batch, m)?)?;
     m.add_function(wrap_pyfunction!(predictor_predict_batch_dense, m)?)?;
+    m.add_function(wrap_pyfunction!(predictor_predict_raw_dense, m)?)?;
+    m.add_function(wrap_pyfunction!(artifact_feature_binning_strategy, m)?)?;
+    m.add_function(wrap_pyfunction!(artifact_with_feature_binning, m)?)?;
     m.add_function(wrap_pyfunction!(predictor_predict_batch_canonical, m)?)?;
     m.add_function(wrap_pyfunction!(
         predictor_predict_batch_canonical_dense,

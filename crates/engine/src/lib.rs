@@ -41,33 +41,44 @@ pub(crate) use morph_state::MorphTreeContext;
 pub use morph_state::{MorphState, resolve_lr_schedule};
 
 mod factor;
-pub(crate) use factor::FactorProjector;
+pub(crate) use factor::{
+    FactorProjector, build_spectral_exposure_neutralizer,
+    build_spectral_exposure_neutralizer_from_parts,
+};
 
 mod split_options;
 pub use split_options::{
-    CategoricalFeatureInfo, FactorSplitContext, LinearContext, MorphContext, SplitSelectionOptions,
+    CategoricalFeatureInfo, EraSplitContext, FactorSplitContext, LinearContext, MorphContext,
+    PreparedLinearSplit, SplitNoise, SplitSelectionOptions, SplitShortlist, feature_weighted_gain,
 };
 
 mod traits;
-pub use traits::{BackendOps, HistogramExecution, ObjectiveOps, PerRoundMetricCallback};
+pub use traits::{
+    BackendOps, HistogramExecution, ObjectiveOps, PerRoundMetricCallback, RoundObserver,
+};
 
 mod objectives;
+mod profiling;
 pub use objectives::{
     BinaryCrossEntropyObjective, GammaObjective, LambdaMARTObjective, MultiClassSoftmaxObjective,
     PairwiseRankingObjective, PoissonObjective, QuantileObjective, QueryRMSEObjective,
-    SquaredErrorObjective, TweedieObjective, XeNDCGObjective, YetiRankObjective,
+    SmoothedNdcgObjective, SquaredErrorObjective, TweedieObjective, XeNDCGObjective,
+    YETIRANK_DEFAULT_DECAY, YETIRANK_DEFAULT_PERMUTATIONS, YetiRankObjective,
     compute_group_boundaries,
 };
+pub use profiling::{TrainingProfileSnapshot, TreeStage, time_tree_stage};
 mod multiclass_model;
-pub use multiclass_model::{MultiClassIterationRunSummary, MultiClassTrainedModel};
+pub use multiclass_model::{
+    LEGACY_MULTICLASS_CATEGORICAL_MESSAGE, MultiClassIterationRunSummary, MultiClassTrainedModel,
+};
 
 mod types;
 mod warm_start;
 pub use types::{
     ArtifactCompatibilityMode, ArtifactCompatibilityReport, CategoricalTargetEncodingSpec,
     FitContractEvaluation, IterationControls, IterationDiagnostics, IterationRunSummary,
-    IterationStopReason, NodeDebugStats, ResolvedTrainingPolicy, TrainRoundSummary, TrainedStump,
-    TrainingPolicyMode, ValidationDatasetRef,
+    IterationStopReason, NodeDebugStats, ObjectiveFamily, ResolvedTrainingPolicy, RoundControl,
+    RoundEvent, TrainRoundSummary, TrainedStump, TrainingPolicyMode, ValidationDatasetRef,
 };
 pub(crate) use types::{IterationExecutionContext, PolicyFitRequest, gradient_l2_norm_only};
 pub use warm_start::{MultiClassWarmStartState, WarmStartState};
@@ -83,12 +94,18 @@ pub(crate) use loss::{binary_crossentropy_loss, squared_error_loss};
 mod sampling;
 pub(crate) use sampling::*;
 
+pub mod quantized_grad;
+pub use quantized_grad::{QuantizedGradients, QuantizedPacking};
+
+mod colsample;
+
 mod tiling;
 pub(crate) use tiling::*;
 
 mod round;
 pub(crate) use round::*;
 
+mod grn;
 mod leaf_refinement;
 pub(crate) use leaf_refinement::*;
 

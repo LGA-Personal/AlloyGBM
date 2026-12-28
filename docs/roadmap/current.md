@@ -4,9 +4,81 @@
 
 AlloyGBM is a Rust-first gradient boosting system with Python bindings, supporting regression, binary and multi-class classification, and learning-to-rank. It is aimed at strong practical performance on structured tabular workloads, with particular strength on financial and time-aware problems.
 
-The `0.12.10` release is a patch optimization release: it speeds existing piecewise-linear leaf training and factor-neutral split search, preserves artifact compatibility, and adds exposure preprocessing diagnostics for factor-neutral workflows. Follow-up v0.12.11 work changes numeric `GBMRegressor.predict(...)` and `GBMRanker.predict(...)` results to NumPy arrays while keeping artifact compatibility helpers list-returning. No artifact-format change. The remaining user-facing limitations are unchanged from v0.12.9: CPU-only runtime, Classifier / multiclass rejection of GLM and quantile objectives, and squared-error-only `neutralization="pre_target"`.
+`1.0.0` is the first stable release. The public Python API, the binary artifact format, and the determinism guarantees are now under semantic versioning — breaking changes require a major version. It ships the full pre-1.0 development series (PRs #71–#141: split-search feasibility, quantile binning by default, monotone bounds propagation, node-level parallelism, SoA histograms, compact predictor nodes, GIL release, `n_jobs`, EFB, quantile sketches, and the MorphBoost/DRO/PL/DART calibration work) together with the fixes from three review passes recorded in `docs/reviews/`.
 
-**No artifact format change.** Test counts: 452 cargo + 657 pytest.
+Four defaults changed deliberately at the 1.0 boundary — `n_estimators` 6→100, `lambdarank_truncation_level` None→30, the new `dart_skip_drop=0.5`, and unrounded `predict_proba` — each because the previous value was measurably wrong. Three correctness defects were fixed: piecewise-linear leaves diverging at `lambda_l2=0`, SHAP routing typical models through a brute-force O(2^N) path, and `feature_bundling="exact"` silently no-opping under the default binning.
+
+The remaining user-facing limitations are unchanged: CPU-only runtime, Classifier / multiclass rejection of GLM and quantile objectives, and squared-error-only `neutralization="pre_target"`.
+
+**No artifact format change.** Test counts: 792 cargo + 1,001 pytest (plus 62 subtests).
+
+## Automatic Rounds and Learning Rate (`n_estimators="auto"`)
+
+**Status: implemented, on by default.** `GBMRegressor`, `GBMClassifier` and
+`GBMRanker` default to `n_estimators="auto"` and `learning_rate="auto"`: under
+the auto training policy, the round count comes from early stopping on
+`eval_set`, or on a seeded 10% holdout followed by a refit on every row, at
+learning rate 0.05 (cap 2,000, patience 50, 0.1% relative tolerance). It is
+item 4 of the 2026-10 tuning plan, after the scale-free auto policy, greedy
+borders and the default-quality suite. On that suite AlloyGBM's defaults
+improve 8% at depth 6 and now beat LightGBM's and XGBoost's at depths 4, 6
+and 8; CatBoost remains best. Default fits cost about 7.6 times as long on
+small data. Follow-ups: a relative tolerance inside the engine's early
+stopping (cuts the holdout pass), the same treatment for
+`MultiLabelGBMRanker`, DART and MorphBoost, and a learned policy for the
+learning rate and depth. See the
+[auto rounds evidence report](../benchmarks/auto_rounds_v1.md).
+
+**Fit speed follow-up (implemented).** The split search now skips empty
+thresholds and redundant missing-value passes, and the engine stops the
+holdout pass under the relative tolerance. Models are bit-identical; default
+fits take 29% less time (36% at 100 fixed rounds), which brings auto-rounds
+fits level with CatBoost's default cost. Remaining speed work: per-feature
+histogram widths and the refit pass. See the
+[fit speed report](../benchmarks/fit_speed_v1.md).
+
+## DART Expected-Drop Calibration (PR #137)
+
+**Status: implemented.** The public Python default for `dart_max_drop` is now
+`5`, selected as the largest passing cap from a fixed five-seed, ten-fixture
+matrix. The matrix covered regression, binary and four-class classification,
+grouped ranking, level/leaf growth, weighted/forest policies, long horizons,
+and class-tree pool pressure. Stress pressure/time use five 200/300-round
+fixtures and 25 records per cap; the 100-round multiclass fixture remains in
+the matrix for other gates only. All candidates passed held-out quality,
+completion, finite-value, and compatibility checks; cap `10` failed stress
+pressure and cap `20` failed stress pressure/time. Explicit `dart_max_drop=50`
+restores the previous default, and no Rust/native, artifact, or predictor
+behavior changed. See the [PR #137 evidence report](../benchmarks/dart_policy_calibration_pr137.md).
+
+## Experimental PL Split Shortlisting
+
+**Status: implemented as opt-in.** Linear-leaf estimators accept
+`pl_split_candidates`; `0` remains the compatibility-preserving default.
+Positive values bound PL-aware split rescoring to a standard-gain shortlist and
+retain only one feature's matrix histogram per worker. The proposed default of
+`8` was rejected because broad A/B evidence showed mixed quality and excessive
+cost versus the existing path. On wide fixtures, however, `k=8` required only
+13.96–20.66% of exhaustive rescoring time. See the
+[PR #136 report](../benchmarks/pl_topk_pr136.md).
+
+## Per-Node Feature Subsampling (`colsample_bynode`)
+
+**Status: implemented (single-output only).** `GBMRegressor` / `GBMClassifier`
+/ `GBMRanker` accept `colsample_bynode: float = 1.0`, closing the per-node
+column-sampling slice of [core review §1.7](../reviews/2026-07-02-v0.12.10-core-resolutions.md#17-low-hanging-accuracy-features).
+At each split-search node, a deterministic, stateless draw (a pure function of
+`seed`, the node's global tree-node id, and the feature index, via the
+engine's existing `mixed_hash`) decides whether a feature is a split
+candidate, composing with `col_subsample`'s per-tree sampling and with any
+`interaction_constraints` at the same per-node histogram filter. When the
+composed draw would leave zero candidate features at a node, colsample is
+dropped for that node so it always has at least the interaction-allowed set.
+Default `1.0` is inert and byte-identical to prior behavior; there is no
+auto-policy for `colsample_bynode` (unlike `col_subsample`, it always uses the
+user-supplied value). Deferred: `colsample_bylevel`, and `colsample_bynode`
+parity on the joint multi-output trainer (`MultiLabelGBMRanker`) and
+multiclass softmax.
 
 ## Architectural Backlog
 
@@ -93,6 +165,37 @@ fresh post-duplicate-storage baseline, the full candidate held mean/p99/max rank
 0.896x, and incremental fit RSS from 145.86 MiB to 81.36 MiB. See the
 [candidate evidence](../benchmarks/architectural_backlog_v1.md#approximate-quantile-sketch-candidate)
 and [completed plan](../benchmarks/architectural_backlog_quantile_sketches_implementation.md).
+
+## What Shipped In v1.0.0
+
+**Stability commitment.** Semantic versioning now covers the public Python API,
+the binary artifact format (a 1.x artifact stays readable by any later 1.x),
+and determinism — a fixed `seed` with `deterministic=True` produces
+byte-identical artifacts across repeated fits *and* across `n_jobs` thread
+counts. The Rust crates remain internal and unpublished; exact floating-point
+values across releases and parameters marked experimental
+(`dro_robust_split`) are explicitly out of scope.
+
+**Breaking default changes.** `n_estimators` 6→100; `lambdarank_truncation_level`
+None→30 (matching LightGBM); new `dart_skip_drop` defaulting to 0.5;
+`predict_proba` no longer rounds to 7 decimals and `predict_log_proba` is now
+exactly `log(predict_proba)`.
+
+**Correctness fixes.** PL leaves could diverge at `lambda_l2=0` (training RMSE
+~1.08e6 → 0.19) — the effective ridge is now floored relative to the mean
+diagonal of `XᵀHX`, and a leaf whose bounded output would exceed
+`max_abs_leaf_value` falls back to a scalar leaf. SHAP routed any model with
+≤25 distinct split features through brute-force O(2^N) Shapley; TreeSHAP is
+exact and now used everywhere, with rows explained in parallel (18.2 s →
+0.015 s on a 50-tree, 12-feature model over 200 rows). `feature_bundling="exact"`
+now warns instead of silently training unbundled.
+
+**Testing.** New per-mode quality gate (`benchmarks/mode_quality_gate.py`, in
+CI) trains 21 mode configurations on fixed seeds and asserts each beats the
+constant predictor and stays within a factor of the plain-boosting baseline —
+the class of regression byte-equivalence tests structurally cannot catch. The
+perf-regression gate gained a 50k×40 scenario so its scaling check covers the
+histogram-dominated regime.
 
 ## What Shipped In v0.12.10
 
@@ -973,15 +1076,29 @@ Python API surface changes.
 
 ## Longer-Term Themes
 
-- Joint shared-tree multi-label ranking (one ensemble updating all label
-  predictions simultaneously) — the v0.7.1 `MultiLabelGBMRanker` is a
-  K-independent-rankers wrapper; a shared-tree engine is a v0.7.2+ follow-up.
-- Path-walk alignment between SHAP and the predictor for piecewise-linear
-  leaves (so strict additivity holds on continuous-feature artifacts).
-- MorphBoost EMA snapshot persisted in the warm-start artifact so resumed
-  training does not restart the EMA cold.
-- Dart / GOSS boosting modes.
-- GPU backend.
+Every item previously listed here (joint shared-tree multi-label ranking,
+SHAP/predictor path-walk alignment for PL leaves, MorphBoost EMA warm-start
+persistence, DART and GOSS boosting) shipped between v0.7.2 and v0.12.x. The
+current post-1.0 themes are:
+
+- **Parallel scaling.** The headline performance opportunity. Measured on a
+  10-core machine at 250k×50: `n_jobs=1` takes 4.64 s and unlimited threads
+  2.40 s — a 1.9× speedup on 10 cores, against LightGBM's 1.44 s. The
+  single-threaded work is competitive; thread utilization is not. Candidate
+  work: interleaved gradient/hessian histogram layout, in-place per-tree row
+  partitioning, and deeper node-level parallelism. See the
+  [v1.0 readiness resolutions](../reviews/2026-08-29-v1.0-prep-resolutions.md)
+  §2.4.
+- **Bundle-aware split scanning.** Exclusive feature bundling currently reduces
+  storage and histogram memory traffic but not split-search work, because
+  per-original-feature histograms are still materialized and scanned, so it is
+  not a wall-clock speedup. Realizing the usual EFB win needs the split scanner
+  to consume bundles directly — which also forfeits the current
+  byte-identical-artifact guarantee between bundled and unbundled fits, so it
+  needs its own validation cycle. Modal-bin bundle discovery (making EFB
+  reachable under the default quantile binning) is only worth doing after this.
+- **GPU backend.** The `BackendOps` trait exists for this; only `CpuBackend` is
+  implemented.
 
 ## Planning Style
 

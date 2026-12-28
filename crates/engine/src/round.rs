@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use alloygbm_core::{BinnedMatrix, PartitionResult};
+use rayon::prelude::*;
 
 use crate::error::{EngineError, EngineResult};
 use crate::tree_node::decode_tree_node_id;
@@ -116,6 +117,13 @@ pub(crate) fn apply_weighted_round_to_predictions_and_accumulator(
     )
 }
 
+/// Row count below which complement replay stays on the serial path.
+///
+/// Under this many rows the rayon fork/join costs more than the replay saves.
+/// Both paths produce bit-identical predictions, so this threshold -- and the
+/// thread count it is compared against -- only affect speed, never results.
+const REPLAY_PARALLEL_MIN_ROWS: usize = 4_096;
+
 pub(crate) fn apply_weighted_round_to_rows(
     predictions: &mut [f32],
     binned_matrix: &BinnedMatrix,
@@ -130,6 +138,49 @@ pub(crate) fn apply_weighted_round_to_rows(
         return Ok(());
     }
     let missing_bin = binned_matrix.missing_bin();
+
+    // Complement replay is a pure scatter: every row writes only its own
+    // prediction slot, and the stumps for a given row are replayed in the
+    // same order however the work is divided. Splitting it across threads is
+    // therefore bit-identical to the serial loop -- there is no cross-row
+    // reduction whose associativity could shift, so unlike histogram
+    // accumulation this needs no fixed chunk width to stay deterministic.
+    //
+    // The split works by chunking the *output* slice and binary-searching each
+    // chunk's slice of `row_indices`, which requires the indices to be sorted.
+    // Every producer in `sampling.rs` sorts them, but the check is O(n) against
+    // an O(n * depth) replay, so verify rather than assume and fall back to the
+    // serial loop if a future caller passes an unsorted list.
+    let parallel = row_indices.len() >= REPLAY_PARALLEL_MIN_ROWS
+        && rayon::current_num_threads() > 1
+        && row_indices.is_sorted();
+
+    if parallel {
+        let threads = rayon::current_num_threads();
+        let chunk_rows = predictions.len().div_ceil(threads * 4).max(1);
+        predictions.par_chunks_mut(chunk_rows).enumerate().for_each(
+            |(chunk_index, chunk_predictions)| {
+                let chunk_start = chunk_index * chunk_rows;
+                let chunk_end = chunk_start + chunk_predictions.len();
+                let lo = row_indices.partition_point(|&row| (row as usize) < chunk_start);
+                let hi = row_indices.partition_point(|&row| (row as usize) < chunk_end);
+                for &row_index in &row_indices[lo..hi] {
+                    let row_index = row_index as usize;
+                    let prediction = &mut chunk_predictions[row_index - chunk_start];
+                    replay_round_row(
+                        row_index,
+                        binned_matrix,
+                        &stump_by_local,
+                        missing_bin,
+                        raw_features,
+                        |_, leaf_value| *prediction += factor * leaf_value,
+                    );
+                }
+            },
+        );
+        return Ok(());
+    }
+
     for &row_index in row_indices {
         let row_index = row_index as usize;
         let prediction = &mut predictions[row_index];
@@ -146,7 +197,7 @@ pub(crate) fn apply_weighted_round_to_rows(
 }
 
 #[inline]
-fn binned_split_went_left(stump: &TrainedStump, bin: u16, missing_bin: u16) -> bool {
+pub(crate) fn binned_split_went_left(stump: &TrainedStump, bin: u16, missing_bin: u16) -> bool {
     if bin == missing_bin {
         stump.split.default_left
     } else if stump.split.is_categorical {
@@ -164,21 +215,82 @@ fn binned_split_went_left(stump: &TrainedStump, bin: u16, missing_bin: u16) -> b
     }
 }
 
+/// Local node id of the terminal leaf `row_index` lands in, routed like the
+/// predictor (learned missing direction, native categorical bitsets).
+/// `stump_at` returns the split stored at a local node id, if any.
+#[inline]
+pub(crate) fn terminal_local_node_for_row<'a>(
+    row_index: usize,
+    binned_matrix: &BinnedMatrix,
+    stump_at: impl Fn(u32) -> Option<&'a TrainedStump>,
+    missing_bin: u16,
+) -> u32 {
+    let mut local_id = 0_u32;
+    while let Some(stump) = stump_at(local_id) {
+        debug_assert!(
+            local_id < u32::MAX / 2,
+            "local node id {local_id} overflows"
+        );
+        let feature_index = stump.split.feature_index as usize;
+        let bin = binned_matrix.col_bin(feature_index * binned_matrix.row_count + row_index);
+        local_id = if binned_split_went_left(stump, bin, missing_bin) {
+            local_id * 2 + 1
+        } else {
+            local_id * 2 + 2
+        };
+    }
+    local_id
+}
+
+/// One round's stumps laid out for replay: each node holds its stump and the
+/// array indices of its two children, so walking a row down the tree chases
+/// array indices instead of hashing a local node id at every level.
+struct ReplayTree<'a> {
+    nodes: Vec<ReplayNode<'a>>,
+    root: u32,
+}
+
+struct ReplayNode<'a> {
+    stump: &'a TrainedStump,
+    /// `[left, right]` child indices into `nodes`, `NO_REPLAY_NODE` for a leaf.
+    children: [u32; 2],
+}
+
+const NO_REPLAY_NODE: u32 = u32::MAX;
+
 fn build_stump_lookup(
     stumps: &[TrainedStump],
     feature_count: usize,
-) -> EngineResult<HashMap<u32, &TrainedStump>> {
+) -> EngineResult<ReplayTree<'_>> {
     validate_stump_contracts(stumps, feature_count)?;
-    let mut stump_by_local: HashMap<u32, &TrainedStump> = HashMap::with_capacity(stumps.len());
-    for stump in stumps {
+    let mut index_by_local: HashMap<u32, u32> = HashMap::with_capacity(stumps.len());
+    for (index, stump) in stumps.iter().enumerate() {
         let (_, local_id) = decode_tree_node_id(stump.split.node_id);
-        if stump_by_local.insert(local_id, stump).is_some() {
+        if index_by_local.insert(local_id, index as u32).is_some() {
             return Err(EngineError::ContractViolation(format!(
                 "duplicate local node id {local_id} in replay round"
             )));
         }
     }
-    Ok(stump_by_local)
+    let child = |local_id: u32, offset: u32| {
+        local_id
+            .checked_mul(2)
+            .and_then(|id| id.checked_add(offset))
+            .and_then(|id| index_by_local.get(&id).copied())
+            .unwrap_or(NO_REPLAY_NODE)
+    };
+    let nodes = stumps
+        .iter()
+        .map(|stump| {
+            let (_, local_id) = decode_tree_node_id(stump.split.node_id);
+            ReplayNode {
+                stump,
+                children: [child(local_id, 1), child(local_id, 2)],
+            }
+        })
+        .collect();
+    let root = index_by_local.get(&0).copied().unwrap_or(NO_REPLAY_NODE);
+    Ok(ReplayTree { nodes, root })
 }
 
 fn validate_stump_contracts(stumps: &[TrainedStump], feature_count: usize) -> EngineResult<()> {
@@ -266,16 +378,15 @@ fn validate_restricted_replay_inputs(
 fn replay_round_row(
     row_index: usize,
     binned_matrix: &BinnedMatrix,
-    stump_by_local: &HashMap<u32, &TrainedStump>,
+    tree: &ReplayTree<'_>,
     missing_bin: u16,
     raw_features: Option<(&[f32], usize)>,
     mut apply_stump: impl FnMut(&TrainedStump, f32),
 ) {
-    let mut local_id = 0_u32;
-    loop {
-        let Some(stump) = stump_by_local.get(&local_id) else {
-            break;
-        };
+    let mut node_index = tree.root;
+    while node_index != NO_REPLAY_NODE {
+        let node = &tree.nodes[node_index as usize];
+        let stump = node.stump;
         let feature_index = stump.split.feature_index as usize;
         let bin = binned_matrix.col_bin(feature_index * binned_matrix.row_count + row_index);
         let went_left = binned_split_went_left(stump, bin, missing_bin);
@@ -285,11 +396,7 @@ fn replay_round_row(
             evaluate_leaf_for_row(&stump.right_leaf_value, row_index, raw_features)
         };
         apply_stump(stump, leaf_value);
-        local_id = if went_left {
-            local_id * 2 + 1
-        } else {
-            local_id * 2 + 2
-        };
+        node_index = node.children[usize::from(!went_left)];
     }
 }
 
@@ -1055,5 +1162,216 @@ mod tests {
     fn scaled_prediction_buffer_rejects_prediction_contribution_length_mismatch() {
         let result = apply_scaled_prediction_buffer(&mut [0.0, 0.0], &[1.0], 1.0);
         assert!(matches!(result, Err(EngineError::ContractViolation(_))));
+    }
+
+    fn binary_leaf_optimum(targets: &[f32], l2: f32) -> f32 {
+        // Solve sum(sigmoid(v) - y) + l2 * v = 0 by bisection.
+        let (mut lo, mut hi) = (-50.0_f64, 50.0_f64);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            let p = 1.0 / (1.0 + (-mid).exp());
+            let g: f64 = targets.iter().map(|&y| p - y as f64).sum::<f64>() + l2 as f64 * mid;
+            if g > 0.0 { hi = mid } else { lo = mid }
+        }
+        (0.5 * (lo + hi)) as f32
+    }
+
+    #[test]
+    fn binary_newton_refinement_converges_to_the_regularized_leaf_optimum() -> EngineResult<()> {
+        // Rows 0,1 (bin 0) and the missing row 2 go left (default_left);
+        // row 3 (bin 2) goes right. Left is pure positive, right negative.
+        let binned =
+            BinnedMatrix::new(4, 1, 2, vec![0, 0, MISSING_BIN_U8, 2]).expect("valid binned matrix");
+        let targets = [1.0, 1.0, 1.0, 0.0];
+        let predictions = [0.0_f32; 4];
+        let (l2, lr) = (1.0_f32, 0.1_f32);
+        // Builder's single step from p = 0.5: -G / (H + l2), scaled by lr.
+        let left_one_step = 1.5 / (0.75 + l2) * lr;
+        let right_one_step = -0.5 / (0.25 + l2) * lr;
+        let mut stumps = vec![TrainedStump::new_unweighted(
+            scalar_split(1, true, false, None),
+            LeafValue::Scalar(left_one_step),
+            LeafValue::Scalar(right_one_step),
+        )];
+
+        let mut candidate = predictions.to_vec();
+        apply_tree_to_binned_predictions(&mut candidate, &binned, &stumps, None)?;
+        crate::leaf_refinement::refine_binary_newton_leaf_values(
+            &mut stumps,
+            &binned,
+            &predictions,
+            &mut candidate,
+            &targets,
+            None,
+            l2,
+            0.0,
+            lr,
+            50,
+            100.0,
+        )?;
+        // The candidate scores now carry the refined tree.
+        let mut replayed = predictions.to_vec();
+        apply_tree_to_binned_predictions(&mut replayed, &binned, &stumps, None)?;
+        assert_close(&candidate, &replayed);
+
+        let left = stumps[0].left_leaf_value.as_scalar() / lr;
+        let right = stumps[0].right_leaf_value.as_scalar() / lr;
+        assert!(
+            (left - binary_leaf_optimum(&targets[..3], l2)).abs() < 1e-4,
+            "{left}"
+        );
+        assert!(
+            (right - binary_leaf_optimum(&targets[3..], l2)).abs() < 1e-4,
+            "{right}"
+        );
+        // The single step undershoots both leaves.
+        assert!(left > left_one_step / lr && right < right_one_step / lr);
+        Ok(())
+    }
+
+    #[test]
+    fn binary_newton_refinement_carries_the_per_row_hessian_offset() -> EngineResult<()> {
+        // A per-row GRN term must damp the extra steps too, or they undo it
+        // on pure leaves where the logistic Hessian vanishes.
+        let binned =
+            BinnedMatrix::new(4, 1, 2, vec![0, 0, MISSING_BIN_U8, 2]).expect("valid binned matrix");
+        let targets = [1.0, 1.0, 1.0, 0.0];
+        let predictions = [0.0_f32; 4];
+        let lr = 0.1_f32;
+        let refined_left = |offset: f32| -> EngineResult<f32> {
+            let mut stumps = vec![TrainedStump::new_unweighted(
+                scalar_split(1, true, false, None),
+                LeafValue::Scalar(0.1),
+                LeafValue::Scalar(-0.1),
+            )];
+            let mut candidate = predictions.to_vec();
+            apply_tree_to_binned_predictions(&mut candidate, &binned, &stumps, None)?;
+            crate::leaf_refinement::refine_binary_newton_leaf_values(
+                &mut stumps,
+                &binned,
+                &predictions,
+                &mut candidate,
+                &targets,
+                None,
+                0.0,
+                offset,
+                lr,
+                2,
+                100.0,
+            )?;
+            Ok(stumps[0].left_leaf_value.as_scalar())
+        };
+        let plain = refined_left(0.0)?;
+        let damped = refined_left(5.0)?;
+        assert!(damped > 0.1 && damped < plain, "{damped} vs {plain}");
+        Ok(())
+    }
+
+    #[test]
+    fn binary_newton_refinement_does_not_depend_on_thread_count() -> EngineResult<()> {
+        // Enough rows for many parallel chunks, with gradients of mixed
+        // magnitude so a different summation order would change the bits.
+        let rows = 50_000;
+        let bins: Vec<u8> = (0..rows).map(|row| (row % 3) as u8).collect();
+        let binned = BinnedMatrix::new(rows, 1, 3, bins).expect("valid binned matrix");
+        let targets: Vec<f32> = (0..rows)
+            .map(|row| ((row * 7919) % 5 < 2) as u8 as f32)
+            .collect();
+        let predictions: Vec<f32> = (0..rows)
+            .map(|row| ((row * 104_729) % 1000) as f32 / 97.0 - 5.0)
+            .collect();
+        let refine = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("thread pool builds")
+                .install(|| {
+                    let mut stumps = vec![TrainedStump::new_unweighted(
+                        scalar_split(0, true, false, None),
+                        LeafValue::Scalar(0.01),
+                        LeafValue::Scalar(-0.01),
+                    )];
+                    let mut candidate = predictions.clone();
+                    apply_tree_to_binned_predictions(&mut candidate, &binned, &stumps, None)?;
+                    crate::leaf_refinement::refine_binary_newton_leaf_values(
+                        &mut stumps,
+                        &binned,
+                        &predictions,
+                        &mut candidate,
+                        &targets,
+                        None,
+                        3.0,
+                        0.0,
+                        0.1,
+                        2,
+                        100.0,
+                    )?;
+                    Ok::<_, EngineError>((stumps, candidate))
+                })
+        };
+        let (one_stumps, one_scores) = refine(1)?;
+        for threads in [2, 3, 8] {
+            let (stumps, scores) = refine(threads)?;
+            assert_eq!(stumps, one_stumps, "{threads} threads");
+            assert_eq!(scores, one_scores, "{threads} threads");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn binary_newton_refinement_bounds_the_scaled_leaf_like_the_builder() -> EngineResult<()> {
+        // A pure-positive leaf wants a large value; the cap applies to the
+        // learning-rate-scaled leaf, as in the tree builder.
+        let binned = BinnedMatrix::new(4, 1, 2, vec![0, 0, 0, 2]).expect("valid binned matrix");
+        let (lr, cap) = (0.1_f32, 0.2_f32);
+        let mut stumps = vec![TrainedStump::new_unweighted(
+            scalar_split(1, true, false, None),
+            LeafValue::Scalar(0.1),
+            LeafValue::Scalar(-0.1),
+        )];
+        let predictions = [0.0_f32; 4];
+        let mut candidate = predictions.to_vec();
+        apply_tree_to_binned_predictions(&mut candidate, &binned, &stumps, None)?;
+        crate::leaf_refinement::refine_binary_newton_leaf_values(
+            &mut stumps,
+            &binned,
+            &predictions,
+            &mut candidate,
+            &[1.0, 1.0, 1.0, 0.0],
+            None,
+            0.01,
+            0.0,
+            lr,
+            50,
+            cap,
+        )?;
+        assert!((stumps[0].left_leaf_value.as_scalar() - cap).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn binary_newton_refinement_with_zero_steps_is_a_no_op() -> EngineResult<()> {
+        let binned = BinnedMatrix::new(2, 1, 2, vec![0, 2]).expect("valid binned matrix");
+        let original = vec![TrainedStump::new_unweighted(
+            scalar_split(1, true, false, None),
+            LeafValue::Scalar(0.3),
+            LeafValue::Scalar(-0.2),
+        )];
+        let mut stumps = original.clone();
+        crate::leaf_refinement::refine_binary_newton_leaf_values(
+            &mut stumps,
+            &binned,
+            &[0.0, 0.0],
+            &mut [0.3, -0.2],
+            &[1.0, 0.0],
+            None,
+            3.0,
+            0.0,
+            0.1,
+            0,
+            100.0,
+        )?;
+        assert_eq!(stumps, original);
+        Ok(())
     }
 }

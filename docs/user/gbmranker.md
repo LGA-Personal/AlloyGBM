@@ -1,315 +1,169 @@
-# GBMRanker
+# GBMRanker and MultiLabelGBMRanker
 
-`GBMRanker` is the learning-to-rank estimator in AlloyGBM.
-
-## Overview
-
-`GBMRanker` is a dedicated estimator shell over AlloyGBM's shared native
-training core. It deliberately does not claim generic regressor or classifier
-semantics. All ranking objectives require query group identifiers to be passed
-in `fit()`. Data is sorted by group internally.
-
-Generic scikit-learn checks cannot provide mandatory query groups. AlloyGBM's
-test suite therefore runs the applicable checks through a test-only adapter
-that supplies deterministic groups, while direct tests preserve the public
-`fit(X, y, *, group=...)` contract. Scikit-learn 1.8 and 1.9 are certified;
-there are no AlloyGBM-specific check exclusions. Sparse matrices remain
-unsupported.
-
-## Quick Example
+`GBMRanker` learns to order documents within queries. `MultiLabelGBMRanker`
+ranks against several relevance labels at once. Both need to know which rows
+belong to the same query.
 
 ```python
 from alloygbm import GBMRanker, ndcg
 
-model = GBMRanker(
-    ranking_objective="rank:ndcg",
-    learning_rate=0.05,
-    max_depth=6,
-    n_estimators=300,
-    deterministic=True,
-    seed=7,
-)
-model.fit(X_train, y_train, group=query_ids_train)
-
-scores = model.predict(X_test)
-print("NDCG@10:", ndcg(y_test, scores, group=query_ids_test, k=10))
+ranker = GBMRanker(ranking_objective="rank:ndcg", seed=7)
+ranker.fit(X_train, relevance_train, group=query_ids_train)
+scores = ranker.predict(X_test)
+print(ndcg(relevance_test, scores, group=query_ids_test, k=10))
 ```
 
-## Ranking Objectives
+## Groups
 
-- `"rank:pairwise"` -- Pairwise logistic loss (RankNet)
-- `"rank:ndcg"` -- LambdaMART with NDCG weighting (default)
-- `"rank:xendcg"` -- Cross-entropy approximation to NDCG
-- `"queryrmse"` -- Query-grouped RMSE
-- `"yetirank"` -- YetiRank (stochastic NDCG-weighted pairwise)
+`group` is required by `GBMRanker.fit` and can be either:
 
-As of v0.12.8, `GBMRanker` also accepts the regression objectives inherited from
-`GBMRegressor` via `ranking_objective=`:
+- one non-negative integer query ID per row (rows of a query do not have to be
+  adjacent; AlloyGBM sorts them internally with a stable sort), or
+- LightGBM-style group sizes: a shorter list of positive counts that sum to
+  the number of rows, describing consecutive blocks.
 
-- `"poisson"` -- Poisson deviance (count regression; `predict()` returns `exp(raw)`)
-- `"gamma"` -- Gamma deviance (strictly positive regression; log-link)
-- `"tweedie"` -- Tweedie deviance (compound Poisson-Gamma; log-link, `tweedie_variance_power` ∈ (1, 2))
-- `"quantile"` -- Quantile regression (pinball loss, `quantile_alpha` ∈ (0.0, 1.0))
+With `eval_set`, pass `eval_group` in the same form. Float IDs are truncated to
+integers, so pass integer IDs.
 
-These do not use the query `group` for their gradient (it is still required by
-`fit()` for API consistency) and return predictions on the natural scale.
+## Objectives
 
-## Parameters
+`ranking_objective` (default `"rank:ndcg"`):
 
-### Ranker-Specific
+| Value | Method | Early-stopping loss |
+| --- | --- | --- |
+| `"rank:ndcg"` | LambdaMART with NDCG weighting | 1 - mean NDCG |
+| `"rank:pairwise"` | RankNet pairwise logistic loss | pairwise logistic loss |
+| `"rank:xendcg"` | Cross-entropy approximation to NDCG (XE-NDCG) | cross-entropy |
+| `"queryrmse"` | RMSE after removing each query's mean | mean per-query RMSE |
+| `"yetirank"` | YetiRank as published and used by CatBoost: pairwise logistic loss over neighbours in 10 noise-perturbed rankings per query, weighted by label gap with 0.85 position decay | 1 - mean NDCG |
+| `"rank:ndcg_smoothed"` | LambdaMART on noise-smoothed scores; this was called `"yetirank"` before 1.0 | 1 - mean NDCG |
+| `"poisson"`, `"gamma"`, `"tweedie"`, `"quantile"` | The regression objectives of [GBMRegressor](gbmregressor.md#objectives) | the objective's loss |
 
-- `ranking_objective: str = "rank:ndcg"`
-  - The ranking loss function. Must be one of the supported objectives above.
-- `ranking_sigma: float = 1.0`
-  - Sigmoid sharpness for `"rank:pairwise"`, `"rank:ndcg"`, and `"yetirank"`.
-    Higher values make pairwise score margins steeper. Must be finite and
-    greater than zero.
-- `lambdarank_truncation_level: int | None = None`
-  - For `"rank:ndcg"`, score only LambdaMART pairs where at least one document
-    is currently ranked in the top-k positions for its query. `None` preserves
-    all-pairs behavior.
-- `lambdarank_normalize: bool = False`
-  - For `"rank:ndcg"`, apply per-query LambdaMART lambda normalization. This
-    can help with unbalanced query groups. `False` preserves the original
-    unnormalized objective.
+The NDCG in the early-stopping loss is computed over the full list (no
+cutoff). The regression objectives ignore `group` in their gradients but
+`fit` still requires it; GLM objectives return `exp(raw)` from `predict`.
 
-### Inherited
+Ranker-specific parameters:
 
-All other parameters are inherited from `GBMRegressor` (learning rate, depth,
-regularization, etc.). This includes:
-- `leaf_solver="dro"` for robust scalar leaves (see
-  [GBMRegressor — DRO Leaf Solver](gbmregressor.md#dro-leaf-solver)). It
-  requires `leaf_model="constant"`.
-- `neutralization="per_round_gradient"` or `neutralization="split_penalty"` with
-  `fit(..., factor_exposures=F)` for training-time factor/gradient
-  neutralization. `neutralization="pre_target"` is rejected for rankers because
-  target residualization is not well-defined for ranking relevance.
-  `factor_exposure_transform="center"` / `"standardize"` may be used to
-  preprocess exposure columns before projection; active `split_penalty`
-  defaults to effective `"standardize"` preprocessing. See
-  [GBMRegressor — Factor-Neutral Boosting](gbmregressor.md#factor-neutral-boosting).
-- `leaf_model="linear"` for piecewise-linear leaves (see
-  [GBMRegressor — Piecewise-Linear Leaves](gbmregressor.md#piecewise-linear-leaves)).
-  Pair with `lambda_l2 >= 0.01` for weight stability.
-- `training_mode="morph"` and the MorphBoost / LR-schedule parameters
-  (`morph_rate`, `evolution_pressure`, `morph_warmup_iters`, `info_score_weight`,
-  `depth_penalty_base`, `balance_penalty`, `lr_schedule`, `lr_warmup_frac`).
-  `leaf_model="linear"` and `training_mode="morph"` can be combined.
-  See [MorphBoost](morphboost.md) for the full reference.
-- `interaction_constraints=[[...]]` for LightGBM-compatible interaction
-  constraints across both level-wise and leaf-wise tree builders (see
-  [GBMRegressor — Constraints](gbmregressor.md#constraints)).
-- `warm_start=True` / `init_model` for incremental training. Neutralized
-  warm-start is supported when the caller resupplies the same
-  `factor_exposures` matrix used for the initial fit.
-- `boosting_mode="goss"` with `goss_top_rate` / `goss_other_rate` for
-  LightGBM-style gradient-based one-side sampling, or
-  `boosting_mode="dart"` with `dart_drop_rate` / `dart_max_drop` /
-  `dart_normalize_type` / `dart_sample_type` for Dropouts-meet-MART
-  (see [GBMRegressor — Boosting Mode](gbmregressor.md#boosting-mode)).
+- `ranking_sigma=1.0`: sigmoid scale for `rank:pairwise`, `rank:ndcg`,
+  `rank:ndcg_smoothed` and `yetirank`; larger values make score margins
+  steeper.
+- `lambdarank_truncation_level=30`: for `rank:ndcg`, only pairs with at least
+  one document in a query's current top 30 contribute (LightGBM's default).
+  `None` uses all pairs, which costs `O(n^2)` per query. Raise it, or use
+  `None`, for large groups such as financial cross-sections when ranking
+  quality matters more than fit time.
+- `lambdarank_normalize=True`: for `rank:ndcg`, normalize each query's
+  gradients, which helps when query sizes vary a lot. `False` gives the
+  unnormalized objective.
 
-```python
-# MorphBoost on ranking
-model = GBMRanker(
-    ranking_objective="rank:ndcg",
-    n_estimators=300,
-    learning_rate=0.05,
-    training_mode="morph",
-    seed=7,
-)
-model.fit(X_train, y_train, group=query_ids_train)
-```
+## Behaviour to know
 
-## Methods
-
-### `fit(X, y, *, group, eval_set=None, eval_group=None, factor_exposures=None, ...)`
-
-Trains the ranker.
-
-- `X` -- feature matrix (n_samples, n_features)
-- `y` -- relevance labels (higher = more relevant). Can be graded (e.g. 0-4) or
-  binary.
-- `group` -- per-row query group identifiers. **Required.** All rows with the
-  same group ID belong to the same query.
-- `factor_exposures` -- optional row-aligned factor matrix required when
-  neutralization is active. The ranker applies the same internal group sorting
-  to factor rows as it applies to `X`, `y`, and `group`.
-- `eval_set` -- optional validation data `(X_val, y_val)`
-- `eval_group` -- query group IDs for the validation set. Required when
-  `eval_set` is provided.
-
-### `predict(X) -> np.ndarray`
-
-Returns a one-dimensional NumPy array of raw relevance scores (higher = more
-relevant). No post-transform is applied for ranking objectives. Use these scores
-to rank documents within a query.
+- **Sample weights.** `rank:ndcg`, `rank:pairwise`, `rank:xendcg`,
+  `rank:ndcg_smoothed` and `yetirank` ignore `sample_weight` and warn;
+  `queryrmse` and the regression objectives use it.
+- **Defaults.** Automatic rounds work as for the other estimators, with a
+  holdout of whole query groups. `max_depth="auto"` is 6 for ranking
+  objectives and 4 for the GLM and quantile objectives. The auto policy adds
+  no leaf regularization for ranking.
+- **`predict`** returns a 1-D `float32` array of scores; only their order
+  within a query matters (except for GLM objectives, where they are expected
+  values).
+- **`score`** is inherited from `GBMRegressor` and returns R² against the
+  relevance labels, which is rarely meaningful for ranking. Use
+  `alloygbm.ndcg`.
+- **`fit`** accepts the keyword arguments of
+  [`GBMRegressor.fit`](gbmregressor.md#fitting) except `time_limit`, plus
+  `group` and `eval_group`. Callbacks work.
+- `neutralization="pre_target"` is rejected; the other neutralization modes
+  work, and factor exposures are reordered with the rows.
 
 ## Evaluation
 
-Use `ndcg(...)` for ranking evaluation:
+`alloygbm.ndcg(y_true, y_score, *, group, k=None)` uses gain `2^rel - 1` and
+expects each query's rows to be contiguous (sort by query first if needed). A
+query whose labels are all equal scores 1.0.
 
 ```python
 from alloygbm import ndcg
 
-# Full NDCG
-score = ndcg(y_test, predictions, group=query_ids_test)
-
-# NDCG@k (top-k positions only)
-score_at_5 = ndcg(y_test, predictions, group=query_ids_test, k=5)
-score_at_10 = ndcg(y_test, predictions, group=query_ids_test, k=10)
+ndcg(relevance, scores, group=query_ids)        # full-list NDCG
+ndcg(relevance, scores, group=query_ids, k=10)  # NDCG@10
 ```
 
-## Early Stopping
+## MultiLabelGBMRanker
 
-Early stopping monitors NDCG on the validation set when `eval_set` is provided:
-
-```python
-model = GBMRanker(
-    ranking_objective="rank:ndcg",
-    n_estimators=2000,
-    early_stopping_rounds=50,
-    deterministic=True,
-    seed=7,
-)
-model.fit(
-    X_train, y_train,
-    group=query_ids_train,
-    eval_set=(X_valid, y_valid),
-    eval_group=query_ids_valid,
-)
-print(model.best_iteration_)
-```
-
-## Group Format
-
-The `group` parameter accepts per-row group identifiers (e.g. query IDs) or a
-shorter sequence of positive contiguous query sizes whose sum equals the row
-count. Both forms are normalized to per-row IDs before AlloyGBM sorts by group,
-so rows do not need to be pre-sorted.
+`MultiLabelGBMRanker` takes `y` shaped `(n_rows, n_labels)`, for example
+clicks and purchases, and `predict` returns the same shape.
 
 ```python
-# Per-row group IDs (AlloyGBM format)
-group = [0, 0, 0, 1, 1, 2, 2, 2, 2]
-
-# Equivalent contiguous query sizes
-group = [3, 2, 4]
-```
-
-## Current Scope
-
-- 5 ranking objectives implemented natively in Rust, plus the 4 inherited
-  regression objectives (`poisson`, `gamma`, `tweedie`, `quantile`) as of v0.12.8
-- Single-label per `GBMRanker`. For multi-output ranking
-  (`y` shaped `(n_rows, n_labels)`, `predict` returns the same shape) use
-  `MultiLabelGBMRanker`, which trains one independent `GBMRanker` per label
-  by default (sharing `group` / `factor_exposures` / kwargs and supporting
-  per-label `ranking_objective` lists), and can opt into joint shared-tree
-  training with `multi_label_mode="joint"` (v0.10.1+). See the
-  *Multi-Output Ranking* section below for both modes.
-- Group identifiers must be unsigned integers
-
-## Multi-Output Ranking — `MultiLabelGBMRanker`
-
-```python
-from alloygbm import MultiLabelGBMRanker, ndcg
 import numpy as np
+from alloygbm import MultiLabelGBMRanker
 
-# y shaped (n_rows, n_labels), one column per label
-y_train = np.column_stack([clicks_train, conversions_train])
-
-model = MultiLabelGBMRanker(
-    ranking_objective=["rank:ndcg", "rank:pairwise"],
-    learning_rate=0.05,
-    n_estimators=300,
-    seed=7,
-)
-model.fit(X_train, y_train, group=query_ids_train)
-
-scores = model.predict(X_test)  # shape (n_rows, n_labels)
+Y = np.column_stack([clicks, purchases])
+model = MultiLabelGBMRanker(ranking_objective=["rank:ndcg", "rank:pairwise"])
+model.fit(X, Y, group=query_ids)
+scores = model.predict(X)             # shape (n_rows, 2)
 ```
 
-`ranking_objective` may be a single string (broadcast to every label) or a
-list with one objective per label. `save_model` / `load_model` round-trip
-the wrapper, and `eval_set` y-columns are sliced per label so early
-stopping and custom eval metrics work end-to-end.
+Constructor: `ranking_labels=None` (optional label names),
+`ranking_objective` (one string, or one per label), `multi_label_mode`
+(`"independent"` or `"joint"`), and any other `GBMRanker` parameter as a
+keyword. `MultiLabelGBMRanker` does not use automatic rounds: unless you pass
+integers it trains 100 rounds at learning rate 0.1 per label. It has no
+`score` or `apply`.
 
-### Training modes
+### Independent mode (default)
 
-The `multi_label_mode` constructor argument selects the shared-tree
-strategy:
+One `GBMRanker` per label, each receiving the same keyword arguments, `group`
+and fit arguments; `eval_set` labels are split per column and callbacks run
+once per label. Anything `GBMRanker` supports works here.
+`feature_importances` averages each label's importances.
 
-- **`"independent"`** (default, ≥ v0.7.1) — K separate `GBMRanker`
-  instances share `group` and `factor_exposures`. Every per-label
-  feature (warm-start, neutralization, MorphBoost, PL leaves, DRO,
-  interaction constraints, custom eval metrics) flows through unchanged.
-- **`"joint"`** (≥ v0.10.1) — single shared tree ensemble with per-leaf
-  K-output values, trained by `engine::joint::fit_joint_multi_output`.
-  Splits are chosen using the per-output sum-of-gains
-  `Σₖ (G_L_k²/(H_L_k+λ) + G_R_k²/(H_R_k+λ) − G_k²/(H_k+λ))`. Joint
-  mode is more efficient when labels share signal. As of v0.10.4,
-  joint mode supports `tree_growth="leaf"` + `max_leaves`,
-  `interaction_constraints`, `min_split_gain`, `row_subsample`,
-  `col_subsample`, native-categorical splits
-  (`categorical_feature_indices` + `max_cat_threshold`),
-  `boosting_mode="goss"` / `boosting_mode="dart"`, `warm_start=True`
-  + `init_model=...`, `training_mode="morph"` with the full MorphBoost
-  kwarg surface (`morph_rate`, `evolution_pressure`,
-  `morph_warmup_iters`, `info_score_weight`, `depth_penalty_base`,
-  `balance_penalty`, `lr_schedule`, `lr_warmup_frac`),
-  `leaf_solver="dro"` with `dro_radius` / `dro_metric` (v0.10.5+),
-  factor neutralization (v0.10.6+: `neutralization=` +
-  `factor_exposures=` for all three modes — `pre_target`,
-  `per_round_gradient`, `split_penalty`),
-  `ranking_sigma` for joint `rank:pairwise` / `rank:ndcg` objectives,
-  `lambdarank_truncation_level` for joint `rank:ndcg`, and
-  `lambdarank_normalize` for joint `rank:ndcg`,
-  and the built-in `squared_error` / `queryrmse` / `rank:pairwise` /
-  `rank:ndcg` / `rank:xendcg` objectives. The joint trainer has
-  reached full feature parity with the single-output path.
+### Joint mode
 
-#### Joint-mode kwargs reference (v0.10.6)
+`multi_label_mode="joint"` grows one set of trees shared by all labels: each
+split is scored on the sum of the per-label gains and each leaf stores one
+value per label. It is cheaper than independent mode and can share structure
+between labels, but supports less:
 
-| Parameter | Type | Default | Notes |
-|-----------|------|---------|-------|
-| `training_mode` | str | `"manual"` | `"manual"` or `"morph"` (MorphBoost). |
-| `morph_rate` | float | `0.5` | MorphBoost shrinkage rate per iteration. |
-| `evolution_pressure` | float | `1.0` | Blend between standard and morph gain. |
-| `morph_warmup_iters` | int | `20` | Rounds before morph gain ramps in fully. |
-| `info_score_weight` | float | `0.1` | Weight for the information-theoretic blend term. |
-| `depth_penalty_base` | float | `0.9` | Base for per-leaf depth penalty `base^(depth/3)`. |
-| `balance_penalty` | float | `0.0` | Penalty for unbalanced splits in MorphBoost. |
-| `lr_schedule` | str | `"constant"` | `"constant"` or `"warmup_cosine"`. |
-| `lr_warmup_frac` | float | `0.1` | Fraction of rounds for LR warmup (warmup_cosine only). |
-| `boosting_mode` | str | `"standard"` | `"standard"`, `"goss"`, or `"dart"`. |
-| `goss_top_rate` | float | `0.2` | Top gradient fraction to keep (GOSS). |
-| `goss_other_rate` | float | `0.1` | Fraction sampled from low-gradient rows (GOSS). |
-| `dart_drop_rate` | float | `0.1` | Fraction of trees dropped per round (DART). |
-| `dart_max_drop` | int | `50` | Maximum trees dropped per round (DART). |
-| `dart_normalize_type` | str | `"tree"` | `"tree"` or `"forest"` normalization (DART). |
-| `dart_sample_type` | str | `"uniform"` | `"uniform"` or `"weighted"` dropout (DART). |
-| `ranking_sigma` | float | `1.0` | Sigmoid sharpness for joint `rank:pairwise` and `rank:ndcg` objectives. |
-| `lambdarank_truncation_level` | int \| None | `None` | Top-k pair truncation for joint `rank:ndcg`. |
-| `lambdarank_normalize` | bool | `False` | Per-query lambda normalization for joint `rank:ndcg`. |
-| `categorical_feature_indices` | list[int] | `[]` | Column indices to treat as native categorical. |
-| `max_cat_threshold` | int | `0` | Max categories for Fisher-sort splits (0 = disabled). |
-| `leaf_solver` | str | `"standard"` | `"standard"` or `"dro"` (v0.10.5+). When `"dro"`, applies Wasserstein-DRO leaf shrinkage. |
-| `dro_radius` | float | `0.05` | Wasserstein radius for DRO leaf solver. `0.0` collapses to standard byte-for-byte. |
-| `dro_metric` | str | `"wasserstein"` | Currently only `"wasserstein"` is supported. |
-| `neutralization` | str | `"none"` | v0.10.6+. `"none"`, `"pre_target"`, `"per_round_gradient"`, or `"split_penalty"`. Active configs require `factor_exposures=` on `fit()`. |
-| `factor_neutralization_lambda` | float | `1e-6` | v0.10.6+. Ridge regularization on the projector's Gram matrix. |
-| `factor_penalty` | float | `0.0` | v0.10.6+. `split_penalty` mode's penalty multiplier. `0.0` collapses to standard byte-for-byte. |
-| `factor_exposure_transform` | str | `"none"` | v0.12.10+. `"none"`, `"center"`, or `"standardize"` preprocessing for fit-time `factor_exposures`. |
+- **Objectives:** `"squared_error"`, `"queryrmse"`, `"rank:pairwise"`,
+  `"rank:ndcg"`, `"rank:xendcg"`, `"poisson"`, `"gamma"`, `"tweedie"`,
+  `"quantile"`. `"yetirank"` and `"rank:ndcg_smoothed"` are not available.
+  `group` is only required when a ranking objective is used.
+- **Fit arguments:** only `group`, `time_index` and `factor_exposures`. No
+  `eval_set`, early stopping, `sample_weight` or callbacks.
+- **Parameters:** an allow-list; anything else raises `NotImplementedError`.
+  Supported: `n_estimators`, `learning_rate`, `max_depth`, `seed`, `n_jobs`,
+  `min_data_in_leaf`, `lambda_l2`, `min_split_gain`, `row_subsample`,
+  `col_subsample`, `tree_growth`, `max_leaves`, `interaction_constraints`,
+  the binning parameters (`continuous_binning_strategy`,
+  `continuous_binning_max_bins`, `quantile_sketch_max_rows`,
+  `tail_bin_fraction`), `categorical_feature_indices` and `max_cat_threshold`,
+  the GOSS, DART and MVS parameters, MorphBoost and learning-rate schedule
+  parameters, `leaf_solver`, `dro_radius`, `dro_metric`, `dro_robust_split`,
+  the factor neutralization parameters (including `neutralization_per_era`),
+  `tweedie_variance_power`, `poisson_max_delta_step`, `quantile_alpha`,
+  `ranking_sigma`, `lambdarank_truncation_level`, `lambdarank_normalize`, and
+  `warm_start`. Not supported include `lambda_l1`, `min_child_hessian`,
+  `monotone_constraints`, `feature_weights`, `colsample_bynode`,
+  `random_strength`, `leaf_model="linear"`, `quantized_grad`, `grn_strength`,
+  `early_stopping_rounds` and `feature_bundling="exact"`.
+- **DART** needs `dart_drop_rate` and `dart_max_drop` passed explicitly.
+- **`neutralization="pre_target"`** needs every label's objective to be
+  `"squared_error"`.
+- **DRO:** leaves use the DRO solve; split selection stays standard unless you
+  set `dro_robust_split=True` (experimental).
+- **Native categorical splits** need dense integer category IDs `0..K-1` with
+  `K` at most 64.
+- To continue a joint model, pass both `warm_start=True` and
+  `init_model=<fitted joint MultiLabelGBMRanker>` to the constructor (not to
+  `fit`).
 
-`fit()` also accepts `factor_exposures=` (shape `(n_rows, n_factors)`, dtype float32). Already accepted in independent mode; honored in joint mode as of v0.10.6.
+### Saving and explanations
 
-```python
-model = MultiLabelGBMRanker(
-    multi_label_mode="joint",
-    ranking_objective="rank:ndcg",
-    n_estimators=300,
-    learning_rate=0.05,
-    seed=7,
-)
-model.fit(X_train, y_train, group=query_ids_train)
-scores = model.predict(X_test)  # shape (n_rows, n_labels)
-```
+`save_model` / `load_model` write a single bundle file (magic bytes `MLRK`,
+format version 3; versions 1 and 2 still load). Independent-mode bundles
+contain pickled sub-rankers, so **only load bundles you trust**. Pickle also
+works. `shap_values` and `shap_interaction_values` return one array per label
+in both modes.

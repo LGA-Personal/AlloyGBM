@@ -43,14 +43,16 @@ catboost_info/
 .claude/
 
 # Development scratch / run artifacts
+# Managed scratch worktrees (see scripts/prune_worktrees.sh)
 .worktrees/
+.claude/worktrees/
 nohup.out
 *.log
 benchmarks/data/
 benchmarks/results/numerai/
 benchmarks/results/*.log
 benchmarks/results/*.json
-docs/site/build/
+docs/_build/
 docs/plans/
 docs/superpowers/
 
@@ -60,3 +62,8 @@ AGENTS.md
 
 # Debug symbol bundles (macOS) emitted next to the built extension
 *.dSYM/
+
+# Standard TabArena workspace and generated outputs
+.venv-tabarena/
+.cache/tabarena/
+benchmarks/results/tabarena/

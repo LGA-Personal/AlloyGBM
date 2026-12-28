@@ -6,7 +6,9 @@ use crate::artifact_format::{
     ModelMetadata,
 };
 use crate::binned::{BinStorage, BinnedMatrix};
-use crate::config::{BoostingMode, LeafModelKind, LeafSolverKind, TrainParams, TreeGrowth};
+use crate::config::{
+    BoostingMode, EraSplitMode, LeafModelKind, LeafSolverKind, TrainParams, TreeGrowth,
+};
 use crate::dataset::{
     ColumnarMatrixView, DatasetMatrix, DatasetSchema, DenseMatrixView, TrainingDataset,
 };
@@ -15,6 +17,12 @@ use crate::neutralization::NeutralizationKind;
 use crate::training_mode::LrSchedule;
 
 pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
+    if params.pl_split_candidates > u32::MAX as usize {
+        return Err(CoreError::InvalidConfig(
+            "pl_split_candidates must be between 0 and 4294967295".to_string(),
+        ));
+    }
+
     if !(0.0..=1.0).contains(&params.learning_rate) || params.learning_rate == 0.0 {
         return Err(CoreError::InvalidConfig(
             "learning_rate must be in (0.0, 1.0]".to_string(),
@@ -39,6 +47,20 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         ));
     }
 
+    if !(0.0..=1.0).contains(&params.colsample_bynode) || params.colsample_bynode == 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "colsample_bynode must be in (0.0, 1.0]".to_string(),
+        ));
+    }
+
+    if let Some(strength) = params.split_noise_strength
+        && !(strength.is_finite() && strength >= 0.0)
+    {
+        return Err(CoreError::InvalidConfig(
+            "split_noise_strength must be finite and >= 0.0 when set".to_string(),
+        ));
+    }
+
     if let Some(rounds) = params.early_stopping_rounds
         && rounds == 0
     {
@@ -50,6 +72,13 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
     if !params.min_validation_improvement.is_finite() || params.min_validation_improvement < 0.0 {
         return Err(CoreError::InvalidConfig(
             "min_validation_improvement must be finite and >= 0".to_string(),
+        ));
+    }
+    if !params.early_stopping_relative_tolerance.is_finite()
+        || !(0.0..1.0).contains(&params.early_stopping_relative_tolerance)
+    {
+        return Err(CoreError::InvalidConfig(
+            "early_stopping_relative_tolerance must be finite and in [0, 1)".to_string(),
         ));
     }
 
@@ -81,6 +110,104 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         return Err(CoreError::InvalidConfig(
             "poisson_max_delta_step must be finite and >= 0".to_string(),
         ));
+    }
+
+    if !params.grn_strength.is_finite() || params.grn_strength < 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "grn_strength must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if let Some(bits) = params.quantized_grad_bits {
+        if !(2..=8).contains(&bits) {
+            return Err(CoreError::InvalidConfig(format!(
+                "quantized_grad_bits must be in 2..=8 (got {bits})"
+            )));
+        }
+        let unsupported = if params.leaf_solver == LeafSolverKind::Dro {
+            Some("leaf_solver='dro'")
+        } else if params.leaf_model == LeafModelKind::Linear {
+            Some("leaf_model='linear'")
+        } else if params.morph_config.is_some() {
+            Some("training_mode='morph'")
+        } else if params
+            .neutralization_config
+            .is_some_and(|config| config.kind == NeutralizationKind::SplitPenalty)
+        {
+            Some("neutralization='split_penalty'")
+        } else {
+            None
+        };
+        if let Some(mode) = unsupported {
+            return Err(CoreError::InvalidConfig(format!(
+                "quantized gradients are not supported with {mode}"
+            )));
+        }
+    }
+    if params.multiclass_sketch != crate::MulticlassSketch::None
+        && params.multiclass_sketch_dim == 0
+    {
+        return Err(CoreError::InvalidConfig(
+            "multiclass_sketch_dim must be at least 1".to_string(),
+        ));
+    }
+
+    if let Some(cfg) = params.era_split_config
+        && cfg.mode != EraSplitMode::None
+    {
+        if !(1..=256).contains(&cfg.max_buckets) {
+            return Err(CoreError::InvalidConfig(format!(
+                "era_split_buckets must be in 1..=256 (got {})",
+                cfg.max_buckets
+            )));
+        }
+        if cfg.min_active_eras < 1 {
+            return Err(CoreError::InvalidConfig(
+                "era_split_min_eras must be >= 1".to_string(),
+            ));
+        }
+        if !cfg.boltzmann_beta.is_finite() {
+            return Err(CoreError::InvalidConfig(
+                "era_split_beta must be finite".to_string(),
+            ));
+        }
+        if !cfg.directional_power.is_finite() || cfg.directional_power <= 0.0 {
+            return Err(CoreError::InvalidConfig(
+                "era_split_directional_power must be finite and > 0".to_string(),
+            ));
+        }
+        if params.leaf_model == LeafModelKind::Linear {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with leaf_model='linear'".to_string(),
+            ));
+        }
+        if params.morph_config.is_some() {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with training_mode='morph'".to_string(),
+            ));
+        }
+        if params
+            .neutralization_config
+            .is_some_and(|c| c.kind == NeutralizationKind::SplitPenalty && c.split_penalty > 0.0)
+        {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with neutralization='split_penalty' and factor_penalty > 0"
+                    .to_string(),
+            ));
+        }
+        if params.quantized_grad_bits.is_some() {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with quantized gradients".to_string(),
+            ));
+        }
+        if params.leaf_solver == LeafSolverKind::Dro
+            && params.dro_config.is_some_and(|c| c.radius > 0.0)
+        {
+            return Err(CoreError::InvalidConfig(
+                "era_split_mode is not supported with leaf_solver='dro' and dro_radius > 0"
+                    .to_string(),
+            ));
+        }
     }
 
     for &c in &params.monotone_constraints {
@@ -171,9 +298,14 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
                 "factor_penalty must be finite and >= 0".to_string(),
             ));
         }
-        if config.kind != NeutralizationKind::SplitPenalty && config.split_penalty != 0.0 {
+        if !matches!(
+            config.kind,
+            NeutralizationKind::SplitPenalty | NeutralizationKind::ExposurePenalty
+        ) && config.split_penalty != 0.0
+        {
             return Err(CoreError::InvalidConfig(
-                "factor_penalty is only valid with neutralization='split_penalty'".to_string(),
+                "factor_penalty is only valid with neutralization='split_penalty' or 'exposure_penalty'"
+                    .to_string(),
             ));
         }
         if config.kind == NeutralizationKind::SplitPenalty
@@ -183,6 +315,16 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
                 "neutralization='split_penalty' requires leaf_model='constant'".to_string(),
             ));
         }
+    }
+    if params.neutralization_per_era
+        && !params
+            .neutralization_config
+            .is_some_and(|config| config.kind == NeutralizationKind::ExposurePenalty)
+    {
+        return Err(CoreError::InvalidConfig(
+            "neutralization_per_era is only valid with neutralization='exposure_penalty'"
+                .to_string(),
+        ));
     }
 
     if params.leaf_solver == LeafSolverKind::Dro {
@@ -284,6 +426,15 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
                 return Err(CoreError::InvalidConfig(
                     "boosting_mode='dart' requires dart_max_drop >= 1".to_string(),
                 ));
+            }
+        }
+        BoostingMode::Mvs { reg } => {
+            if let Some(r) = reg
+                && (!r.is_finite() || r < 0.0)
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "boosting_mode='mvs' requires mvs_reg >= 0 and finite, got {r}"
+                )));
             }
         }
     }
@@ -695,6 +846,7 @@ mod monotone_linear_tests {
             max_drop: 4,
             normalize_type: crate::DartNormalize::Tree,
             sample_type: crate::DartSampleType::Uniform,
+            skip_drop: 0.0,
         }
     }
 

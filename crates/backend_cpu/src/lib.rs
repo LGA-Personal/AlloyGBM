@@ -1,46 +1,113 @@
 use alloygbm_core::{
-    BinnedMatrix, Device, FeatureTile, GradientPair, HistogramBundle, HistogramFeatureView,
-    NodeSlice, NodeStats, PartitionResult, SplitCandidate, leaf_effective_gradient,
+    BinColumn, BinnedMatrix, Device, FeatureTile, GradientPair, HistogramBundle,
+    HistogramFeatureView, NodeSlice, NodeStats, PartitionResult, SplitCandidate,
+    leaf_effective_gradient,
 };
 use alloygbm_engine::{
     CategoricalFeatureInfo, EngineError, EngineResult, FactorSplitContext, MorphContext,
-    SplitSelectionOptions,
+    SplitNoise, SplitSelectionOptions,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod arena;
 mod backend_ops;
+mod era_split;
 mod factor_split;
 mod morph;
 pub use morph::{MorphGainInputs, SplitSideStats, compute_morph_gain};
+mod dro_scan;
+mod morph_scan;
 
 mod pl_histogram;
 pub use pl_histogram::build_linear_histograms_cpu;
 
 mod pl;
 
+mod quantized_hist;
+
 mod split_helpers;
 mod split_scan;
 
 use arena::{
-    BIN_HEAVY_THRESHOLD, HistogramArena, HistogramKernelPath, PARALLEL_TILE_WORKLOAD_THRESHOLD,
-    SMALL_TILE_WORKLOAD_THRESHOLD, TINY_NODE_ROW_THRESHOLD,
+    BIN_HEAVY_THRESHOLD, BinAccumulator, HistogramArena, HistogramKernelPath,
+    PARALLEL_TILE_WORKLOAD_THRESHOLD, SMALL_TILE_WORKLOAD_THRESHOLD, TINY_NODE_ROW_THRESHOLD,
 };
 use factor_split::{FactorSplitScratch, with_factor_split_scratch};
 use split_helpers::{
     GainStrategy, MissingDirectionCandidate, ScalarSideStats, apply_feature_weight,
-    categorical_bitset_for_prefix, categorical_bitset_for_prefix_into, gain_materially_exceeds,
-    goes_left_for_split, l1_threshold_gradient, split_gain_term,
+    categorical_bitset_for_prefix, categorical_bitset_for_prefix_into, feature_weight_allows_split,
+    gain_materially_exceeds, goes_left_for_split, l1_threshold_gradient, split_gain_term,
 };
-use split_scan::with_split_scan_scratch;
+use split_scan::with_compact_split_scan_scratch;
 
 pub use alloygbm_core::simd;
+
+/// Rows per chunk when reducing partition gradient statistics.
+///
+/// Fixed, never derived from the thread count, so the reduction order -- and
+/// therefore the floating-point result -- is identical at any `n_jobs`.
+pub(crate) const PARTITION_STATS_CHUNK_ROWS: usize = 4_096;
 
 thread_local! {
     /// Per-thread reusable histogram arena to avoid repeated allocation.
     static THREAD_ARENA: RefCell<HistogramArena> = RefCell::new(HistogramArena::new(0, 0, false));
+    /// Per-thread map from row to its position in the node being built; see
+    /// [`RowPositions`].
+    static THREAD_ROW_POSITIONS: RefCell<RowPositions> = RefCell::new(RowPositions::default());
+}
+
+/// A feature's rows outside its dominant bin are walked instead of the
+/// node's rows when there are fewer than `1 / SPARSE_WALK_COST` as many: each
+/// costs a membership lookup on top of the work a node row costs.
+const SPARSE_WALK_COST: usize = 3;
+
+/// Identifies one histogram build, so a thread's [`RowPositions`] knows
+/// whether it already holds that node's rows. Starts at 1: 0 marks a row
+/// stamped by no build.
+static NODE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// What a histogram build of a matrix with dominant bins passes its kernels.
+pub(crate) struct SparseNode {
+    totals: BinAccumulator,
+    generation: u64,
+}
+
+/// For one node: each row's position in the node's row list, or none.
+/// Stamped per thread once per node build that walks sparse rows, in time
+/// proportional to the node's rows; rows of earlier nodes carry an older
+/// generation and read as absent.
+#[derive(Default)]
+struct RowPositions {
+    generation: u64,
+    stamps: Vec<u64>,
+    positions: Vec<u32>,
+}
+
+impl RowPositions {
+    fn stamp(&mut self, generation: u64, row_count: usize, rows: &[u32]) {
+        if self.generation == generation && self.stamps.len() == row_count {
+            return;
+        }
+        if self.stamps.len() != row_count {
+            self.stamps.clear();
+            self.stamps.resize(row_count, 0);
+            self.positions.resize(row_count, 0);
+        }
+        for (position, &row) in rows.iter().enumerate() {
+            self.stamps[row as usize] = generation;
+            self.positions[row as usize] = position as u32;
+        }
+        self.generation = generation;
+    }
+
+    #[inline(always)]
+    fn position(&self, row: u32) -> Option<usize> {
+        (self.stamps[row as usize] == self.generation)
+            .then(|| self.positions[row as usize] as usize)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +172,57 @@ impl SplitRowLookup {
     }
 }
 
+/// Per-row split direction with the bin-storage dispatch hoisted out of the
+/// row loop. For a u8 column the direction of every possible bin is
+/// precomputed, so a row costs one table load instead of the missing /
+/// categorical / threshold branches; other layouts use [`SplitRowLookup`].
+// One value lives on the stack per split; boxing the table would add a
+// pointer chase to every row.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy)]
+enum SplitDirection<'a> {
+    U8Table {
+        column: &'a [u8],
+        goes_left: [bool; 256],
+    },
+    Lookup {
+        matrix: &'a BinnedMatrix,
+        split: &'a SplitCandidate,
+        lookup: SplitRowLookup,
+    },
+}
+
+impl<'a> SplitDirection<'a> {
+    fn new(matrix: &'a BinnedMatrix, split: &'a SplitCandidate, lookup: SplitRowLookup) -> Self {
+        match matrix.col_bins(lookup.feature_index) {
+            Some(BinColumn::U8(column)) => {
+                let mut goes_left = [false; 256];
+                for (bin, left) in goes_left.iter_mut().enumerate() {
+                    *left = goes_left_for_split(bin as u16, lookup.missing_bin, split);
+                }
+                Self::U8Table { column, goes_left }
+            }
+            _ => Self::Lookup {
+                matrix,
+                split,
+                lookup,
+            },
+        }
+    }
+
+    #[inline]
+    fn goes_left(&self, row: u32) -> bool {
+        match self {
+            Self::U8Table { column, goes_left } => goes_left[usize::from(column[row as usize])],
+            Self::Lookup {
+                matrix,
+                split,
+                lookup,
+            } => lookup.goes_left(matrix, row, split),
+        }
+    }
+}
+
 impl CpuBackend {
     pub fn device(&self) -> Device {
         Device::Cpu
@@ -124,49 +242,308 @@ impl CpuBackend {
         }
     }
 
+    /// Accumulate one row's gradient into a histogram bin.
+    #[inline(always)]
+    fn accumulate_bin<const INCLUDE_GRAD_SQ: bool>(
+        arena: &mut HistogramArena,
+        target: usize,
+        gradient: GradientPair,
+    ) {
+        arena.grad_sums[target] += gradient.grad;
+        arena.hess_sums[target] += gradient.hess;
+        if INCLUDE_GRAD_SQ {
+            arena.grad_sq_sums.as_mut().expect("DRO arena")[target] +=
+                gradient.grad * gradient.grad;
+        }
+        arena.counts[target] += 1;
+    }
+
+    #[inline(always)]
+    fn accumulate_slot<const INCLUDE_GRAD_SQ: bool>(
+        slot: &mut BinAccumulator,
+        gradient: GradientPair,
+    ) {
+        slot.grad += gradient.grad;
+        slot.hess += gradient.hess;
+        if INCLUDE_GRAD_SQ {
+            slot.grad_sq += gradient.grad * gradient.grad;
+        }
+        slot.count += 1;
+    }
+
+    /// Accumulate a node's rows of one column into the interleaved scratch.
+    /// Rows are visited in node order, so the sums are bit-identical to the
+    /// per-row `col_bin` path.
+    #[inline(always)]
+    fn accumulate_column<T: Copy + Into<usize>, const INCLUDE_GRAD_SQ: bool>(
+        column: &[T],
+        node_gradients: &[GradientPair],
+        row_indices: &[u32],
+        scratch: &mut [BinAccumulator],
+        slot_cap: usize,
+    ) {
+        for (&row_index, &gradient) in row_indices.iter().zip(node_gradients) {
+            let bin_index: usize = column[row_index as usize].into();
+            Self::accumulate_slot::<INCLUDE_GRAD_SQ>(
+                &mut scratch[bin_index.min(slot_cap)],
+                gradient,
+            );
+        }
+    }
+
+    /// [`Self::accumulate_column`] for a feature with a dominant bin: rows in
+    /// `skip_slot` are left out, so that slot stays empty here and is filled
+    /// in from the node totals afterwards.
+    #[inline(always)]
+    fn accumulate_column_skipping<T: Copy + Into<usize>, const INCLUDE_GRAD_SQ: bool>(
+        column: &[T],
+        node_gradients: &[GradientPair],
+        row_indices: &[u32],
+        scratch: &mut [BinAccumulator],
+        slot_cap: usize,
+        skip_slot: usize,
+    ) {
+        for (&row_index, &gradient) in row_indices.iter().zip(node_gradients) {
+            let bin_index: usize = column[row_index as usize].into();
+            let slot = bin_index.min(slot_cap);
+            if slot != skip_slot {
+                Self::accumulate_slot::<INCLUDE_GRAD_SQ>(&mut scratch[slot], gradient);
+            }
+        }
+    }
+
+    /// Accumulate the node's rows of `other_rows` (one feature's rows outside
+    /// its dominant bin), visiting each in ascending row order.
+    #[inline(always)]
+    fn accumulate_sparse_rows<T: Copy + Into<usize>, const INCLUDE_GRAD_SQ: bool>(
+        column: &[T],
+        other_rows: &[u32],
+        positions: &RowPositions,
+        node_gradients: &[GradientPair],
+        scratch: &mut [BinAccumulator],
+        slot_cap: usize,
+    ) {
+        for &row_index in other_rows {
+            if let Some(position) = positions.position(row_index) {
+                let bin_index: usize = column[row_index as usize].into();
+                Self::accumulate_slot::<INCLUDE_GRAD_SQ>(
+                    &mut scratch[bin_index.min(slot_cap)],
+                    node_gradients[position],
+                );
+            }
+        }
+    }
+
+    /// Fill a skipped dominant slot with the node totals less every other
+    /// slot of the feature. Its count is exact; its sums carry rounding from
+    /// the subtraction, and an empty slot is set to exactly zero.
+    fn fill_dominant_slot<const INCLUDE_GRAD_SQ: bool>(
+        scratch: &mut [BinAccumulator],
+        skip_slot: usize,
+        node_totals: &BinAccumulator,
+    ) {
+        let mut others = BinAccumulator::default();
+        for (slot, value) in scratch.iter().enumerate() {
+            if slot != skip_slot {
+                others.grad += value.grad;
+                others.hess += value.hess;
+                if INCLUDE_GRAD_SQ {
+                    others.grad_sq += value.grad_sq;
+                }
+                others.count += value.count;
+            }
+        }
+        let count = node_totals.count - others.count;
+        scratch[skip_slot] = if count == 0 {
+            BinAccumulator::default()
+        } else {
+            BinAccumulator {
+                grad: node_totals.grad - others.grad,
+                hess: (node_totals.hess - others.hess).max(0.0),
+                grad_sq: if INCLUDE_GRAD_SQ {
+                    (node_totals.grad_sq - others.grad_sq).max(0.0)
+                } else {
+                    0.0
+                },
+                count,
+            }
+        };
+    }
+
+    /// `node_gradients[i]` is the gradient for `node.row_indices[i]` -- see
+    /// [`gather_node_gradients`]. Reading by position keeps this loop's
+    /// gradient access sequential; only the bin lookup still gathers.
     fn build_tile_histograms_per_feature<const INCLUDE_GRAD_SQ: bool>(
         binned_matrix: &BinnedMatrix,
-        gradients: &[GradientPair],
+        node_gradients: &[GradientPair],
         node: &NodeSlice,
         start_feature: usize,
         end_feature: usize,
+        sparse_node: Option<&SparseNode>,
         arena: &mut HistogramArena,
     ) {
+        let dominant_bins = binned_matrix.dominant_bins();
         let row_count = binned_matrix.row_count;
         let use_col_major = binned_matrix.has_col_major();
         for feature_index in start_feature..end_feature {
-            let base = (feature_index - start_feature) * arena.bin_count;
+            let local_feature = feature_index - start_feature;
+            let base = arena.offsets[local_feature];
+            let feature_bins = arena.offsets[local_feature + 1] - base;
+            let slot_cap = arena.slot_caps[local_feature];
 
             if use_col_major {
-                // Column-major: sequential bin reads — cache-friendly
+                // Column-major: sequential bin reads — cache-friendly.
+                //
+                // Rows are accumulated into the arena's interleaved scratch
+                // rather than straight into its grad / hess / count arrays:
+                // writing those directly touches three separate cache lines
+                // per row, where the scratch touches one. The fold back into
+                // the arena below is O(bins), not O(rows), so it is cheap
+                // beside the row loop it replaces.
+                //
+                // Bit-identical to accumulating in place: the arena's slice
+                // for this feature is zero on entry and written exactly once,
+                // and rows are summed in the same order either way.
+                //
+                // A compact feature clamps each bin to its missing slot, so
+                // the matrix-wide missing bin lands in the feature's last
+                // slot; data bins are below the cap and keep their index.
                 let col_base = feature_index * row_count;
-                for &row_index in &node.row_indices {
-                    let row_index = row_index as usize;
-                    let bin_index = binned_matrix.col_bin(col_base + row_index) as usize;
-                    let gradient = gradients[row_index];
-                    let target = base + bin_index;
-                    arena.grad_sums[target] += gradient.grad;
-                    arena.hess_sums[target] += gradient.hess;
-                    if INCLUDE_GRAD_SQ {
-                        arena.grad_sq_sums.as_mut().expect("DRO arena")[target] +=
-                            gradient.grad * gradient.grad;
+                arena.scratch[..feature_bins].fill(BinAccumulator::default());
+                let skip_slot = sparse_node.and_then(|sparse| {
+                    let dominant = dominant_bins.get(feature_index).copied().flatten()?;
+                    Some((usize::from(dominant).min(slot_cap), &sparse.totals))
+                });
+                // When the feature has far fewer rows outside its dominant bin
+                // than the node has rows, walk those rows instead and keep the
+                // ones in the node.
+                let sparse_walk = match (sparse_node, skip_slot) {
+                    (Some(sparse), Some(_)) => {
+                        let other_rows = binned_matrix.non_dominant_rows(feature_index);
+                        (other_rows.len().saturating_mul(SPARSE_WALK_COST) < node.row_indices.len())
+                            .then_some((sparse.generation, other_rows))
                     }
-                    arena.counts[target] += 1;
+                    _ => None,
+                };
+                if let (Some((generation, other_rows)), Some((skip_slot, totals))) =
+                    (sparse_walk, skip_slot)
+                {
+                    THREAD_ROW_POSITIONS.with(|cell| {
+                        let mut positions = cell.borrow_mut();
+                        positions.stamp(generation, row_count, &node.row_indices);
+                        match binned_matrix.col_bins(feature_index) {
+                            Some(BinColumn::U8(column)) => {
+                                Self::accumulate_sparse_rows::<u8, INCLUDE_GRAD_SQ>(
+                                    column,
+                                    other_rows,
+                                    &positions,
+                                    node_gradients,
+                                    &mut arena.scratch,
+                                    slot_cap,
+                                )
+                            }
+                            Some(BinColumn::U16(column)) => {
+                                Self::accumulate_sparse_rows::<u16, INCLUDE_GRAD_SQ>(
+                                    column,
+                                    other_rows,
+                                    &positions,
+                                    node_gradients,
+                                    &mut arena.scratch,
+                                    slot_cap,
+                                )
+                            }
+                            None => unreachable!("non-dominant rows require column-major bins"),
+                        }
+                    });
+                    Self::fill_dominant_slot::<INCLUDE_GRAD_SQ>(
+                        &mut arena.scratch[..feature_bins],
+                        skip_slot,
+                        totals,
+                    );
+                } else {
+                    // Dispatch on the storage width once per column rather than
+                    // once per row.
+                    match (binned_matrix.col_bins(feature_index), skip_slot) {
+                        (Some(BinColumn::U8(column)), Some((skip_slot, totals))) => {
+                            Self::accumulate_column_skipping::<u8, INCLUDE_GRAD_SQ>(
+                                column,
+                                node_gradients,
+                                &node.row_indices,
+                                &mut arena.scratch,
+                                slot_cap,
+                                skip_slot,
+                            );
+                            Self::fill_dominant_slot::<INCLUDE_GRAD_SQ>(
+                                &mut arena.scratch[..feature_bins],
+                                skip_slot,
+                                totals,
+                            );
+                        }
+                        (Some(BinColumn::U16(column)), Some((skip_slot, totals))) => {
+                            Self::accumulate_column_skipping::<u16, INCLUDE_GRAD_SQ>(
+                                column,
+                                node_gradients,
+                                &node.row_indices,
+                                &mut arena.scratch,
+                                slot_cap,
+                                skip_slot,
+                            );
+                            Self::fill_dominant_slot::<INCLUDE_GRAD_SQ>(
+                                &mut arena.scratch[..feature_bins],
+                                skip_slot,
+                                totals,
+                            );
+                        }
+                        (Some(BinColumn::U8(column)), None) => {
+                            Self::accumulate_column::<u8, INCLUDE_GRAD_SQ>(
+                                column,
+                                node_gradients,
+                                &node.row_indices,
+                                &mut arena.scratch,
+                                slot_cap,
+                            )
+                        }
+                        (Some(BinColumn::U16(column)), None) => {
+                            Self::accumulate_column::<u16, INCLUDE_GRAD_SQ>(
+                                column,
+                                node_gradients,
+                                &node.row_indices,
+                                &mut arena.scratch,
+                                slot_cap,
+                            )
+                        }
+                        (None, _) => {
+                            for (position, &row_index) in node.row_indices.iter().enumerate() {
+                                let bin_index =
+                                    binned_matrix.col_bin(col_base + row_index as usize) as usize;
+                                Self::accumulate_slot::<INCLUDE_GRAD_SQ>(
+                                    &mut arena.scratch[bin_index.min(slot_cap)],
+                                    node_gradients[position],
+                                );
+                            }
+                        }
+                    }
+                }
+                for bin_index in 0..feature_bins {
+                    let slot = arena.scratch[bin_index];
+                    let target = base + bin_index;
+                    arena.grad_sums[target] += slot.grad;
+                    arena.hess_sums[target] += slot.hess;
+                    if INCLUDE_GRAD_SQ {
+                        arena.grad_sq_sums.as_mut().expect("DRO arena")[target] += slot.grad_sq;
+                    }
+                    arena.counts[target] += slot.count;
                 }
             } else {
-                for &row_index in &node.row_indices {
-                    let row_index = row_index as usize;
-                    let cell_index = row_index * binned_matrix.feature_count + feature_index;
+                for (position, &row_index) in node.row_indices.iter().enumerate() {
+                    let cell_index =
+                        row_index as usize * binned_matrix.feature_count + feature_index;
                     let bin_index = binned_matrix.row_bin(cell_index) as usize;
-                    let gradient = gradients[row_index];
-                    let target = base + bin_index;
-                    arena.grad_sums[target] += gradient.grad;
-                    arena.hess_sums[target] += gradient.hess;
-                    if INCLUDE_GRAD_SQ {
-                        arena.grad_sq_sums.as_mut().expect("DRO arena")[target] +=
-                            gradient.grad * gradient.grad;
-                    }
-                    arena.counts[target] += 1;
+                    Self::accumulate_bin::<INCLUDE_GRAD_SQ>(
+                        arena,
+                        base + bin_index.min(slot_cap),
+                        node_gradients[position],
+                    );
                 }
             }
         }
@@ -189,7 +566,7 @@ impl CpuBackend {
             let gradient = gradients[row_index];
             for local_feature_index in 0..tile_feature_count {
                 let bin_index = binned_matrix.row_bin(row_base + local_feature_index) as usize;
-                let flat_index = local_feature_index * arena.bin_count + bin_index;
+                let flat_index = arena.slot(local_feature_index, bin_index);
                 arena.grad_sums[flat_index] += gradient.grad;
                 arena.hess_sums[flat_index] += gradient.hess;
                 arena.grad_sq_sums.as_mut().expect("DRO arena")[flat_index] +=
@@ -243,20 +620,51 @@ impl CpuBackend {
 
     fn build_feature_histograms_for_tile(
         binned_matrix: &BinnedMatrix,
-        gradients: &[GradientPair],
+        node_gradients: &[GradientPair],
         node: &NodeSlice,
         tile: &FeatureTile,
         bin_count: usize,
         include_grad_sq: bool,
+        sparse_node: Option<&SparseNode>,
     ) -> EngineResult<HistogramBundle> {
+        Self::build_tile_then(
+            binned_matrix,
+            node_gradients,
+            node,
+            tile,
+            bin_count,
+            include_grad_sq,
+            sparse_node,
+            |arena, start_feature| {
+                arena
+                    .to_bundle(node.node_id, start_feature)
+                    .map_err(EngineError::from)
+            },
+        )
+    }
+
+    /// Build one tile's histograms in this thread's arena, then hand the
+    /// arena and the tile's first feature to `finish`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_tile_then<R>(
+        binned_matrix: &BinnedMatrix,
+        node_gradients: &[GradientPair],
+        node: &NodeSlice,
+        tile: &FeatureTile,
+        bin_count: usize,
+        include_grad_sq: bool,
+        sparse_node: Option<&SparseNode>,
+        finish: impl FnOnce(&HistogramArena, usize) -> EngineResult<R>,
+    ) -> EngineResult<R> {
         if binned_matrix.feature_bundle_map().is_some() {
-            return Self::build_feature_histograms_for_bundled_tile(
+            return Self::build_bundled_tile_then(
                 binned_matrix,
-                gradients,
+                node_gradients,
                 node,
                 tile,
                 bin_count,
                 include_grad_sq,
+                finish,
             );
         }
         let feature_count = binned_matrix.feature_count;
@@ -273,7 +681,15 @@ impl CpuBackend {
         let tile_workload = node.row_indices.len().saturating_mul(tile_feature_count);
         THREAD_ARENA.with(|cell| {
             let mut arena = cell.borrow_mut();
-            arena.resize_for_tile(tile_feature_count, bin_count, include_grad_sq);
+            match binned_matrix.compact_histogram_layout() {
+                Some(layout) => arena.resize_for_compact_tile(
+                    layout,
+                    start_feature,
+                    end_feature,
+                    include_grad_sq,
+                ),
+                None => arena.resize_for_tile(tile_feature_count, bin_count, include_grad_sq),
+            }
             let use_per_feature = matches!(
                 Self::select_histogram_kernel_path(
                     node.row_indices.len(),
@@ -285,23 +701,25 @@ impl CpuBackend {
             match (use_per_feature, include_grad_sq) {
                 (true, false) => Self::build_tile_histograms_per_feature::<false>(
                     binned_matrix,
-                    gradients,
+                    node_gradients,
                     node,
                     start_feature,
                     end_feature,
+                    sparse_node,
                     &mut arena,
                 ),
                 (true, true) => Self::build_tile_histograms_per_feature::<true>(
                     binned_matrix,
-                    gradients,
+                    node_gradients,
                     node,
                     start_feature,
                     end_feature,
+                    sparse_node,
                     &mut arena,
                 ),
                 (false, false) => Self::build_tile_histograms_row_first_unrolled::<false>(
                     binned_matrix,
-                    gradients,
+                    node_gradients,
                     node,
                     start_feature,
                     end_feature,
@@ -309,27 +727,52 @@ impl CpuBackend {
                 ),
                 (false, true) => Self::build_tile_histograms_row_first_unrolled::<true>(
                     binned_matrix,
-                    gradients,
+                    node_gradients,
                     node,
                     start_feature,
                     end_feature,
                     &mut arena,
                 ),
             }
-            arena
-                .to_bundle(node.node_id, start_feature)
-                .map_err(EngineError::from)
+            finish(&arena, start_feature)
         })
     }
 
+    /// `node_gradients[i]` is the gradient for `node.row_indices[i]` -- see
+    /// [`gather_node_gradients`].
+    #[cfg(test)]
     pub(crate) fn build_feature_histograms_for_bundled_tile(
         binned_matrix: &BinnedMatrix,
-        gradients: &[GradientPair],
+        node_gradients: &[GradientPair],
         node: &NodeSlice,
         tile: &FeatureTile,
         bin_count: usize,
         include_grad_sq: bool,
     ) -> EngineResult<HistogramBundle> {
+        Self::build_bundled_tile_then(
+            binned_matrix,
+            node_gradients,
+            node,
+            tile,
+            bin_count,
+            include_grad_sq,
+            |arena, start_feature| {
+                arena
+                    .to_bundle(node.node_id, start_feature)
+                    .map_err(EngineError::from)
+            },
+        )
+    }
+
+    fn build_bundled_tile_then<R>(
+        binned_matrix: &BinnedMatrix,
+        node_gradients: &[GradientPair],
+        node: &NodeSlice,
+        tile: &FeatureTile,
+        bin_count: usize,
+        include_grad_sq: bool,
+        finish: impl FnOnce(&HistogramArena, usize) -> EngineResult<R>,
+    ) -> EngineResult<R> {
         let map = binned_matrix.feature_bundle_map().ok_or_else(|| {
             EngineError::ContractViolation(
                 "bundled histogram kernel requires a feature bundle map".to_string(),
@@ -360,17 +803,17 @@ impl CpuBackend {
             let mut arena = cell.borrow_mut();
             arena.resize_for_tile(end_feature - start_feature, bin_count, include_grad_sq);
             for (storage_feature, assignments) in storage_groups {
-                for &row_index in &node.row_indices {
+                for (position, &row_index) in node.row_indices.iter().enumerate() {
                     let row_index = row_index as usize;
                     let storage_bin = binned_matrix.storage_col_bin(storage_feature, row_index);
-                    let gradient = gradients[row_index];
+                    let gradient = node_gradients[position];
                     for &(local_feature, assignment) in &assignments {
                         let bin = assignment.decode(
                             storage_bin,
                             binned_matrix.nan_bin_index,
                             binned_matrix.missing_bin(),
                         );
-                        let target = local_feature * arena.bin_count + usize::from(bin);
+                        let target = arena.slot(local_feature, usize::from(bin));
                         arena.grad_sums[target] += gradient.grad;
                         arena.hess_sums[target] += gradient.hess;
                         if include_grad_sq {
@@ -381,10 +824,32 @@ impl CpuBackend {
                     }
                 }
             }
-            arena
-                .to_bundle(node.node_id, start_feature)
-                .map_err(EngineError::from)
+            finish(&arena, start_feature)
         })
+    }
+
+    /// Gather a node's gradients into the order of its row list.
+    ///
+    /// The histogram kernels need one gradient per (feature, row). Reading
+    /// them straight out of the full `gradients` array repeats the same
+    /// scattered gather once per feature -- 40 sparse passes over the gradient
+    /// array for a 40-feature fit. It gets worse with depth: a node deep in
+    /// the tree holds rows spread thinly across the whole range, so most of
+    /// each 64-byte cache line fetched is discarded, and every feature pays
+    /// that cost again.
+    ///
+    /// Gathering once into a compact buffer turns those F sparse passes into
+    /// one sparse pass plus F sequential ones. This is the same trick as
+    /// LightGBM's ordered gradients.
+    ///
+    /// Accumulation order is untouched -- position `i` still corresponds to
+    /// `row_indices[i]`, and bins are visited in the same sequence -- so the
+    /// histograms are bit-identical to reading through the row index.
+    fn gather_node_gradients(gradients: &[GradientPair], row_indices: &[u32]) -> Vec<GradientPair> {
+        row_indices
+            .iter()
+            .map(|&row_index| gradients[row_index as usize])
+            .collect()
     }
 
     pub(crate) fn build_histograms_internal(
@@ -409,51 +874,129 @@ impl CpuBackend {
         }
         node.validate_bounds(binned_matrix.row_count)?;
 
+        // Gathered once per node and shared by every tile, so the cost is paid
+        // once instead of once per feature.
+        let node_gradients = Self::gather_node_gradients(gradients, &node.row_indices);
+        Self::build_histograms_from_node_gradients(
+            binned_matrix,
+            &node_gradients,
+            node,
+            feature_tiles,
+            parallel_tiles,
+            include_grad_sq,
+        )
+    }
+
+    /// [`Self::build_histograms_internal`] after the gather:
+    /// `node_gradients[i]` is the gradient for `node.row_indices[i]`.
+    pub(crate) fn build_histograms_from_node_gradients(
+        binned_matrix: &BinnedMatrix,
+        node_gradients: &[GradientPair],
+        node: &NodeSlice,
+        feature_tiles: &[FeatureTile],
+        parallel_tiles: bool,
+        include_grad_sq: bool,
+    ) -> EngineResult<HistogramBundle> {
         let bin_count = binned_matrix.max_bin as usize + 1;
-        let mut per_tile_histograms = if parallel_tiles {
-            feature_tiles
+        // Node totals let the kernel skip each sparse feature's dominant bin
+        // and fill it in afterwards; only computed when some feature has one.
+        let sparse_node = binned_matrix
+            .dominant_bins()
+            .iter()
+            .any(Option::is_some)
+            .then(|| {
+                let mut totals = BinAccumulator::default();
+                for &gradient in node_gradients {
+                    Self::accumulate_slot::<true>(&mut totals, gradient);
+                }
+                SparseNode {
+                    totals,
+                    generation: NODE_GENERATION.fetch_add(1, Ordering::Relaxed),
+                }
+            });
+        let sparse_node = sparse_node.as_ref();
+        let total_bins = Self::node_bundle_bins(binned_matrix, feature_tiles, bin_count);
+        if parallel_tiles {
+            let mut per_tile_histograms = feature_tiles
                 .par_iter()
                 .map(|tile| {
                     Self::build_feature_histograms_for_tile(
                         binned_matrix,
-                        gradients,
+                        node_gradients,
                         node,
                         tile,
                         bin_count,
                         include_grad_sq,
+                        sparse_node,
                     )
                 })
-                .collect::<Vec<_>>()
-        } else {
-            feature_tiles
-                .iter()
-                .map(|tile| {
-                    Self::build_feature_histograms_for_tile(
-                        binned_matrix,
-                        gradients,
-                        node,
-                        tile,
-                        bin_count,
-                        include_grad_sq,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut histograms = per_tile_histograms
-            .drain(..1)
-            .next()
-            .expect("feature tiles are non-empty")?;
-        for tile_histograms in per_tile_histograms {
-            histograms
-                .append(tile_histograms?)
-                .map_err(EngineError::from)?;
+                .collect::<Vec<_>>();
+            let mut histograms = per_tile_histograms
+                .drain(..1)
+                .next()
+                .expect("feature tiles are non-empty")?;
+            histograms.reserve_bins(total_bins.saturating_sub(histograms.total_bin_count()));
+            for tile_histograms in per_tile_histograms {
+                histograms
+                    .append(tile_histograms?)
+                    .map_err(EngineError::from)?;
+            }
+            return Ok(histograms);
         }
-        Ok(histograms)
+        // Serially, each tile's arena is copied straight into the bundle.
+        let mut histograms: Option<HistogramBundle> = None;
+        for tile in feature_tiles {
+            Self::build_tile_then(
+                binned_matrix,
+                node_gradients,
+                node,
+                tile,
+                bin_count,
+                include_grad_sq,
+                sparse_node,
+                |arena, start_feature| {
+                    match &mut histograms {
+                        Some(bundle) => arena.append_onto(bundle, start_feature)?,
+                        None => {
+                            let mut bundle = arena.to_bundle(node.node_id, start_feature)?;
+                            bundle
+                                .reserve_bins(total_bins.saturating_sub(bundle.total_bin_count()));
+                            histograms = Some(bundle);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(histograms.expect("feature tiles are non-empty"))
     }
 
+    /// Bins in a node's whole bundle. Every tile lands in one bundle sized
+    /// for the whole node up front, so appending tiles never reallocates or
+    /// copies earlier tiles.
+    pub(crate) fn node_bundle_bins(
+        binned_matrix: &BinnedMatrix,
+        feature_tiles: &[FeatureTile],
+        bin_count: usize,
+    ) -> usize {
+        match binned_matrix.compact_histogram_layout() {
+            Some(layout) if binned_matrix.feature_bundle_map().is_none() => feature_tiles
+                .iter()
+                .flat_map(|tile| tile.start_feature as usize..tile.end_feature as usize)
+                .map(|feature| usize::from(layout.data_bins[feature]) + 1)
+                .sum(),
+            _ => feature_tiles
+                .iter()
+                .map(|tile| (tile.end_feature - tile.start_feature) as usize * bin_count)
+                .sum::<usize>(),
+        }
+    }
+
+    /// `node_gradients[i]` is the gradient for `node.row_indices[i]` -- see
+    /// [`gather_node_gradients`].
     fn build_tile_histograms_row_first_unrolled<const INCLUDE_GRAD_SQ: bool>(
         binned_matrix: &BinnedMatrix,
-        gradients: &[GradientPair],
+        node_gradients: &[GradientPair],
         node: &NodeSlice,
         start_feature: usize,
         end_feature: usize,
@@ -464,6 +1007,7 @@ impl CpuBackend {
 
         // Process rows in 8-wide chunks to improve instruction-level parallelism.
         let mut row_chunks = node.row_indices.chunks_exact(8);
+        let mut position = 0usize;
         for row_chunk in &mut row_chunks {
             let row0 = row_chunk[0] as usize;
             let row1 = row_chunk[1] as usize;
@@ -474,14 +1018,14 @@ impl CpuBackend {
             let row6 = row_chunk[6] as usize;
             let row7 = row_chunk[7] as usize;
 
-            let gradient0 = gradients[row0];
-            let gradient1 = gradients[row1];
-            let gradient2 = gradients[row2];
-            let gradient3 = gradients[row3];
-            let gradient4 = gradients[row4];
-            let gradient5 = gradients[row5];
-            let gradient6 = gradients[row6];
-            let gradient7 = gradients[row7];
+            let gradient0 = node_gradients[position];
+            let gradient1 = node_gradients[position + 1];
+            let gradient2 = node_gradients[position + 2];
+            let gradient3 = node_gradients[position + 3];
+            let gradient4 = node_gradients[position + 4];
+            let gradient5 = node_gradients[position + 5];
+            let gradient6 = node_gradients[position + 6];
+            let gradient7 = node_gradients[position + 7];
 
             let row_base0 = row0 * feature_count + start_feature;
             let row_base1 = row1 * feature_count + start_feature;
@@ -493,16 +1037,20 @@ impl CpuBackend {
             let row_base7 = row7 * feature_count + start_feature;
 
             for local_feature_index in 0..tile_feature_count {
-                let base = local_feature_index * arena.bin_count;
+                let base = arena.offsets[local_feature_index];
+                let cap = arena.slot_caps[local_feature_index];
+                let bin_at = |row_base: usize| -> usize {
+                    (binned_matrix.row_bin(row_base + local_feature_index) as usize).min(cap)
+                };
 
-                let idx0 = base + binned_matrix.row_bin(row_base0 + local_feature_index) as usize;
-                let idx1 = base + binned_matrix.row_bin(row_base1 + local_feature_index) as usize;
-                let idx2 = base + binned_matrix.row_bin(row_base2 + local_feature_index) as usize;
-                let idx3 = base + binned_matrix.row_bin(row_base3 + local_feature_index) as usize;
-                let idx4 = base + binned_matrix.row_bin(row_base4 + local_feature_index) as usize;
-                let idx5 = base + binned_matrix.row_bin(row_base5 + local_feature_index) as usize;
-                let idx6 = base + binned_matrix.row_bin(row_base6 + local_feature_index) as usize;
-                let idx7 = base + binned_matrix.row_bin(row_base7 + local_feature_index) as usize;
+                let idx0 = base + bin_at(row_base0);
+                let idx1 = base + bin_at(row_base1);
+                let idx2 = base + bin_at(row_base2);
+                let idx3 = base + bin_at(row_base3);
+                let idx4 = base + bin_at(row_base4);
+                let idx5 = base + bin_at(row_base5);
+                let idx6 = base + bin_at(row_base6);
+                let idx7 = base + bin_at(row_base7);
 
                 arena.grad_sums[idx0] += gradient0.grad;
                 arena.hess_sums[idx0] += gradient0.hess;
@@ -568,15 +1116,16 @@ impl CpuBackend {
                 }
                 arena.counts[idx7] += 1;
             }
+            position += 8;
         }
 
-        for &row_index in row_chunks.remainder() {
+        for (offset, &row_index) in row_chunks.remainder().iter().enumerate() {
             let row_index = row_index as usize;
             let row_base = row_index * feature_count + start_feature;
-            let gradient = gradients[row_index];
+            let gradient = node_gradients[position + offset];
             for local_feature_index in 0..tile_feature_count {
                 let bin_index = binned_matrix.row_bin(row_base + local_feature_index) as usize;
-                let flat_index = local_feature_index * arena.bin_count + bin_index;
+                let flat_index = arena.slot(local_feature_index, bin_index);
                 arena.grad_sums[flat_index] += gradient.grad;
                 arena.hess_sums[flat_index] += gradient.hess;
                 if INCLUDE_GRAD_SQ {
@@ -594,7 +1143,7 @@ impl CpuBackend {
         options: SplitSelectionOptions,
         factor_context: Option<&FactorSplitContext<'_>>,
     ) -> Option<SplitCandidate> {
-        if options.dro_config.is_some() || factor_context.is_some() {
+        if factor_context.is_some() {
             return Self::best_split_for_feature_inner(
                 feature_histogram,
                 node_id,
@@ -602,6 +1151,9 @@ impl CpuBackend {
                 GainStrategy::Standard,
                 factor_context,
             );
+        }
+        if options.requires_grad_sq() {
+            return dro_scan::best_split_dro_numeric_simd(feature_histogram, node_id, options);
         }
         // Standard-path bin-scan goes through the SIMD-vectorized fast path.
         // The morph path retains the scalar implementation because its gain
@@ -639,7 +1191,7 @@ impl CpuBackend {
         let counts = feature_histogram.counts();
 
         // Extract missing-value stats if the histogram covers the NaN bin.
-        let missing_bin_idx = options.missing_bin_index;
+        let missing_bin_idx = feature_histogram.missing_index(options.missing_bin_index);
         let (missing_grad, missing_hess, missing_count) =
             if missing_bin_idx < feature_histogram.len() {
                 (
@@ -651,48 +1203,92 @@ impl CpuBackend {
                 (0.0_f32, 0.0_f32, 0_u32)
             };
 
-        let mut total_grad = 0.0_f32;
-        let mut total_hess = 0.0_f32;
-        let mut total_count = 0_u32;
-        for index in 0..feature_histogram.len() {
-            total_grad += grad_sums[index];
-            total_hess += hess_sums[index];
-            total_count += counts[index];
-        }
-
-        if total_hess <= options.min_child_hessian {
-            return None;
-        }
-
-        let nm_total_grad = total_grad - missing_grad;
-        let nm_total_hess = total_hess - missing_hess;
-        let nm_total_count = total_count.saturating_sub(missing_count);
-
-        let parent_denom = total_hess + options.l2_lambda + EPSILON;
-        let parent_grad = l1_threshold_gradient(total_grad, options.l1_alpha);
-        let parent_gain_term = (parent_grad * parent_grad) / parent_denom;
-
-        let scan_limit = feature_histogram.len().min(missing_bin_idx);
+        let bin_len = feature_histogram.len();
+        let scan_limit = bin_len.min(missing_bin_idx);
         if scan_limit == 0 {
             return None;
         }
+        let edge_limit = feature_histogram.edge_scan_limit(scan_limit);
 
-        with_split_scan_scratch(
+        with_compact_split_scan_scratch(
             scan_limit,
-            |cum_left_grad, cum_left_hess, cum_left_count| {
+            |cum_left_grad, cum_left_hess, cum_left_count, candidate_bins| {
                 // Pre-compute scalar cumulative left-side stats. The prefix scan is
                 // inherently sequential, so we keep it in scalar code.
+                //
+                // Only thresholds whose cumulative left stats differ from the
+                // previous threshold's are kept as candidates (compacted into the
+                // front of the scratch arrays, with their bin in
+                // `candidate_bins`). A threshold whose left stats are bitwise
+                // equal to its predecessor's -- an empty bin -- has a bitwise
+                // equal gain, and the argmax below only replaces the running
+                // best on a material improvement, so it can never be chosen.
+                // Dropping it leaves the selected split unchanged, while a deep
+                // node with a few dozen rows now evaluates a few dozen
+                // thresholds per feature instead of every bin. Low-cardinality
+                // features benefit at every depth.
+                //
+                // Runs of eight exactly-zero bins are skipped without touching
+                // the accumulators: adding +0.0 leaves any value other than
+                // -0.0 bitwise unchanged. Bin 0 is always a candidate (it is
+                // the "only missing rows go left" threshold).
                 let mut g = 0.0_f32;
                 let mut h = 0.0_f32;
                 let mut c = 0_u32;
-                for i in 0..scan_limit {
-                    g += grad_sums[i];
-                    h += hess_sums[i];
-                    c += counts[i];
-                    cum_left_grad[i] = g;
-                    cum_left_hess[i] = h;
-                    cum_left_count[i] = c;
+                let mut candidate_count = 0usize;
+                let mut chunk_start = 0usize;
+                while chunk_start < scan_limit {
+                    let chunk_end = (chunk_start + 8).min(scan_limit);
+                    if chunk_start != 0
+                        && !is_negative_zero(g)
+                        && !is_negative_zero(h)
+                        && bins_are_exactly_zero(
+                            &grad_sums[chunk_start..chunk_end],
+                            &hess_sums[chunk_start..chunk_end],
+                            &counts[chunk_start..chunk_end],
+                        )
+                    {
+                        chunk_start = chunk_end;
+                        continue;
+                    }
+                    for i in chunk_start..chunk_end {
+                        let previous = (g.to_bits(), h.to_bits(), c);
+                        g += grad_sums[i];
+                        h += hess_sums[i];
+                        c += counts[i];
+                        if i == 0 || (g.to_bits(), h.to_bits(), c) != previous {
+                            cum_left_grad[candidate_count] = g;
+                            cum_left_hess[candidate_count] = h;
+                            cum_left_count[candidate_count] = c;
+                            candidate_bins[candidate_count] = i as u32;
+                            candidate_count += 1;
+                        }
+                    }
+                    chunk_start = chunk_end;
                 }
+
+                // Node totals: the same left-to-right sum over every bin, so the
+                // prefix above is its first `scan_limit` terms.
+                let mut total_grad = g;
+                let mut total_hess = h;
+                let mut total_count = c;
+                for index in scan_limit..bin_len {
+                    total_grad += grad_sums[index];
+                    total_hess += hess_sums[index];
+                    total_count += counts[index];
+                }
+
+                if total_hess <= options.min_child_hessian {
+                    return None;
+                }
+
+                let nm_total_grad = total_grad - missing_grad;
+                let nm_total_hess = total_hess - missing_hess;
+                let nm_total_count = total_count.saturating_sub(missing_count);
+
+                let parent_denom = total_hess + options.l2_lambda + EPSILON;
+                let parent_grad = l1_threshold_gradient(total_grad, options.l1_alpha);
+                let parent_gain_term = (parent_grad * parent_grad) / parent_denom;
 
                 // Per-NaN-direction broadcast values.
                 let l1_alpha = options.l1_alpha;
@@ -719,16 +1315,26 @@ impl CpuBackend {
                 // Best result tracking — store as (gain, threshold_bin, default_left).
                 // Final SplitCandidate is built once at the end from the cumulative arrays.
                 let mut best_gain = 0.0_f32;
-                let mut best_threshold: usize = usize::MAX;
+                let mut best_candidate: usize = usize::MAX;
                 let mut best_default_left = false;
 
-                // For each NaN direction, evaluate gain across all bins in 8-wide chunks.
-                for &default_left in &[true, false] {
+                // With no missing rows in the node (all three missing stats
+                // exactly zero), routing them right produces bitwise the same
+                // candidates as routing them left, so the second pass could
+                // never materially beat the first and is skipped.
+                let has_missing = missing_count != 0
+                    || missing_grad.to_bits() != 0
+                    || missing_hess.to_bits() != 0;
+                let directions: &[bool] = if has_missing { &[true, false] } else { &[true] };
+
+                // For each NaN direction, evaluate gain across the candidate
+                // thresholds in 8-wide chunks.
+                for &default_left in directions {
                     let nan_left_mask = default_left;
                     // For each chunk-of-8 starting at `chunk_start`:
                     let mut chunk_start = 0usize;
-                    while chunk_start < scan_limit {
-                        let chunk_end = (chunk_start + 8).min(scan_limit);
+                    while chunk_start < candidate_count {
+                        let chunk_end = (chunk_start + 8).min(candidate_count);
                         let chunk_len = chunk_end - chunk_start;
 
                         // Load 8 lanes of cumulative left stats (zero-pad the tail).
@@ -819,13 +1425,23 @@ impl CpuBackend {
                         for slot in g_arr.iter_mut().skip(chunk_len) {
                             *slot = f32::NEG_INFINITY;
                         }
+                        // A lane can only win by materially exceeding the
+                        // running best, which needs `gain > best_gain`. When no
+                        // lane clears that, the edge filter (which only lowers
+                        // gains) and the argmax below cannot change anything.
+                        // `f32::max` skips NaN lanes, which never win either.
+                        let chunk_max = g_arr.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        if chunk_max <= best_gain {
+                            chunk_start = chunk_end;
+                            continue;
+                        }
                         // Skip "edge" thresholds where left covers all non-missing bins.
                         // Replicates the scalar check:
-                        //   if threshold_bin + 1 >= scan_limit && nm_total_count == left_count { skip }
+                        //   if threshold_bin + 1 >= edge_limit && nm_total_count == left_count { skip }
                         for (j, slot) in g_arr.iter_mut().take(chunk_len).enumerate() {
-                            let threshold_bin = chunk_start + j;
-                            let left_count = cum_left_count[threshold_bin];
-                            if threshold_bin + 1 >= scan_limit && nm_total_count == left_count {
+                            let threshold_bin = candidate_bins[chunk_start + j] as usize;
+                            let left_count = cum_left_count[chunk_start + j];
+                            if threshold_bin + 1 >= edge_limit && nm_total_count == left_count {
                                 *slot = f32::NEG_INFINITY;
                             }
                         }
@@ -833,7 +1449,7 @@ impl CpuBackend {
                         for (j, &g) in g_arr.iter().take(chunk_len).enumerate() {
                             if gain_materially_exceeds(g, best_gain) {
                                 best_gain = g;
-                                best_threshold = chunk_start + j;
+                                best_candidate = chunk_start + j;
                                 best_default_left = default_left;
                             }
                         }
@@ -842,15 +1458,15 @@ impl CpuBackend {
                     }
                 }
 
-                if best_threshold == usize::MAX {
+                if best_candidate == usize::MAX {
                     return None;
                 }
 
                 // Reconstruct the chosen candidate's stats from the cumulative arrays.
-                let threshold_bin = best_threshold;
-                let left_grad = cum_left_grad[threshold_bin];
-                let left_hess = cum_left_hess[threshold_bin];
-                let left_count = cum_left_count[threshold_bin];
+                let threshold_bin = candidate_bins[best_candidate] as usize;
+                let left_grad = cum_left_grad[best_candidate];
+                let left_hess = cum_left_hess[best_candidate];
+                let left_count = cum_left_count[best_candidate];
                 let right_grad = nm_total_grad - left_grad;
                 let right_hess = nm_total_hess - left_hess;
                 let right_count = nm_total_count.saturating_sub(left_count);
@@ -962,7 +1578,7 @@ impl CpuBackend {
         }
 
         // Extract missing-value stats if the histogram covers the NaN bin.
-        let missing_bin_idx = options.missing_bin_index;
+        let missing_bin_idx = feature_histogram.missing_index(options.missing_bin_index);
         let (missing_grad, missing_hess, missing_grad_sq, missing_count) =
             if missing_bin_idx < feature_histogram.len() {
                 let mb = feature_histogram.bin(missing_bin_idx).expect("bounded bin");
@@ -994,13 +1610,25 @@ impl CpuBackend {
 
         let parent_gain_term =
             split_gain_term(total_grad, total_hess, total_grad_sq, total_count, &options);
+        let parent_grad_for_morph = if matches!(&strategy, GainStrategy::Morph(_)) {
+            leaf_effective_gradient(
+                total_grad,
+                total_grad_sq,
+                total_count,
+                options.l1_alpha,
+                options.dro_config.as_ref(),
+            )
+        } else {
+            0.0
+        };
 
         if let (Some(ctx), Some(scratch)) = (factor_context, factor_scratch.as_deref_mut()) {
+            // Rows carry the matrix-wide missing bin, whatever the layout.
             scratch.prepare_numeric_prefix(
                 ctx,
                 feature_histogram.feature_index() as usize,
                 feature_histogram.len().min(missing_bin_idx),
-                missing_bin_idx,
+                options.missing_bin_index,
             );
         }
         let mut best_candidate: Option<SplitCandidate> = None;
@@ -1012,6 +1640,7 @@ impl CpuBackend {
 
         // Scan only non-missing bins (0..min(num_bins-1, MISSING_BIN-1)).
         let scan_limit = feature_histogram.len().min(missing_bin_idx);
+        let edge_limit = feature_histogram.edge_scan_limit(scan_limit);
         for (threshold_bin, bin) in feature_histogram.bins().enumerate().take(scan_limit) {
             left_grad += bin.grad_sum;
             left_hess += bin.hess_sum;
@@ -1023,7 +1652,7 @@ impl CpuBackend {
 
             // Skip if this isn't a valid split point (need at least the
             // next non-missing bin on the right).
-            if threshold_bin + 1 >= scan_limit && nm_total_count == left_count {
+            if threshold_bin + 1 >= edge_limit && nm_total_count == left_count {
                 continue;
             }
 
@@ -1121,13 +1750,21 @@ impl CpuBackend {
                     GainStrategy::Morph(morph) => {
                         use crate::morph::{MorphGainInputs, SplitSideStats, compute_morph_gain};
                         let inputs = MorphGainInputs {
+                            parent: SplitSideStats {
+                                gain_gradient_sum: parent_grad_for_morph,
+                                info_gradient_sum: parent_grad_for_morph,
+                                hessian_sum: total_hess,
+                                count: total_count,
+                            },
                             left: SplitSideStats {
-                                gradient_sum: left_grad_for_gain,
+                                gain_gradient_sum: left_grad_for_gain,
+                                info_gradient_sum: left_grad_for_gain,
                                 hessian_sum: left.hess,
                                 count: left.count,
                             },
                             right: SplitSideStats {
-                                gradient_sum: right_grad_for_gain,
+                                gain_gradient_sum: right_grad_for_gain,
+                                info_gradient_sum: right_grad_for_gain,
                                 hessian_sum: right.hess,
                                 count: right.count,
                             },
@@ -1298,7 +1935,7 @@ impl CpuBackend {
         }
 
         // Extract missing-value stats.
-        let missing_bin_idx = options.missing_bin_index;
+        let missing_bin_idx = feature_histogram.missing_index(options.missing_bin_index);
         let (missing_grad, missing_hess, missing_grad_sq, missing_count) =
             if missing_bin_idx < feature_histogram.len() {
                 let mb = feature_histogram.bin(missing_bin_idx).expect("bounded bin");
@@ -1349,6 +1986,17 @@ impl CpuBackend {
         let total_count = nm_total_count + missing_count;
         let parent_gain_term =
             split_gain_term(total_grad, total_hess, total_grad_sq, total_count, &options);
+        let parent_grad_for_morph = if matches!(&strategy, GainStrategy::Morph(_)) {
+            leaf_effective_gradient(
+                total_grad,
+                total_grad_sq,
+                total_count,
+                options.l1_alpha,
+                options.dro_config.as_ref(),
+            )
+        } else {
+            0.0
+        };
 
         // Sort categories by the same gradient signal used for leaf values.
         // For standard mode this preserves the historical raw-gradient Fisher
@@ -1387,7 +2035,7 @@ impl CpuBackend {
                 ctx,
                 feature_histogram.feature_index() as usize,
                 &sorted_category_bins,
-                missing_bin_idx,
+                options.missing_bin_index,
             );
         }
 
@@ -1502,13 +2150,21 @@ impl CpuBackend {
                     GainStrategy::Morph(morph) => {
                         use crate::morph::{MorphGainInputs, SplitSideStats, compute_morph_gain};
                         let inputs = MorphGainInputs {
+                            parent: SplitSideStats {
+                                gain_gradient_sum: parent_grad_for_morph,
+                                info_gradient_sum: parent_grad_for_morph,
+                                hessian_sum: total_hess,
+                                count: total_count,
+                            },
                             left: SplitSideStats {
-                                gradient_sum: left_grad_for_gain,
+                                gain_gradient_sum: left_grad_for_gain,
+                                info_gradient_sum: left_grad_for_gain,
                                 hessian_sum: left.hess,
                                 count: left.count,
                             },
                             right: SplitSideStats {
-                                gradient_sum: right_grad_for_gain,
+                                gain_gradient_sum: right_grad_for_gain,
+                                info_gradient_sum: right_grad_for_gain,
                                 hessian_sum: right.hess,
                                 count: right.count,
                             },
@@ -1574,14 +2230,13 @@ impl CpuBackend {
         best_candidate
     }
 
-    pub(crate) const PARALLEL_SPLIT_FEATURE_THRESHOLD: usize = 16;
-
     pub(crate) fn best_split_with_options_internal(
         histograms: &HistogramBundle,
         options: SplitSelectionOptions,
         feature_weights: &[f32],
         categorical_features: &[CategoricalFeatureInfo],
         factor_context: Option<&FactorSplitContext<'_>>,
+        noise: Option<SplitNoise>,
     ) -> Option<SplitCandidate> {
         let find_best = |fh: HistogramFeatureView<'_>| -> Option<SplitCandidate> {
             let fi = fh.feature_index() as usize;
@@ -1598,11 +2253,44 @@ impl CpuBackend {
             }
         };
 
-        if histograms.feature_count() >= Self::PARALLEL_SPLIT_FEATURE_THRESHOLD {
-            (0..histograms.feature_count())
-                .into_par_iter()
-                .filter_map(|index| find_best(histograms.feature(index).expect("bounded feature")))
-                .reduce_with(|a, b| {
+        // Deliberately sequential across features.
+        //
+        // Split finding scans `features x bins` already-built histogram bins --
+        // microseconds of work for a typical node -- and it runs *inside*
+        // node-level parallelism, so a Rayon fork/join here nests inside
+        // another one. Profiling a 500k x 40 fit showed the summed worker time
+        // for this stage ballooning from 0.29s single-threaded to 1.61s on ten
+        // threads: 5.5x more CPU burned for the same work, purely in fork/join
+        // and work-stealing contention. Removing the nesting was faster on
+        // every shape measured, including 320-feature fits where feature-level
+        // parallelism looked most likely to pay.
+        //
+        // Parallelism for this phase comes from the level's node-level
+        // `par_iter` and, for histogram construction, from feature tiles.
+        if let Some(noise) = noise {
+            // Same candidates, compared on their noisy weighted gains. The
+            // strict `>` keeps the first feature on ties, like the reduce
+            // below.
+            let mut best: Option<(f32, SplitCandidate)> = None;
+            for candidate in histograms
+                .features()
+                .filter_map(find_best)
+                .filter(|candidate| feature_weight_allows_split(candidate, feature_weights))
+            {
+                let noisy = apply_feature_weight(&candidate, feature_weights)
+                    * noise.gain_multiplier(histograms.node_id, candidate.feature_index);
+                if best.as_ref().is_none_or(|(gain, _)| noisy > *gain) {
+                    best = Some((noisy, candidate));
+                }
+            }
+            return best.map(|(_, candidate)| candidate);
+        }
+        {
+            histograms
+                .features()
+                .filter_map(find_best)
+                .filter(|candidate| feature_weight_allows_split(candidate, feature_weights))
+                .reduce(|a, b| {
                     if gain_materially_exceeds(
                         apply_feature_weight(&b, feature_weights),
                         apply_feature_weight(&a, feature_weights),
@@ -1612,23 +2300,14 @@ impl CpuBackend {
                         a
                     }
                 })
-        } else {
-            histograms.features().filter_map(find_best).reduce(|a, b| {
-                if gain_materially_exceeds(
-                    apply_feature_weight(&b, feature_weights),
-                    apply_feature_weight(&a, feature_weights),
-                ) {
-                    b
-                } else {
-                    a
-                }
-            })
         }
     }
 
     /// Morph-mode best split for a single numeric feature.
     ///
-    /// Thin wrapper around `best_split_for_feature_inner` with `GainStrategy::Morph`.
+    /// Ordinary numeric Morph uses the exhaustive SIMD scanner. DRO and
+    /// factor-penalized modes retain the scalar oracle because their candidate
+    /// formulas require additional per-bin state.
     pub(crate) fn best_split_morph_numeric_feature(
         feature_histogram: HistogramFeatureView<'_>,
         node_id: u32,
@@ -1636,6 +2315,14 @@ impl CpuBackend {
         morph: &MorphContext,
         factor_context: Option<&FactorSplitContext<'_>>,
     ) -> Option<SplitCandidate> {
+        if options.dro_config.is_none() && factor_context.is_none() {
+            return morph_scan::best_split_morph_numeric_simd(
+                feature_histogram,
+                node_id,
+                *options,
+                morph,
+            );
+        }
         Self::best_split_for_feature_inner(
             feature_histogram,
             node_id,
@@ -1652,15 +2339,16 @@ impl CpuBackend {
         split: &SplitCandidate,
         lookup: SplitRowLookup,
     ) -> EngineResult<(PartitionResult, NodeStats, NodeStats)> {
+        let direction = SplitDirection::new(binned_matrix, split, lookup);
         let (left_stats, right_stats) =
-            Self::parallel_split_stats(binned_matrix, gradients, &node.row_indices, split, lookup);
+            Self::parallel_split_stats(gradients, &node.row_indices, &direction);
         let left_count = left_stats.row_count as usize;
         let right_count = right_stats.row_count as usize;
         let mut left_row_indices = Vec::with_capacity(left_count);
         let mut right_row_indices = Vec::with_capacity(right_count);
 
         for &row in &node.row_indices {
-            if lookup.goes_left(binned_matrix, row, split) {
+            if direction.goes_left(row) {
                 left_row_indices.push(row);
             } else {
                 right_row_indices.push(row);
@@ -1682,19 +2370,31 @@ impl CpuBackend {
         left_capacity: usize,
         mut goes_left: impl FnMut(u32) -> bool,
     ) -> (Vec<u32>, Vec<u32>) {
-        let mut left_rows = Vec::with_capacity(left_capacity);
+        // Branch-free: every row is written to both the left buffer and the
+        // in-place right prefix, and only the matching side's length
+        // advances. A split sends rows left or right close to at random, so
+        // a branch per row mispredicts often; the extra store is cheaper.
+        // The right write never passes the read position, so reading
+        // `rows[read_index]` still sees the original row.
+        let mut left_rows = vec![0_u32; rows.len()];
+        let mut left_len = 0;
         let mut right_len = 0;
 
         for read_index in 0..rows.len() {
             let row = rows[read_index];
-            if goes_left(row) {
-                left_rows.push(row);
-            } else {
-                rows[right_len] = row;
-                right_len += 1;
-            }
+            let left = goes_left(row);
+            left_rows[left_len] = row;
+            rows[right_len] = row;
+            left_len += usize::from(left);
+            right_len += usize::from(!left);
         }
         rows.truncate(right_len);
+        left_rows.truncate(left_len);
+        // Give back the buffer's unused half rather than holding twice the
+        // left child's rows while it waits to be split.
+        if left_rows.capacity() > left_capacity.max(left_len) {
+            left_rows.shrink_to(left_capacity.max(left_len));
+        }
 
         (left_rows, rows)
     }
@@ -1706,12 +2406,13 @@ impl CpuBackend {
         split: &SplitCandidate,
         lookup: SplitRowLookup,
     ) -> EngineResult<(PartitionResult, NodeStats, NodeStats)> {
+        let direction = SplitDirection::new(binned_matrix, split, lookup);
         let (left_stats, right_stats) =
-            Self::parallel_split_stats(binned_matrix, gradients, &node.row_indices, split, lookup);
+            Self::parallel_split_stats(gradients, &node.row_indices, &direction);
         let (left_row_indices, right_row_indices) = Self::stable_partition_owned_rows(
             node.row_indices,
             left_stats.row_count as usize,
-            |row| lookup.goes_left(binned_matrix, row, split),
+            |row| direction.goes_left(row),
         );
 
         Ok((
@@ -1725,20 +2426,23 @@ impl CpuBackend {
     }
 
     fn parallel_split_stats(
-        binned_matrix: &BinnedMatrix,
         gradients: &[GradientPair],
         rows: &[u32],
-        split: &SplitCandidate,
-        lookup: SplitRowLookup,
+        direction: &SplitDirection<'_>,
     ) -> (NodeStats, NodeStats) {
-        let chunk_size = (rows.len() / rayon::current_num_threads().max(1)).max(4096);
+        // Chunk width must depend only on the row count. Deriving it from
+        // `current_num_threads()` made the per-chunk gradient sums fold in a
+        // different order at each `n_jobs`, so node statistics -- and therefore
+        // leaf values -- drifted between thread counts, silently breaking the
+        // byte-identical-across-threads guarantee from roughly 100k rows up.
+        let chunk_size = PARTITION_STATS_CHUNK_ROWS;
         let chunk_stats: Vec<ChunkStats> = rows
             .par_chunks(chunk_size)
             .map(|chunk| {
                 let mut stats = ChunkStats::default();
                 for &row in chunk {
                     let gradient = gradients[row as usize];
-                    if lookup.goes_left(binned_matrix, row, split) {
+                    if direction.goes_left(row) {
                         stats.left.add(gradient);
                     } else {
                         stats.right.add(gradient);
@@ -1762,6 +2466,21 @@ impl CpuBackend {
             right.into_node_stats(right_count),
         )
     }
+}
+
+#[inline]
+fn is_negative_zero(value: f32) -> bool {
+    value.to_bits() == (-0.0_f32).to_bits()
+}
+
+/// Whether every bin in the run is exactly empty: zero count and +0.0 sums.
+#[inline]
+fn bins_are_exactly_zero(grad_sums: &[f32], hess_sums: &[f32], counts: &[u32]) -> bool {
+    let mut bits = 0_u32;
+    for ((grad, hess), count) in grad_sums.iter().zip(hess_sums).zip(counts) {
+        bits |= grad.to_bits() | hess.to_bits() | count;
+    }
+    bits == 0
 }
 
 #[cfg(test)]
