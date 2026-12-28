@@ -336,6 +336,94 @@ fn select_node_split<B: BackendOps>(
     max_abs_leaf_value: f32,
     noise: Option<SplitNoise>,
 ) -> EngineResult<Option<SelectedNodeSplit>> {
+    let mut selected = select_node_split_unrouted(
+        backend,
+        binned_matrix,
+        gradients,
+        node,
+        histograms,
+        path_features,
+        options,
+        params,
+        feature_weights,
+        categorical_features,
+        morph,
+        era_context,
+        min_split_gain,
+        factor_context,
+        raw_feature_values,
+        feature_scaler,
+        parent_leaf_value,
+        parent_linear_leaf,
+        max_abs_leaf_value,
+        noise,
+    )?;
+    if let Some(selected) = selected.as_mut() {
+        route_missing_unseen_in_node(&mut selected.split, histograms, options.missing_bin_index);
+    }
+    Ok(selected)
+}
+
+/// Sends missing values to the larger child when the node saw none in
+/// training.
+///
+/// The split scan only learns a direction for missing values from the
+/// node's own missing rows. With none, both directions score the same and
+/// the scan used to default to left, so a value that is missing at
+/// prediction time (or whose rows all went elsewhere higher up) followed
+/// whichever child happened to be on the left. The larger child is the
+/// better guess: its value is closer to the node's own average. None of
+/// the rows the node was fitted on is missing, so its partition is
+/// unchanged; only a row that reaches the node with a missing value from
+/// outside them is routed differently: at prediction, in a validation
+/// holdout, or a training row left out of the tree (row subsampling, or a
+/// binary row whose hessian has underflowed to zero) when the leaves are
+/// refined over every row. Idea from hboost (Erik-BM/hboost),
+/// reimplemented.
+fn route_missing_unseen_in_node(
+    split: &mut SplitCandidate,
+    histograms: &HistogramBundle,
+    uniform_missing_bin: usize,
+) {
+    if split.is_categorical {
+        return;
+    }
+    let Some(view) = histograms
+        .features()
+        .find(|view| view.feature_index() == split.feature_index)
+    else {
+        return;
+    };
+    let missing_index = view.missing_index(uniform_missing_bin);
+    let node_missing = view.counts().get(missing_index).copied().unwrap_or(0);
+    if node_missing == 0 {
+        split.default_left = split.left_stats.row_count >= split.right_stats.row_count;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_node_split_unrouted<B: BackendOps>(
+    backend: &B,
+    binned_matrix: &BinnedMatrix,
+    gradients: &[GradientPair],
+    node: &NodeSlice,
+    histograms: &HistogramBundle,
+    path_features: &[u32],
+    options: SplitSelectionOptions,
+    params: &TrainParams,
+    feature_weights: &[f32],
+    categorical_features: &[CategoricalFeatureInfo],
+    morph: Option<&MorphTreeContext<'_>>,
+    era_context: Option<EraTreeContext<'_>>,
+    min_split_gain: f32,
+    factor_context: Option<&FactorSplitContext<'_>>,
+    raw_feature_values: &[f32],
+    feature_scaler: &LinearFeatureScaler,
+    parent_leaf_value: f32,
+    parent_linear_leaf: Option<&LinearLeaf>,
+    max_abs_leaf_value: f32,
+    noise: Option<SplitNoise>,
+) -> EngineResult<Option<SelectedNodeSplit>> {
     if let Some(era) = era_context {
         let ctx = EraSplitContext {
             binned_matrix,
