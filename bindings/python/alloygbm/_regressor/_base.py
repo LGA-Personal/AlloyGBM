@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import os
 
+from .._sklearn_compat import _BaseEstimator, _SKLEARN_AVAILABLE
+
 _PRE_BINNED_INTEGER_TOLERANCE = 1e-6
 _MAX_CONTINUOUS_QUANTIZED_BIN_U8 = 254
 _MISSING_BIN_U8 = 255
@@ -23,16 +25,23 @@ def _max_data_bin_for_max_bins(max_bins):
 def _nan_bin_for_max_bins(max_bins):
     """Return the NaN sentinel bin index for a given max_bins setting."""
     return max_bins - 1
-_MIN_CONTINUOUS_QUANTIZED_BINS = 2
+_MIN_CONTINUOUS_QUANTIZED_BINS = 3
 _VALID_CONTINUOUS_BINNING_STRATEGIES = {"linear", "rank", "quantile"}
 # Per-round boosting strategies.  "standard" is the default v0.7.5
 # behaviour, "goss" (v0.8.0+) is LightGBM-style gradient-based one-side
-# sampling, "dart" (v0.9.0+) is Dropouts-meet-MART.  See
-# crates/core/src/lib.rs::BoostingMode.
-_VALID_BOOSTING_MODES = {"standard", "goss", "dart"}
+# sampling, "dart" (v0.9.0+) is Dropouts-meet-MART, "mvs" is Minimal
+# Variance Sampling (Ibragimov & Gusev, NeurIPS 2019).  See
+# crates/core/src/config.rs::BoostingMode.
+_VALID_BOOSTING_MODES = {"standard", "goss", "dart", "mvs"}
 _LINEAR_TAIL_RANK_ENV_VAR = "ALLOYGBM_EXPERIMENT_LINEAR_TAIL_RANK"
 _LINEAR_TAIL_CORE_SPAN_RATIO_ENV_VAR = "ALLOYGBM_EXPERIMENT_LINEAR_TAIL_CORE_SPAN_RATIO"
 _DEFAULT_LINEAR_TAIL_CORE_SPAN_RATIO_THRESHOLD = 0.10
+# Restores equal-frequency quantile cuts (pre-greedy borders) for A/B runs.
+# Mirrors EQUAL_FREQUENCY_BINS_ENV_VAR in bindings/python/src/lib.rs.
+_EQUAL_FREQUENCY_BINS_ENV_VAR = "ALLOYGBM_EXPERIMENT_EQUAL_FREQUENCY_BINS"
+# Selects CatBoost-style GreedyLogSum quantile cuts for A/B runs.
+# Mirrors GREEDY_LOG_SUM_BINS_ENV_VAR in bindings/python/src/lib.rs.
+_GREEDY_LOG_SUM_BINS_ENV_VAR = "ALLOYGBM_EXPERIMENT_GREEDY_LOG_SUM_BINS"
 
 
 def _load_native_predictor_predict_batch():
@@ -53,6 +62,36 @@ def _load_native_predictor_predict_batch_dense():
             "native dense predictor binding is unavailable; build/install the alloygbm extension module"
         ) from exc
     return predictor_predict_batch_dense
+
+
+def _load_native_predictor_predict_raw_dense():
+    try:
+        from alloygbm._alloygbm import predictor_predict_raw_dense
+    except Exception as exc:  # pragma: no cover - exercised via contract tests.
+        raise RuntimeError(
+            "native raw-artifact predictor binding is unavailable; build/install the alloygbm extension module"
+        ) from exc
+    return predictor_predict_raw_dense
+
+
+def _load_native_artifact_feature_binning_strategy():
+    try:
+        from alloygbm._alloygbm import artifact_feature_binning_strategy
+    except Exception as exc:  # pragma: no cover - exercised via contract tests.
+        raise RuntimeError(
+            "native artifact inspection binding is unavailable; build/install the alloygbm extension module"
+        ) from exc
+    return artifact_feature_binning_strategy
+
+
+def _load_native_artifact_with_feature_binning():
+    try:
+        from alloygbm._alloygbm import artifact_with_feature_binning
+    except Exception as exc:  # pragma: no cover - exercised via contract tests.
+        raise RuntimeError(
+            "native artifact export binding is unavailable; build/install the alloygbm extension module"
+        ) from exc
+    return artifact_with_feature_binning
 
 
 def _load_native_predictor_predict_batch_canonical():
@@ -342,6 +381,14 @@ def _linear_tail_rank_enabled_from_env() -> bool:
     return _parse_env_toggle(_LINEAR_TAIL_RANK_ENV_VAR)
 
 
+def _equal_frequency_bins_enabled_from_env() -> bool:
+    return _parse_env_toggle(_EQUAL_FREQUENCY_BINS_ENV_VAR)
+
+
+def _greedy_log_sum_bins_enabled_from_env() -> bool:
+    return _parse_env_toggle(_GREEDY_LOG_SUM_BINS_ENV_VAR)
+
+
 def _linear_tail_core_span_ratio_threshold_from_env() -> float:
     value = os.environ.get(_LINEAR_TAIL_CORE_SPAN_RATIO_ENV_VAR)
     if value is None:
@@ -358,19 +405,8 @@ def _linear_tail_core_span_ratio_threshold_from_env() -> float:
     return min(1.0, max(0.0, parsed))
 
 
-try:
-    from sklearn.base import BaseEstimator, RegressorMixin
-
-    class _GBMRegressorBase(BaseEstimator, RegressorMixin):
-        pass
-
-    _SKLEARN_AVAILABLE = True
-except ImportError:
-
-    class _GBMRegressorBase:  # type: ignore[no-redef]
-        pass
-
-    _SKLEARN_AVAILABLE = False
+class _GBMEstimatorBase(_BaseEstimator):
+    """Shared estimator base without regression or classification semantics."""
 
 
 def _diagnostics_to_dicts(diagnostics):
@@ -397,6 +433,7 @@ def _diagnostics_to_dicts(diagnostics):
             "neutralization_effectiveness": _opt(d.neutralization_effectiveness),
             "n_active_rows": int(d.n_active_rows),
             "n_active_features": int(d.n_active_features),
+            "grn_lambda": _opt(getattr(d, "grn_lambda", None)),
         }
         for d in diagnostics
     ]

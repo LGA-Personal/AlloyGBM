@@ -20,6 +20,17 @@ pub const MODEL_FORMAT_V1: u32 = 1;
 pub const MODEL_BINARY_MAGIC: [u8; 4] = *b"AGBM";
 pub const MODEL_BINARY_HEADER_LEN: usize = 16;
 pub const MODEL_SECTION_DESCRIPTOR_LEN: usize = 20;
+pub const MAX_MODEL_ARTIFACT_SECTIONS: usize = 64;
+pub const MAX_MODEL_SECTION_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_MODEL_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_MODEL_METADATA_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MODEL_FEATURES: usize = 1_000_000;
+pub const MAX_MODEL_STUMPS: usize = 16_000_000;
+pub const MAX_MODEL_CLASSES: usize = 65_536;
+pub const MAX_MODEL_OUTPUTS: usize = 65_536;
+pub const MAX_MODEL_FEATURE_NAME_BYTES: usize = 4_096;
+pub const MAX_MODEL_OBJECTIVE_BYTES: usize = 4_096;
+pub const MAX_MODEL_CUTS_PER_FEATURE: usize = u16::MAX as usize - 1;
 pub const CATEGORICAL_STATE_FORMAT_V1: u32 = 1;
 const CATEGORICAL_STATE_HEADER_LEN: usize = 16;
 const CATEGORICAL_STATE_FLAG_LEAKAGE_SAFE_TARGET_ENCODING: u32 = 1;
@@ -130,6 +141,19 @@ pub enum ModelSectionKind {
     /// gradients/targets/split-gains; the trained leaf values already bake in
     /// the projection). Absent when `neutralization_config` is None / inert.
     NeutralizationMetadata,
+    /// Optional artifact section recording the `exposure_penalty`
+    /// neutralization settings (penalty, ridge lambda, per-era and
+    /// feature-only flags) that were active during training. Metadata only:
+    /// prediction never reads it. Kept apart from `NeutralizationMetadata`
+    /// (kind 14) so 1.x readers that predate it skip it as an unknown section
+    /// instead of rejecting an unknown kind-14 payload.
+    ExposurePenaltyMetadata,
+    /// v1.1.0+: Optional section recording how raw feature values map to the
+    /// bin indices stored in the trees (quantile cuts, linear bounds, or
+    /// pre-binned integers). Lets artifact-only prediction bin raw inputs.
+    /// Written when the artifact is exported from Python; training and the
+    /// in-process predictor never read it. Older readers skip it.
+    FeatureBinning,
     Unknown(u32),
 }
 
@@ -150,6 +174,8 @@ impl ModelSectionKind {
             Self::DartTreeWeights => 12,
             Self::MultiOutputLeafValues => 13,
             Self::NeutralizationMetadata => 14,
+            Self::ExposurePenaltyMetadata => 15,
+            Self::FeatureBinning => 16,
             Self::Unknown(value) => value,
         }
     }
@@ -170,6 +196,8 @@ impl ModelSectionKind {
             12 => Self::DartTreeWeights,
             13 => Self::MultiOutputLeafValues,
             14 => Self::NeutralizationMetadata,
+            15 => Self::ExposurePenaltyMetadata,
+            16 => Self::FeatureBinning,
             other => Self::Unknown(other),
         }
     }
@@ -479,6 +507,39 @@ pub fn decode_optional_categorical_state_section_v1(
 pub fn encode_native_categorical_splits_payload(
     payload: &NativeCategoricalSplitsPayload,
 ) -> CoreResult<Vec<u8>> {
+    if payload.native_categorical_feature_indices.len() > MAX_MODEL_FEATURES {
+        return Err(CoreError::Serialization(format!(
+            "native categorical feature count {} exceeds maximum {MAX_MODEL_FEATURES}",
+            payload.native_categorical_feature_indices.len()
+        )));
+    }
+    if payload.stump_bitsets.len() > MAX_MODEL_STUMPS {
+        return Err(CoreError::Serialization(format!(
+            "native categorical stump count {} exceeds maximum {MAX_MODEL_STUMPS}",
+            payload.stump_bitsets.len()
+        )));
+    }
+    for pair in payload.native_categorical_feature_indices.windows(2) {
+        if pair[1] <= pair[0] {
+            return Err(CoreError::Validation(format!(
+                "native categorical feature indices must be strictly increasing (found {} after {})",
+                pair[1], pair[0]
+            )));
+        }
+    }
+    let mut seen_stumps = std::collections::HashSet::with_capacity(payload.stump_bitsets.len());
+    for (stump_index, bitset) in &payload.stump_bitsets {
+        if !seen_stumps.insert(*stump_index) {
+            return Err(CoreError::Validation(format!(
+                "native categorical stump index {stump_index} is duplicated"
+            )));
+        }
+        if bitset.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "native categorical stump index {stump_index} has an empty bitset"
+            )));
+        }
+    }
     let feature_count =
         u32::try_from(payload.native_categorical_feature_indices.len()).map_err(|_| {
             CoreError::Serialization("native cat feature count exceeds u32::MAX".to_string())
@@ -517,23 +578,57 @@ pub fn decode_native_categorical_splits_payload(
     let feature_count = read_u32_le(bytes, 0)? as usize;
     let stump_count = read_u32_le(bytes, 4)? as usize;
 
+    if feature_count > MAX_MODEL_FEATURES {
+        return Err(CoreError::Serialization(format!(
+            "native categorical feature count {feature_count} exceeds maximum {MAX_MODEL_FEATURES}"
+        )));
+    }
+    if stump_count > MAX_MODEL_STUMPS {
+        return Err(CoreError::Serialization(format!(
+            "native categorical stump count {stump_count} exceeds maximum {MAX_MODEL_STUMPS}"
+        )));
+    }
+
     let feature_section_len = feature_count.checked_mul(4).ok_or_else(|| {
         CoreError::Serialization("native cat feature section length overflow".to_string())
     })?;
-    if bytes.len() < HEADER_SIZE + feature_section_len {
+    let bitsets_start = HEADER_SIZE
+        .checked_add(feature_section_len)
+        .ok_or_else(|| {
+            CoreError::Serialization("native cat feature section length overflow".to_string())
+        })?;
+    if bytes.len() < bitsets_start {
         return Err(CoreError::Serialization(
             "native categorical splits payload too small for feature indices".to_string(),
         ));
     }
+    const MIN_STUMP_BITSET_BYTES: usize = 6;
+    let remaining = bytes.len() - bitsets_start;
+    if stump_count > remaining / MIN_STUMP_BITSET_BYTES {
+        return Err(CoreError::Serialization(format!(
+            "native categorical stump count {stump_count} does not fit in remaining payload bytes {remaining}"
+        )));
+    }
 
     let mut native_categorical_feature_indices = Vec::with_capacity(feature_count);
     let mut cursor = HEADER_SIZE;
+    let mut previous_feature = None;
     for _ in 0..feature_count {
-        native_categorical_feature_indices.push(read_u32_le(bytes, cursor)?);
+        let feature_index = read_u32_le(bytes, cursor)?;
+        if let Some(previous) = previous_feature
+            && feature_index <= previous
+        {
+            return Err(CoreError::Validation(format!(
+                "native categorical feature indices must be strictly increasing (found {feature_index} after {previous})"
+            )));
+        }
+        previous_feature = Some(feature_index);
+        native_categorical_feature_indices.push(feature_index);
         cursor += 4;
     }
 
     let mut stump_bitsets = Vec::with_capacity(stump_count);
+    let mut seen_stumps = std::collections::HashSet::with_capacity(stump_count);
     for _ in 0..stump_count {
         if cursor + 6 > bytes.len() {
             return Err(CoreError::Serialization(
@@ -541,17 +636,36 @@ pub fn decode_native_categorical_splits_payload(
             ));
         }
         let stump_index = read_u32_le(bytes, cursor)?;
+        if !seen_stumps.insert(stump_index) {
+            return Err(CoreError::Validation(format!(
+                "native categorical stump index {stump_index} is duplicated"
+            )));
+        }
         cursor += 4;
         let bitset_len = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize;
         cursor += 2;
-        if cursor + bitset_len > bytes.len() {
+        if bitset_len == 0 {
+            return Err(CoreError::Validation(format!(
+                "native categorical stump index {stump_index} has an empty bitset"
+            )));
+        }
+        let bitset_end = cursor.checked_add(bitset_len).ok_or_else(|| {
+            CoreError::Serialization("native categorical bitset length overflow".to_string())
+        })?;
+        if bitset_end > bytes.len() {
             return Err(CoreError::Serialization(
                 "native categorical splits payload truncated in bitset data".to_string(),
             ));
         }
-        let bitset = bytes[cursor..cursor + bitset_len].to_vec();
-        cursor += bitset_len;
+        let bitset = bytes[cursor..bitset_end].to_vec();
+        cursor = bitset_end;
         stump_bitsets.push((stump_index, bitset));
+    }
+    if cursor != bytes.len() {
+        return Err(CoreError::Serialization(format!(
+            "native categorical splits payload has {} trailing bytes",
+            bytes.len() - cursor
+        )));
     }
 
     Ok(NativeCategoricalSplitsPayload {
@@ -641,6 +755,18 @@ pub fn decode_optional_morph_metadata_section(bytes: &[u8]) -> CoreResult<MorphM
             "unsupported morph metadata version: {version}"
         )));
     }
+    if version == 1 && bytes.len() != 36 {
+        return Err(CoreError::Validation(format!(
+            "morph metadata v1 length must be 36 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    if version == 2 && bytes.len() < 40 {
+        return Err(CoreError::Validation(format!(
+            "morph metadata v2 length must be at least 40 bytes, got {}",
+            bytes.len()
+        )));
+    }
     let mut o = 2usize;
     macro_rules! read_f32 {
         () => {{
@@ -661,6 +787,12 @@ pub fn decode_optional_morph_metadata_section(bytes: &[u8]) -> CoreResult<MorphM
     let morph_warmup_iters = read_u32!();
     let info_score_weight = read_f32!();
     let depth_penalty_base = read_f32!();
+    if bytes[o] > 1 {
+        return Err(CoreError::Validation(format!(
+            "morph metadata balance_penalty flag must be 0 or 1, got {}",
+            bytes[o]
+        )));
+    }
     let balance_penalty = bytes[o] != 0;
     o += 1;
     let lr_kind = bytes[o];
@@ -680,18 +812,25 @@ pub fn decode_optional_morph_metadata_section(bytes: &[u8]) -> CoreResult<MorphM
     };
     // v2 tail: optional EMA stats.  v1 artifacts have no tail and
     // decode with `ema_stats = Vec::new()`.
-    let ema_stats = if version >= 2 && o + 4 <= bytes.len() {
+    let ema_stats = if version >= 2 {
         let count =
             u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]) as usize;
         o += 4;
+        if count > MAX_MODEL_CLASSES {
+            return Err(CoreError::Validation(format!(
+                "morph metadata ema count {count} exceeds maximum {MAX_MODEL_CLASSES}"
+            )));
+        }
         let expected_tail = count.checked_mul(12).ok_or_else(|| {
             CoreError::Validation("morph metadata ema count overflow".to_string())
         })?;
-        if o + expected_tail > bytes.len() {
+        let expected_end = o.checked_add(expected_tail).ok_or_else(|| {
+            CoreError::Validation("morph metadata ema count overflow".to_string())
+        })?;
+        if expected_end != bytes.len() {
             return Err(CoreError::Validation(format!(
-                "morph metadata ema tail truncated: expected {} bytes after header, got {}",
-                expected_tail,
-                bytes.len() - o
+                "morph metadata v2 length must be {expected_end} bytes for {count} ema records, got {}",
+                bytes.len()
             )));
         }
         let mut stats = Vec::with_capacity(count);
@@ -699,12 +838,39 @@ pub fn decode_optional_morph_metadata_section(bytes: &[u8]) -> CoreResult<MorphM
             let mean = read_f32!();
             let std = read_f32!();
             let alpha = read_f32!();
+            if !mean.is_finite()
+                || !std.is_finite()
+                || std < 0.0
+                || !alpha.is_finite()
+                || !(0.0..=1.0).contains(&alpha)
+            {
+                return Err(CoreError::Validation(
+                    "morph metadata ema statistics must have finite mean, finite non-negative std, and alpha in [0, 1]"
+                        .to_string(),
+                ));
+            }
             stats.push(GradientEmaStats { mean, std, alpha });
         }
         stats
     } else {
         Vec::new()
     };
+    if !morph_rate.is_finite()
+        || !(0.0..=1.0).contains(&morph_rate)
+        || !evolution_pressure.is_finite()
+        || evolution_pressure < 0.0
+        || !info_score_weight.is_finite()
+        || !(0.0..=1.0).contains(&info_score_weight)
+        || !depth_penalty_base.is_finite()
+        || !(0.0..=1.0).contains(&depth_penalty_base)
+        || depth_penalty_base == 0.0
+        || !warmup_frac.is_finite()
+        || (lr_kind == 1 && !(0.0..=1.0).contains(&warmup_frac))
+    {
+        return Err(CoreError::Validation(
+            "morph metadata contains invalid configuration values".to_string(),
+        ));
+    }
     Ok(MorphMetadataPayload {
         config: MorphConfig {
             morph_rate,
@@ -753,10 +919,11 @@ pub fn encode_dro_metadata_payload(payload: &DroMetadataPayload) -> Vec<u8> {
 }
 
 pub fn decode_dro_metadata_payload(bytes: &[u8]) -> CoreResult<DroMetadataPayload> {
-    if bytes.len() < 7 {
-        return Err(CoreError::Validation(
-            "dro metadata section too short".to_string(),
-        ));
+    if bytes.len() != 7 {
+        return Err(CoreError::Validation(format!(
+            "dro metadata section length must be 7 bytes, got {}",
+            bytes.len()
+        )));
     }
     let version = u16::from_le_bytes([bytes[0], bytes[1]]);
     if version != 1 {
@@ -796,9 +963,29 @@ pub fn decode_optional_dro_metadata_artifact_section(
 
 /// Optional artifact section recording the factor neutralization configuration.
 /// Metadata only — prediction never reads it. Mirrors `DroMetadataPayload`.
+///
+/// `per_era` and `feature_only` only apply to `NeutralizationKind::ExposurePenalty`,
+/// which is written to its own `ExposurePenaltyMetadata` section (kind 15); the
+/// kind-14 codec ignores them and decodes them as `false`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NeutralizationMetadataPayload {
     pub config: FactorNeutralizationConfig,
+    /// `exposure_penalty` was computed per era (`neutralization_per_era=True`).
+    pub per_era: bool,
+    /// `exposure_penalty` neutralized against the training features because no
+    /// `factor_exposures` were supplied.
+    pub feature_only: bool,
+}
+
+impl NeutralizationMetadataPayload {
+    /// Payload for a non-exposure-penalty config (both flags `false`).
+    pub fn from_config(config: FactorNeutralizationConfig) -> Self {
+        Self {
+            config,
+            per_era: false,
+            feature_only: false,
+        }
+    }
 }
 
 pub fn encode_neutralization_metadata_payload(payload: &NeutralizationMetadataPayload) -> Vec<u8> {
@@ -809,6 +996,10 @@ pub fn encode_neutralization_metadata_payload(payload: &NeutralizationMetadataPa
         NeutralizationKind::PreTarget => 1,
         NeutralizationKind::PerRoundGradient => 2,
         NeutralizationKind::SplitPenalty => 3,
+        // ExposurePenalty omits the NeutralizationMetadata section to keep
+        // v1.0.0 binary artifacts forward-compatible; fall back to 0 if a
+        // caller invokes this helper directly.
+        NeutralizationKind::ExposurePenalty => 0,
     });
     buf.extend_from_slice(&payload.config.ridge_lambda.to_le_bytes());
     buf.extend_from_slice(&payload.config.split_penalty.to_le_bytes());
@@ -818,10 +1009,11 @@ pub fn encode_neutralization_metadata_payload(payload: &NeutralizationMetadataPa
 pub fn decode_neutralization_metadata_payload(
     bytes: &[u8],
 ) -> CoreResult<NeutralizationMetadataPayload> {
-    if bytes.len() < 11 {
-        return Err(CoreError::Validation(
-            "neutralization metadata section too short".to_string(),
-        ));
+    if bytes.len() != 11 {
+        return Err(CoreError::Validation(format!(
+            "neutralization metadata section length must be 11 bytes, got {}",
+            bytes.len()
+        )));
     }
     let version = u16::from_le_bytes([bytes[0], bytes[1]]);
     if version != 1 {
@@ -852,12 +1044,81 @@ pub fn decode_neutralization_metadata_payload(
             "neutralization metadata split_penalty must be finite and >= 0".to_string(),
         ));
     }
-    Ok(NeutralizationMetadataPayload {
-        config: FactorNeutralizationConfig {
+    Ok(NeutralizationMetadataPayload::from_config(
+        FactorNeutralizationConfig {
             kind,
             ridge_lambda,
             split_penalty,
         },
+    ))
+}
+
+const EXPOSURE_PENALTY_METADATA_LEN: usize = 11;
+const EXPOSURE_PENALTY_FLAG_PER_ERA: u8 = 0b01;
+const EXPOSURE_PENALTY_FLAG_FEATURE_ONLY: u8 = 0b10;
+
+/// Encode the `ExposurePenaltyMetadata` section (kind 15): a `u16` version,
+/// a flags byte (bit 0 per-era, bit 1 feature-only), then the penalty
+/// (`split_penalty`) and `ridge_lambda` as little-endian `f32`.
+pub fn encode_exposure_penalty_metadata_payload(
+    payload: &NeutralizationMetadataPayload,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(EXPOSURE_PENALTY_METADATA_LEN);
+    buf.extend_from_slice(&1u16.to_le_bytes()); // version
+    let mut flags = 0u8;
+    if payload.per_era {
+        flags |= EXPOSURE_PENALTY_FLAG_PER_ERA;
+    }
+    if payload.feature_only {
+        flags |= EXPOSURE_PENALTY_FLAG_FEATURE_ONLY;
+    }
+    buf.push(flags);
+    buf.extend_from_slice(&payload.config.split_penalty.to_le_bytes());
+    buf.extend_from_slice(&payload.config.ridge_lambda.to_le_bytes());
+    buf
+}
+
+pub fn decode_exposure_penalty_metadata_payload(
+    bytes: &[u8],
+) -> CoreResult<NeutralizationMetadataPayload> {
+    if bytes.len() != EXPOSURE_PENALTY_METADATA_LEN {
+        return Err(CoreError::Validation(format!(
+            "exposure penalty metadata section length must be {EXPOSURE_PENALTY_METADATA_LEN} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let version = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if version != 1 {
+        return Err(CoreError::Validation(format!(
+            "unsupported exposure penalty metadata version: {version}"
+        )));
+    }
+    let flags = bytes[2];
+    if flags & !(EXPOSURE_PENALTY_FLAG_PER_ERA | EXPOSURE_PENALTY_FLAG_FEATURE_ONLY) != 0 {
+        return Err(CoreError::Validation(format!(
+            "exposure penalty metadata contains unknown flags: {flags}"
+        )));
+    }
+    let split_penalty = f32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
+    if !split_penalty.is_finite() || split_penalty < 0.0 {
+        return Err(CoreError::Validation(
+            "exposure penalty metadata penalty must be finite and >= 0".to_string(),
+        ));
+    }
+    let ridge_lambda = f32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]);
+    if !ridge_lambda.is_finite() || ridge_lambda < 0.0 {
+        return Err(CoreError::Validation(
+            "exposure penalty metadata ridge_lambda must be finite and >= 0".to_string(),
+        ));
+    }
+    Ok(NeutralizationMetadataPayload {
+        config: FactorNeutralizationConfig {
+            kind: NeutralizationKind::ExposurePenalty,
+            ridge_lambda,
+            split_penalty,
+        },
+        per_era: flags & EXPOSURE_PENALTY_FLAG_PER_ERA != 0,
+        feature_only: flags & EXPOSURE_PENALTY_FLAG_FEATURE_ONLY != 0,
     })
 }
 
@@ -872,6 +1133,45 @@ pub fn decode_optional_neutralization_metadata_artifact_section(
     Ok(Some(decode_neutralization_metadata_payload(
         &section.payload,
     )?))
+}
+
+/// Read the training-time neutralization record from either the
+/// `NeutralizationMetadata` (kind 14) or the `ExposurePenaltyMetadata`
+/// (kind 15) section. An artifact carries at most one of the two.
+pub fn decode_optional_any_neutralization_metadata_artifact_section(
+    sections: &[ModelArtifactSection],
+) -> CoreResult<Option<NeutralizationMetadataPayload>> {
+    let standard = decode_optional_neutralization_metadata_artifact_section(sections)?;
+    let exposure =
+        match optional_single_section(sections, ModelSectionKind::ExposurePenaltyMetadata)? {
+            Some(section) => Some(decode_exposure_penalty_metadata_payload(&section.payload)?),
+            None => None,
+        };
+    match (standard, exposure) {
+        (Some(_), Some(_)) => Err(CoreError::Validation(
+            "artifact must not contain both NeutralizationMetadata and ExposurePenaltyMetadata sections"
+                .to_string(),
+        )),
+        (standard, exposure) => Ok(standard.or(exposure)),
+    }
+}
+
+/// Encode a neutralization record as `(section kind, payload)`: exposure
+/// penalty goes to its own kind-15 section, every other kind to kind 14.
+pub fn encode_any_neutralization_metadata_section(
+    payload: &NeutralizationMetadataPayload,
+) -> (ModelSectionKind, Vec<u8>) {
+    if payload.config.kind == NeutralizationKind::ExposurePenalty {
+        (
+            ModelSectionKind::ExposurePenaltyMetadata,
+            encode_exposure_penalty_metadata_payload(payload),
+        )
+    } else {
+        (
+            ModelSectionKind::NeutralizationMetadata,
+            encode_neutralization_metadata_payload(payload),
+        )
+    }
 }
 
 // ── Linear-leaf coefficients section ─────────────────────────────────────────
@@ -894,15 +1194,16 @@ pub struct LinearLeafCoefficientsPayload {
 ///
 /// Layout:
 /// ```text
-/// [u32 version=1] [u32 entry_count]
+/// [u32 version=2] [u32 entry_count]
 /// For each entry:
 ///   [u32 stump_idx] [u8 flags]
 ///   if flags & 1: [u8 d] [f32 intercept] [d × f32 weights] [d × u32 regressor_features]
+///               [d × f32 feature_means] [d × f32 feature_inv_stds]
 ///   if flags & 2: same for right leaf
 /// ```
 pub fn encode_linear_leaf_coefficients_payload(payload: &LinearLeafCoefficientsPayload) -> Vec<u8> {
     let mut buf = Vec::new();
-    buf.extend_from_slice(&1u32.to_le_bytes()); // version
+    buf.extend_from_slice(&2u32.to_le_bytes()); // version
     buf.extend_from_slice(&(payload.entries.len() as u32).to_le_bytes());
     for entry in &payload.entries {
         buf.extend_from_slice(&entry.stump_idx.to_le_bytes());
@@ -920,6 +1221,14 @@ pub fn encode_linear_leaf_coefficients_payload(payload: &LinearLeafCoefficientsP
             for i in 0..d {
                 let feat = *leaf.regressor_features.get(i).unwrap_or(&0);
                 buf.extend_from_slice(&feat.to_le_bytes());
+            }
+            for i in 0..d {
+                let mean = *leaf.feature_means.get(i).unwrap_or(&0.0);
+                buf.extend_from_slice(&mean.to_le_bytes());
+            }
+            for i in 0..d {
+                let inv_std = *leaf.feature_inv_stds.get(i).unwrap_or(&1.0);
+                buf.extend_from_slice(&inv_std.to_le_bytes());
             }
         };
         if let Some(ref ll) = entry.left_leaf {
@@ -942,14 +1251,27 @@ pub fn decode_linear_leaf_coefficients_payload(
         ));
     }
     let version = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    if version != 1 {
+    if version != 1 && version != 2 {
         return Err(CoreError::Validation(format!(
             "unsupported linear leaf coefficients version: {version}"
         )));
     }
     let entry_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if entry_count > MAX_MODEL_STUMPS {
+        return Err(CoreError::Validation(format!(
+            "linear leaf entry count {entry_count} exceeds maximum {MAX_MODEL_STUMPS}"
+        )));
+    }
+    const MIN_LINEAR_LEAF_ENTRY_BYTES: usize = 5;
+    let remaining = bytes.len() - 8;
+    if entry_count > remaining / MIN_LINEAR_LEAF_ENTRY_BYTES {
+        return Err(CoreError::Validation(format!(
+            "linear leaf entry count {entry_count} does not fit in remaining payload bytes {remaining}"
+        )));
+    }
     let mut o = 8usize;
     let mut entries = Vec::with_capacity(entry_count);
+    let mut seen_stumps = std::collections::HashSet::with_capacity(entry_count);
 
     let read_u32 = |bytes: &[u8], o: &mut usize| -> CoreResult<u32> {
         if *o + 4 > bytes.len() {
@@ -974,6 +1296,11 @@ pub fn decode_linear_leaf_coefficients_payload(
 
     for _ in 0..entry_count {
         let stump_idx = read_u32(bytes, &mut o)?;
+        if !seen_stumps.insert(stump_idx) {
+            return Err(CoreError::Validation(format!(
+                "linear leaf stump index {stump_idx} is duplicated"
+            )));
+        }
         if o >= bytes.len() {
             return Err(CoreError::Validation(
                 "unexpected end of linear leaf coefficients data".to_string(),
@@ -981,6 +1308,11 @@ pub fn decode_linear_leaf_coefficients_payload(
         }
         let flags = bytes[o];
         o += 1;
+        if flags == 0 || flags & !0b11 != 0 {
+            return Err(CoreError::Validation(format!(
+                "linear leaf entry for stump {stump_idx} has invalid flags {flags:#04b}"
+            )));
+        }
 
         let read_leaf = |bytes: &[u8], o: &mut usize| -> CoreResult<LinearLeaf> {
             if *o >= bytes.len() {
@@ -990,20 +1322,64 @@ pub fn decode_linear_leaf_coefficients_payload(
             }
             let d = bytes[*o] as usize;
             *o += 1;
+            if d > MAX_PL_REGRESSORS {
+                return Err(CoreError::Validation(format!(
+                    "linear leaf regressor count {d} exceeds maximum {MAX_PL_REGRESSORS}"
+                )));
+            }
             let intercept = read_f32(bytes, o)?;
+            if !intercept.is_finite() {
+                return Err(CoreError::Validation(
+                    "linear leaf intercept must be finite".to_string(),
+                ));
+            }
             let mut weights = Vec::with_capacity(d);
             for _ in 0..d {
-                weights.push(read_f32(bytes, o)?);
+                let weight = read_f32(bytes, o)?;
+                if !weight.is_finite() {
+                    return Err(CoreError::Validation(
+                        "linear leaf weights must be finite".to_string(),
+                    ));
+                }
+                weights.push(weight);
             }
             let mut regressor_features = Vec::with_capacity(d);
             for _ in 0..d {
                 regressor_features.push(read_u32(bytes, o)?);
             }
-            Ok(LinearLeaf {
+            let (feature_means, feature_inv_stds) = if version >= 2 {
+                let mut means = Vec::with_capacity(d);
+                for _ in 0..d {
+                    let mean = read_f32(bytes, o)?;
+                    if !mean.is_finite() {
+                        return Err(CoreError::Validation(
+                            "linear leaf feature means must be finite".to_string(),
+                        ));
+                    }
+                    means.push(mean);
+                }
+                let mut inv_stds = Vec::with_capacity(d);
+                for _ in 0..d {
+                    let inv_std = read_f32(bytes, o)?;
+                    if !inv_std.is_finite() || inv_std <= 0.0 {
+                        return Err(CoreError::Validation(
+                            "linear leaf inverse standard deviations must be finite and > 0"
+                                .to_string(),
+                        ));
+                    }
+                    inv_stds.push(inv_std);
+                }
+                (means, inv_stds)
+            } else {
+                (vec![0.0; d], vec![1.0; d])
+            };
+            Ok(LinearLeaf::scaled(
                 intercept,
                 weights,
                 regressor_features,
-            })
+                feature_means,
+                feature_inv_stds,
+            ))
         };
 
         let left_leaf = if flags & 1 != 0 {
@@ -1021,6 +1397,12 @@ pub fn decode_linear_leaf_coefficients_payload(
             left_leaf,
             right_leaf,
         });
+    }
+    if o != bytes.len() {
+        return Err(CoreError::Validation(format!(
+            "linear leaf coefficients payload has {} trailing bytes",
+            bytes.len() - o
+        )));
     }
 
     Ok(LinearLeafCoefficientsPayload { entries })
@@ -1084,7 +1466,17 @@ pub fn decode_dart_tree_weights_payload(bytes: &[u8]) -> CoreResult<DartTreeWeig
         )));
     }
     let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let expected = 8 + 4 * count;
+    if count > MAX_MODEL_STUMPS {
+        return Err(CoreError::Validation(format!(
+            "DartTreeWeights count {count} exceeds maximum {MAX_MODEL_STUMPS}"
+        )));
+    }
+    let expected =
+        8_usize
+            .checked_add(count.checked_mul(4).ok_or_else(|| {
+                CoreError::Validation("DartTreeWeights length overflow".to_string())
+            })?)
+            .ok_or_else(|| CoreError::Validation("DartTreeWeights length overflow".to_string()))?;
     if bytes.len() != expected {
         return Err(CoreError::Validation(format!(
             "DartTreeWeights payload length {} != expected {} ({} weights)",
@@ -1096,12 +1488,14 @@ pub fn decode_dart_tree_weights_payload(bytes: &[u8]) -> CoreResult<DartTreeWeig
     let mut weights = Vec::with_capacity(count);
     for i in 0..count {
         let off = 8 + 4 * i;
-        weights.push(f32::from_le_bytes([
-            bytes[off],
-            bytes[off + 1],
-            bytes[off + 2],
-            bytes[off + 3],
-        ]));
+        let weight =
+            f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(CoreError::Validation(format!(
+                "DartTreeWeights weight {i} must be finite and >= 0"
+            )));
+        }
+        weights.push(weight);
     }
     Ok(DartTreeWeightsPayload { weights })
 }
@@ -1178,6 +1572,22 @@ pub fn decode_multi_output_leaf_values_payload(
     }
     let n_outputs = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     let n_stumps = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if n_outputs == 0 || n_outputs as usize > MAX_MODEL_OUTPUTS {
+        return Err(CoreError::Validation(format!(
+            "MultiOutputLeafValues n_outputs {n_outputs} must be in [1, {MAX_MODEL_OUTPUTS}]"
+        )));
+    }
+    if n_stumps > MAX_MODEL_STUMPS {
+        return Err(CoreError::Validation(format!(
+            "MultiOutputLeafValues stump count {n_stumps} exceeds maximum {MAX_MODEL_STUMPS}"
+        )));
+    }
+    let remaining = bytes.len() - 12;
+    if n_stumps > remaining / 4 {
+        return Err(CoreError::Validation(format!(
+            "MultiOutputLeafValues stump count {n_stumps} does not fit in remaining payload bytes {remaining}"
+        )));
+    }
     let mut cursor = 12usize;
     let mut per_stump_leaf_values = Vec::with_capacity(n_stumps);
     for _ in 0..n_stumps {
@@ -1193,7 +1603,18 @@ pub fn decode_multi_output_leaf_values_payload(
             bytes[cursor + 3],
         ]) as usize;
         cursor += 4;
-        if cursor + len * 4 > bytes.len() {
+        if !len.is_multiple_of(n_outputs as usize) {
+            return Err(CoreError::Validation(format!(
+                "MultiOutputLeafValues stump length {len} is not divisible by n_outputs {n_outputs}"
+            )));
+        }
+        let value_bytes = len.checked_mul(4).ok_or_else(|| {
+            CoreError::Validation("MultiOutputLeafValues length overflow".to_string())
+        })?;
+        let values_end = cursor.checked_add(value_bytes).ok_or_else(|| {
+            CoreError::Validation("MultiOutputLeafValues length overflow".to_string())
+        })?;
+        if values_end > bytes.len() {
             return Err(CoreError::Validation(
                 "MultiOutputLeafValues: truncated leaf values".to_string(),
             ));
@@ -1207,9 +1628,20 @@ pub fn decode_multi_output_leaf_values_payload(
                 bytes[cursor + 3],
             ]);
             cursor += 4;
+            if !v.is_finite() {
+                return Err(CoreError::Validation(
+                    "MultiOutputLeafValues values must be finite".to_string(),
+                ));
+            }
             values.push(v);
         }
         per_stump_leaf_values.push(values);
+    }
+    if cursor != bytes.len() {
+        return Err(CoreError::Validation(format!(
+            "MultiOutputLeafValues payload has {} trailing bytes",
+            bytes.len() - cursor
+        )));
     }
     Ok(MultiOutputLeafValuesPayload {
         n_outputs,
@@ -1239,7 +1671,7 @@ pub fn decode_optional_multi_output_leaf_values_section(
 /// matches `ModelMetadata::feature_names`.  Used by SHAP for piecewise-linear
 /// leaves so that linear-leaf contributions can be decomposed into a
 /// path-attributed expected value plus per-feature deviations
-/// `wj * (xj - feature_means[j])`.
+/// `wj * (z_j(row_raw_j) - z_j(feature_means_raw_j))`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeatureBaselinePayload {
     pub feature_means: Vec<f32>,
@@ -1275,10 +1707,20 @@ pub fn decode_feature_baseline_payload(bytes: &[u8]) -> CoreResult<FeatureBaseli
         )));
     }
     let feature_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let expected = 8 + feature_count * 4;
-    if bytes.len() < expected {
+    if feature_count > MAX_MODEL_FEATURES {
         return Err(CoreError::Validation(format!(
-            "feature baseline section too short: need {expected} bytes, got {}",
+            "feature baseline count {feature_count} exceeds maximum {MAX_MODEL_FEATURES}"
+        )));
+    }
+    let expected =
+        8_usize
+            .checked_add(feature_count.checked_mul(4).ok_or_else(|| {
+                CoreError::Validation("feature baseline length overflow".to_string())
+            })?)
+            .ok_or_else(|| CoreError::Validation("feature baseline length overflow".to_string()))?;
+    if bytes.len() != expected {
+        return Err(CoreError::Validation(format!(
+            "feature baseline section length must be {expected} bytes, got {}",
             bytes.len()
         )));
     }
@@ -1286,6 +1728,12 @@ pub fn decode_feature_baseline_payload(bytes: &[u8]) -> CoreResult<FeatureBaseli
     let mut o = 8usize;
     for _ in 0..feature_count {
         let v = f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        if !v.is_finite() {
+            return Err(CoreError::Validation(format!(
+                "feature baseline value {} must be finite",
+                feature_means.len()
+            )));
+        }
         feature_means.push(v);
         o += 4;
     }
@@ -1304,79 +1752,46 @@ pub fn decode_optional_feature_baseline_section(
     let payload = decode_feature_baseline_payload(&section.payload)?;
     Ok(Some(payload))
 }
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ModelMetadataJson {
+    format_version: u32,
+    feature_names: Vec<String>,
+    trained_device: String,
+    #[serde(default = "default_metadata_objective")]
+    objective: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_classes: Option<u32>,
+}
+
+fn default_metadata_objective() -> String {
+    "squared_error".to_string()
+}
+
 pub fn serialize_metadata_json(metadata: &ModelMetadata) -> String {
-    let feature_names = metadata
-        .feature_names
-        .iter()
-        .map(|name| format!("\"{}\"", escape_json_string(name)))
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let num_classes_fragment = match metadata.num_classes {
-        Some(k) => format!(",\"num_classes\":{k}"),
-        None => String::new(),
+    let json = ModelMetadataJson {
+        format_version: metadata.format_version,
+        feature_names: metadata.feature_names.clone(),
+        trained_device: metadata.trained_device.as_metadata_label().to_string(),
+        objective: metadata.objective.clone(),
+        num_classes: metadata.num_classes,
     };
-
-    format!(
-        "{{\"format_version\":{},\"feature_names\":[{}],\"trained_device\":\"{}\",\"objective\":\"{}\"{}}}",
-        metadata.format_version,
-        feature_names,
-        metadata.trained_device.as_metadata_label(),
-        escape_json_string(&metadata.objective),
-        num_classes_fragment
-    )
+    serde_json::to_string(&json).expect("serializing model metadata should not fail")
 }
 
 pub fn deserialize_metadata_json(input: &str) -> CoreResult<ModelMetadata> {
-    let compact = compact_json(input)?;
-    let mut index = 0_usize;
+    let json: ModelMetadataJson = serde_json::from_str(input)
+        .map_err(|err| CoreError::Serialization(format!("invalid metadata json: {err}")))?;
 
-    index = consume_literal(&compact, index, "{\"format_version\":")?;
-    let (format_version, next_index) = parse_u32(&compact, index)?;
-    index = next_index;
-
-    index = consume_literal(&compact, index, ",\"feature_names\":")?;
-    let (feature_names, next_index) = parse_string_array(&compact, index)?;
-    index = next_index;
-
-    index = consume_literal(&compact, index, ",\"trained_device\":")?;
-    let (trained_device_raw, next_index) = parse_quoted_string(&compact, index)?;
-    index = next_index;
-
-    // Optional objective field — backward compatible with older artifacts.
-    let objective = if index < compact.len() && compact.as_bytes()[index] == b',' {
-        let next = consume_literal(&compact, index, ",\"objective\":")?;
-        let (objective_raw, next_index) = parse_quoted_string(&compact, next)?;
-        index = next_index;
-        objective_raw
-    } else {
-        "squared_error".to_string()
+    let metadata = ModelMetadata {
+        format_version: json.format_version,
+        feature_names: json.feature_names,
+        trained_device: Device::parse_metadata_label(&json.trained_device)?,
+        objective: json.objective,
+        num_classes: json.num_classes,
     };
-
-    // Optional num_classes field — present only for multi-class models.
-    let num_classes = if index < compact.len() && compact.as_bytes()[index] == b',' {
-        let next = consume_literal(&compact, index, ",\"num_classes\":")?;
-        let (value, next_index) = parse_u32(&compact, next)?;
-        index = next_index;
-        Some(value)
-    } else {
-        None
-    };
-
-    index = consume_literal(&compact, index, "}")?;
-    if index != compact.len() {
-        return Err(CoreError::Serialization(
-            "unexpected trailing content in metadata json".to_string(),
-        ));
-    }
-
-    Ok(ModelMetadata {
-        format_version,
-        feature_names,
-        trained_device: Device::parse_metadata_label(&trained_device_raw)?,
-        objective,
-        num_classes,
-    })
+    crate::validation::validate_model_metadata(&metadata)?;
+    Ok(metadata)
 }
 
 pub fn serialize_model_artifact_v1(
@@ -1391,10 +1806,22 @@ pub fn serialize_model_artifact_v1(
 
     let metadata_json = serialize_metadata_json(metadata);
     let metadata_json_bytes = metadata_json.as_bytes();
+    if metadata_json_bytes.len() > MAX_MODEL_METADATA_BYTES {
+        return Err(CoreError::Serialization(format!(
+            "metadata json length {} exceeds maximum {MAX_MODEL_METADATA_BYTES}",
+            metadata_json_bytes.len()
+        )));
+    }
     let metadata_json_len = u32::try_from(metadata_json_bytes.len()).map_err(|_| {
         CoreError::Serialization("metadata json length exceeds u32::MAX".to_string())
     })?;
 
+    if sections.len() > MAX_MODEL_ARTIFACT_SECTIONS {
+        return Err(CoreError::Serialization(format!(
+            "section_count {} exceeds maximum {MAX_MODEL_ARTIFACT_SECTIONS}",
+            sections.len()
+        )));
+    }
     let section_count = u32::try_from(sections.len())
         .map_err(|_| CoreError::Serialization("section count exceeds u32::MAX".to_string()))?;
     let descriptor_table_len = sections
@@ -1414,6 +1841,12 @@ pub fn serialize_model_artifact_v1(
                 "section payload cannot be empty".to_string(),
             ));
         }
+        if payload.len() as u64 > MAX_MODEL_SECTION_PAYLOAD_BYTES {
+            return Err(CoreError::Serialization(format!(
+                "section length {} exceeds maximum {MAX_MODEL_SECTION_PAYLOAD_BYTES}",
+                payload.len()
+            )));
+        }
         let length = u64::try_from(payload.len())
             .map_err(|_| CoreError::Serialization("section length overflow".to_string()))?;
         descriptors.push(ModelSectionDescriptor {
@@ -1424,6 +1857,11 @@ pub fn serialize_model_artifact_v1(
         offset = offset
             .checked_add(length)
             .ok_or_else(|| CoreError::Serialization("section offset overflow".to_string()))?;
+    }
+    if offset > MAX_MODEL_ARTIFACT_BYTES {
+        return Err(CoreError::Serialization(format!(
+            "artifact length {offset} exceeds maximum {MAX_MODEL_ARTIFACT_BYTES}"
+        )));
     }
 
     let contract = ModelIoContractV1 {
@@ -1449,6 +1887,12 @@ pub fn serialize_model_artifact_v1(
 }
 
 pub fn deserialize_model_artifact_v1(bytes: &[u8]) -> CoreResult<ParsedModelArtifactV1> {
+    if bytes.len() as u64 > MAX_MODEL_ARTIFACT_BYTES {
+        return Err(CoreError::Serialization(format!(
+            "artifact length {} exceeds maximum {MAX_MODEL_ARTIFACT_BYTES}",
+            bytes.len()
+        )));
+    }
     if bytes.len() < MODEL_BINARY_HEADER_LEN {
         return Err(CoreError::Serialization(
             "artifact too small to contain model header".to_string(),
@@ -1464,6 +1908,17 @@ pub fn deserialize_model_artifact_v1(bytes: &[u8]) -> CoreResult<ParsedModelArti
     }
 
     let section_count = header.section_count as usize;
+    if section_count > MAX_MODEL_ARTIFACT_SECTIONS {
+        return Err(CoreError::Serialization(format!(
+            "section_count {section_count} exceeds maximum {MAX_MODEL_ARTIFACT_SECTIONS}"
+        )));
+    }
+    let metadata_json_len = header.metadata_json_len as usize;
+    if metadata_json_len > MAX_MODEL_METADATA_BYTES {
+        return Err(CoreError::Serialization(format!(
+            "metadata json length {metadata_json_len} exceeds maximum {MAX_MODEL_METADATA_BYTES}"
+        )));
+    }
     let descriptor_table_len = section_count
         .checked_mul(MODEL_SECTION_DESCRIPTOR_LEN)
         .ok_or_else(|| CoreError::Serialization("section table length overflow".to_string()))?;
@@ -1484,7 +1939,6 @@ pub fn deserialize_model_artifact_v1(bytes: &[u8]) -> CoreResult<ParsedModelArti
         descriptors.push(ModelSectionDescriptor::decode(&bytes[start..end])?);
     }
 
-    let metadata_json_len = header.metadata_json_len as usize;
     let metadata_start = descriptor_end;
     let metadata_end = metadata_start
         .checked_add(metadata_json_len)
@@ -1537,161 +1991,6 @@ pub fn deserialize_model_artifact_v1(bytes: &[u8]) -> CoreResult<ParsedModelArti
     })
 }
 
-fn escape_json_string(input: &str) -> String {
-    let mut escaped = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
-fn compact_json(input: &str) -> CoreResult<String> {
-    let mut compact = String::with_capacity(input.len());
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for ch in input.chars() {
-        if in_string {
-            compact.push(ch);
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-
-        if ch.is_whitespace() {
-            continue;
-        }
-
-        compact.push(ch);
-        if ch == '"' {
-            in_string = true;
-        }
-    }
-
-    if in_string || escaped {
-        return Err(CoreError::Serialization(
-            "metadata json has unterminated string".to_string(),
-        ));
-    }
-
-    Ok(compact)
-}
-
-fn consume_literal(input: &str, index: usize, literal: &str) -> CoreResult<usize> {
-    if index > input.len() || !input[index..].starts_with(literal) {
-        return Err(CoreError::Serialization(format!(
-            "expected literal '{literal}' at index {index}"
-        )));
-    }
-    Ok(index + literal.len())
-}
-
-fn parse_u32(input: &str, mut index: usize) -> CoreResult<(u32, usize)> {
-    let start = index;
-    while let Some(byte) = input.as_bytes().get(index) {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        index += 1;
-    }
-    if start == index {
-        return Err(CoreError::Serialization(format!(
-            "expected unsigned integer at index {start}"
-        )));
-    }
-    let value = input[start..index]
-        .parse::<u32>()
-        .map_err(|err| CoreError::Serialization(format!("invalid integer: {err}")))?;
-    Ok((value, index))
-}
-
-fn parse_string_array(input: &str, mut index: usize) -> CoreResult<(Vec<String>, usize)> {
-    index = consume_literal(input, index, "[")?;
-    let mut values = Vec::new();
-
-    if input[index..].starts_with(']') {
-        return Ok((values, index + 1));
-    }
-
-    loop {
-        let (value, next_index) = parse_quoted_string(input, index)?;
-        values.push(value);
-        index = next_index;
-
-        if input[index..].starts_with(',') {
-            index += 1;
-            continue;
-        }
-        if input[index..].starts_with(']') {
-            index += 1;
-            break;
-        }
-        return Err(CoreError::Serialization(format!(
-            "expected ',' or ']' at index {index}"
-        )));
-    }
-
-    Ok((values, index))
-}
-
-fn parse_quoted_string(input: &str, index: usize) -> CoreResult<(String, usize)> {
-    if !input[index..].starts_with('"') {
-        return Err(CoreError::Serialization(format!(
-            "expected quoted string at index {index}"
-        )));
-    }
-
-    let mut output = String::new();
-    let mut escaped = false;
-    let body_start = index + 1;
-    for (relative_offset, ch) in input[body_start..].char_indices() {
-        if escaped {
-            let decoded = match ch {
-                '\\' => '\\',
-                '"' => '"',
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                other => {
-                    return Err(CoreError::Serialization(format!(
-                        "unsupported escape sequence '\\{other}'"
-                    )));
-                }
-            };
-            output.push(decoded);
-            escaped = false;
-            continue;
-        }
-
-        match ch {
-            '\\' => escaped = true,
-            '"' => {
-                let end_index = body_start + relative_offset + ch.len_utf8();
-                return Ok((output, end_index));
-            }
-            _ => output.push(ch),
-        }
-    }
-
-    Err(CoreError::Serialization(
-        "unterminated quoted string".to_string(),
-    ))
-}
-
 fn read_u32_le(bytes: &[u8], offset: usize) -> CoreResult<u32> {
     let end = offset
         .checked_add(4)
@@ -1707,4 +2006,110 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> CoreResult<u32> {
         bytes[offset + 2],
         bytes[offset + 3],
     ]))
+}
+
+// ── Feature binning section (v1.1.0+) ────────────────────────────────────────
+
+/// Format version of the `FeatureBinning` section payload.
+pub const FEATURE_BINNING_FORMAT_V1: u32 = 1;
+
+/// How raw feature values map to the bin indices stored in the trees.
+///
+/// Recorded in the optional `FeatureBinning` artifact section so that a raw
+/// artifact can predict from raw feature values on its own. `strategy` is one
+/// of:
+///
+/// * `"quantile"`: `cuts[f]` are feature `f`'s ascending borders
+///   (`bin = number of cuts <= value`);
+/// * `"linear"`: equal-width bins between `mins[f]` and `maxs[f]` over
+///   `max_data_bin` bins;
+/// * `"prebinned"`: inputs are already integer bin indices;
+/// * `"unsupported"`: the model's binning can't be reproduced from the
+///   artifact (see `unsupported_reason`).
+///
+/// `categorical_features` lists columns whose values are category codes that
+/// the Python estimator maps before prediction; raw-artifact prediction can't
+/// map them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FeatureBinningPayload {
+    pub format_version: u32,
+    pub strategy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_data_bin: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuts: Option<Vec<Vec<f32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mins: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maxs: Option<Vec<f32>>,
+    #[serde(default)]
+    pub categorical_features: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+}
+
+pub fn encode_feature_binning_payload(payload: &FeatureBinningPayload) -> Vec<u8> {
+    serde_json::to_vec(payload).expect("serializing feature binning payload should not fail")
+}
+
+pub fn decode_feature_binning_payload(bytes: &[u8]) -> CoreResult<FeatureBinningPayload> {
+    let payload: FeatureBinningPayload = serde_json::from_slice(bytes).map_err(|err| {
+        CoreError::Serialization(format!("invalid feature binning payload: {err}"))
+    })?;
+    if payload.format_version != FEATURE_BINNING_FORMAT_V1 {
+        return Err(CoreError::Serialization(format!(
+            "unsupported feature binning payload version {}",
+            payload.format_version
+        )));
+    }
+    Ok(payload)
+}
+
+/// JSON has no infinities or NaN (serde_json writes them as `null`, which
+/// then fails to decode), so every stored bound and cut must be finite.
+pub fn validate_feature_binning_payload(payload: &FeatureBinningPayload) -> CoreResult<()> {
+    let non_finite = |values: &[f32]| values.iter().any(|value| !value.is_finite());
+    let bad_cuts = payload
+        .cuts
+        .as_deref()
+        .is_some_and(|cuts| cuts.iter().any(|feature| non_finite(feature)));
+    let bad_bounds = payload.mins.as_deref().is_some_and(non_finite)
+        || payload.maxs.as_deref().is_some_and(non_finite);
+    if bad_cuts || bad_bounds {
+        return Err(CoreError::Validation(
+            "feature binning cuts and bounds must be finite".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn decode_optional_feature_binning_section(
+    sections: &[ModelArtifactSection],
+) -> CoreResult<Option<FeatureBinningPayload>> {
+    match optional_single_section(sections, ModelSectionKind::FeatureBinning)? {
+        Some(section) => Ok(Some(decode_feature_binning_payload(&section.payload)?)),
+        None => Ok(None),
+    }
+}
+
+/// Return `artifact_bytes` with its `FeatureBinning` section replaced by
+/// `payload` (added when absent). Every other section is kept unchanged.
+pub fn artifact_with_feature_binning_section(
+    artifact_bytes: &[u8],
+    payload: &FeatureBinningPayload,
+) -> CoreResult<Vec<u8>> {
+    validate_feature_binning_payload(payload)?;
+    let parsed = deserialize_model_artifact_v1(artifact_bytes)?;
+    let metadata = deserialize_metadata_json(&parsed.metadata_json)?;
+    let mut sections: Vec<(ModelSectionKind, Vec<u8>)> = parsed
+        .sections
+        .into_iter()
+        .filter(|section| section.descriptor.kind != ModelSectionKind::FeatureBinning)
+        .map(|section| (section.descriptor.kind, section.payload))
+        .collect();
+    sections.push((
+        ModelSectionKind::FeatureBinning,
+        encode_feature_binning_payload(payload),
+    ));
+    serialize_model_artifact_v1(&metadata, &sections)
 }

@@ -1,4 +1,4 @@
-use alloygbm_core::{TrainParams, TreeGrowth};
+use alloygbm_core::{BinnedLayout, TrainParams, TreeGrowth};
 use alloygbm_engine::CategoricalFeatureInfo;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -8,7 +8,19 @@ use crate::params::{
     parse_boosting_mode, parse_dro_config, parse_factor_exposure_matrix, parse_leaf_solver,
     parse_morph_config_from_pydict, parse_neutralization_config,
 };
-use crate::quantization::{ContinuousBinningStrategy, prepare_training_matrices_from_dense_values};
+use crate::pyclasses::NativeContinuousBinningMetadata;
+use crate::quantization::{
+    parse_continuous_binning_strategy, prepare_training_matrices_from_dense_values,
+};
+use crate::threading::{FitThreadCount, install_in_fit_pool};
+
+type JointTrainingBridgeResult = (
+    Vec<u8>,
+    Vec<f32>,
+    usize,
+    usize,
+    NativeContinuousBinningMetadata,
+);
 
 // ---------------------------------------------------------------------------
 // Joint multi-output trainer + predictor handle (v0.10.1)
@@ -39,7 +51,7 @@ impl JointPredictorHandle {
 
     /// Predict K outputs for each row. Returns a flat row-major Vec<f32> of
     /// length `n_rows * n_outputs`; the Python wrapper reshapes.
-    fn predict_dense(&self, values: Vec<f32>) -> PyResult<Vec<f32>> {
+    fn predict_dense(&self, py: Python<'_>, values: Vec<f32>) -> PyResult<Vec<f32>> {
         if self.feature_count == 0 {
             return Err(PyValueError::new_err("feature_count must be > 0"));
         }
@@ -50,7 +62,7 @@ impl JointPredictorHandle {
                 self.feature_count
             )));
         }
-        Ok(self.predictor.predict_batch(&values, self.feature_count))
+        Ok(py.detach(|| self.predictor.predict_batch(&values, self.feature_count)))
     }
 
     #[getter]
@@ -85,7 +97,6 @@ impl JointPredictorHandle {
     max_depth,
     min_data_in_leaf,
     lambda_l2,
-    max_bin,
     min_split_gain=0.0_f32,
     row_subsample=1.0_f32,
     col_subsample=1.0_f32,
@@ -94,6 +105,10 @@ impl JointPredictorHandle {
     max_leaves=None::<usize>,
     categorical_feature_indices=Vec::<usize>::new(),
     max_cat_threshold=0_usize,
+    continuous_binning_strategy="quantile".to_string(),
+    continuous_binning_max_bins=256_usize,
+    quantile_sketch_max_rows=None::<usize>,
+    tail_bin_fraction=0.0_f32,
     boosting_mode="standard".to_string(),
     goss_top_rate=None::<f32>,
     goss_other_rate=None::<f32>,
@@ -101,6 +116,8 @@ impl JointPredictorHandle {
     dart_max_drop=None::<usize>,
     dart_normalize_type=None::<String>,
     dart_sample_type=None::<String>,
+    dart_skip_drop=None::<f32>,
+    mvs_reg=None::<f32>,
     init_artifact_bytes=None::<Vec<u8>>,
     init_baselines=None::<Vec<f32>>,
     init_rounds_completed=None::<usize>,
@@ -114,10 +131,19 @@ impl JointPredictorHandle {
     neutralization="none".to_string(),
     factor_neutralization_lambda=1e-6_f32,
     factor_penalty=0.0_f32,
+    neutralization_per_era=false,
+    time_index=None::<Vec<i64>>,
     tweedie_variance_power=None::<f32>,
+    poisson_max_delta_step=None::<f32>,
     quantile_alpha=None::<f32>,
+    ranking_sigma=1.0_f32,
+    lambdarank_truncation_level=None::<usize>,
+    lambdarank_normalize=false,
+    dro_robust_split=false,
+    n_jobs=None::<FitThreadCount>,
 ))]
 pub(crate) fn train_joint_multi_label_ranker(
+    py: Python<'_>,
     x_values: Vec<f32>,
     row_count: usize,
     feature_count: usize,
@@ -131,7 +157,6 @@ pub(crate) fn train_joint_multi_label_ranker(
     max_depth: u16,
     min_data_in_leaf: u32,
     lambda_l2: f32,
-    max_bin: usize,
     min_split_gain: f32,
     row_subsample: f32,
     col_subsample: f32,
@@ -140,6 +165,10 @@ pub(crate) fn train_joint_multi_label_ranker(
     max_leaves: Option<usize>,
     categorical_feature_indices: Vec<usize>,
     max_cat_threshold: usize,
+    continuous_binning_strategy: String,
+    continuous_binning_max_bins: usize,
+    quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
     boosting_mode: String,
     goss_top_rate: Option<f32>,
     goss_other_rate: Option<f32>,
@@ -147,6 +176,8 @@ pub(crate) fn train_joint_multi_label_ranker(
     dart_max_drop: Option<usize>,
     dart_normalize_type: Option<String>,
     dart_sample_type: Option<String>,
+    dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
     init_artifact_bytes: Option<Vec<u8>>,
     init_baselines: Option<Vec<f32>>,
     init_rounds_completed: Option<usize>,
@@ -160,9 +191,146 @@ pub(crate) fn train_joint_multi_label_ranker(
     neutralization: String,
     factor_neutralization_lambda: f32,
     factor_penalty: f32,
+    neutralization_per_era: bool,
+    time_index: Option<Vec<i64>>,
     tweedie_variance_power: Option<f32>,
+    poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
-) -> PyResult<(Vec<u8>, Vec<f32>, usize, usize)> {
+    ranking_sigma: f32,
+    lambdarank_truncation_level: Option<usize>,
+    lambdarank_normalize: bool,
+    dro_robust_split: bool,
+    n_jobs: Option<FitThreadCount>,
+) -> PyResult<JointTrainingBridgeResult> {
+    let n_jobs = n_jobs.map(FitThreadCount::into_inner);
+    let parsed_morph_config = match morph_config.as_ref() {
+        Some(dict) => Some(parse_morph_config_from_pydict(dict)?),
+        None => None,
+    };
+
+    py.detach(move || {
+        install_in_fit_pool(n_jobs, move || {
+            train_joint_multi_label_ranker_in_fit_pool(
+                x_values,
+                row_count,
+                feature_count,
+                targets_per_output,
+                n_outputs,
+                per_output_objective_names,
+                group_id,
+                n_estimators,
+                learning_rate,
+                seed,
+                max_depth,
+                min_data_in_leaf,
+                lambda_l2,
+                min_split_gain,
+                row_subsample,
+                col_subsample,
+                interaction_constraints,
+                tree_growth,
+                max_leaves,
+                categorical_feature_indices,
+                max_cat_threshold,
+                continuous_binning_strategy,
+                continuous_binning_max_bins,
+                quantile_sketch_max_rows,
+                tail_bin_fraction,
+                boosting_mode,
+                goss_top_rate,
+                goss_other_rate,
+                dart_drop_rate,
+                dart_max_drop,
+                dart_normalize_type,
+                dart_sample_type,
+                dart_skip_drop,
+                mvs_reg,
+                init_artifact_bytes,
+                init_baselines,
+                init_rounds_completed,
+                parsed_morph_config,
+                leaf_solver,
+                dro_radius,
+                dro_metric,
+                factor_exposure_values,
+                factor_exposure_row_count,
+                factor_exposure_factor_count,
+                neutralization,
+                factor_neutralization_lambda,
+                factor_penalty,
+                neutralization_per_era,
+                time_index,
+                tweedie_variance_power,
+                poisson_max_delta_step,
+                quantile_alpha,
+                ranking_sigma,
+                lambdarank_truncation_level,
+                lambdarank_normalize,
+                dro_robust_split,
+            )
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn train_joint_multi_label_ranker_in_fit_pool(
+    x_values: Vec<f32>,
+    row_count: usize,
+    feature_count: usize,
+    targets_per_output: Vec<Vec<f32>>,
+    n_outputs: usize,
+    per_output_objective_names: Vec<String>,
+    group_id: Option<Vec<u32>>,
+    n_estimators: usize,
+    learning_rate: f32,
+    seed: u64,
+    max_depth: u16,
+    min_data_in_leaf: u32,
+    lambda_l2: f32,
+    min_split_gain: f32,
+    row_subsample: f32,
+    col_subsample: f32,
+    interaction_constraints: Vec<Vec<u32>>,
+    tree_growth: String,
+    max_leaves: Option<usize>,
+    categorical_feature_indices: Vec<usize>,
+    max_cat_threshold: usize,
+    continuous_binning_strategy: String,
+    continuous_binning_max_bins: usize,
+    quantile_sketch_max_rows: Option<usize>,
+    tail_bin_fraction: f32,
+    boosting_mode: String,
+    goss_top_rate: Option<f32>,
+    goss_other_rate: Option<f32>,
+    dart_drop_rate: Option<f32>,
+    dart_max_drop: Option<usize>,
+    dart_normalize_type: Option<String>,
+    dart_sample_type: Option<String>,
+    dart_skip_drop: Option<f32>,
+    mvs_reg: Option<f32>,
+    init_artifact_bytes: Option<Vec<u8>>,
+    init_baselines: Option<Vec<f32>>,
+    init_rounds_completed: Option<usize>,
+    parsed_morph_config: Option<alloygbm_core::MorphConfig>,
+    leaf_solver: String,
+    dro_radius: f32,
+    dro_metric: String,
+    factor_exposure_values: Option<Vec<f32>>,
+    factor_exposure_row_count: Option<usize>,
+    factor_exposure_factor_count: Option<usize>,
+    neutralization: String,
+    factor_neutralization_lambda: f32,
+    factor_penalty: f32,
+    neutralization_per_era: bool,
+    time_index: Option<Vec<i64>>,
+    tweedie_variance_power: Option<f32>,
+    poisson_max_delta_step: Option<f32>,
+    quantile_alpha: Option<f32>,
+    ranking_sigma: f32,
+    lambdarank_truncation_level: Option<usize>,
+    lambdarank_normalize: bool,
+    dro_robust_split: bool,
+) -> PyResult<JointTrainingBridgeResult> {
     use alloygbm_engine::joint::JointObjective;
 
     if targets_per_output.len() != n_outputs {
@@ -192,7 +360,9 @@ pub(crate) fn train_joint_multi_label_ranker(
     let mut per_output_objective: Vec<JointObjective> = Vec::with_capacity(n_outputs);
     for name in &per_output_objective_names {
         let obj = match name.as_str() {
-            "poisson" => JointObjective::Poisson,
+            "poisson" => JointObjective::Poisson {
+                max_delta_step: poisson_max_delta_step.unwrap_or(0.7),
+            },
             "gamma" => JointObjective::Gamma,
             "tweedie" => JointObjective::Tweedie {
                 variance_power: tweedie_variance_power.unwrap_or(1.5),
@@ -200,8 +370,13 @@ pub(crate) fn train_joint_multi_label_ranker(
             "quantile" => JointObjective::Quantile {
                 alpha: quantile_alpha.unwrap_or(0.5),
             },
-            other => JointObjective::parse(other)
-                .map_err(|e| PyValueError::new_err(format!("invalid objective {name:?}: {e}")))?,
+            other => JointObjective::parse_with_ranking_options(
+                other,
+                ranking_sigma,
+                lambdarank_truncation_level,
+                lambdarank_normalize,
+            )
+            .map_err(|e| PyValueError::new_err(format!("invalid objective {name:?}: {e}")))?,
         };
         per_output_objective.push(obj);
     }
@@ -213,7 +388,16 @@ pub(crate) fn train_joint_multi_label_ranker(
 
     // Build the binned matrix. The joint trainer needs only `binned_matrix`;
     // use y[:, 0] as a throwaway target since binning is target-independent
-    // for the linear and rank strategies.
+    // for all supported strategies (linear/rank/quantile derive cuts from the
+    // feature distribution, not the target).
+    //
+    // The strategy and bin count MUST match what the Python
+    // `MultiLabelGBMRanker` prediction path quantizes with (see
+    // `_uses_continuous_binning` / `_quantize_rows_for_prediction`); otherwise
+    // trained split thresholds (in training-bin space) would be applied to
+    // differently-binned prediction inputs, silently corrupting predictions.
+    let parsed_binning_strategy = parse_continuous_binning_strategy(&continuous_binning_strategy)
+        .map_err(engine_error_to_pyerr)?;
     let throwaway_targets = targets_per_output[0].clone();
     let mut prepared = prepare_training_matrices_from_dense_values(
         &x_values,
@@ -223,9 +407,13 @@ pub(crate) fn train_joint_multi_label_ranker(
         None,
         None,
         group_id.clone(),
-        ContinuousBinningStrategy::Linear,
-        max_bin,
+        parsed_binning_strategy,
+        continuous_binning_max_bins,
+        quantile_sketch_max_rows,
+        tail_bin_fraction,
         false,
+        BinnedLayout::Dual,
+        None,
     )
     .map_err(engine_error_to_pyerr)?;
 
@@ -246,15 +434,9 @@ pub(crate) fn train_joint_multi_label_ranker(
         dart_max_drop,
         dart_normalize_type.as_deref(),
         dart_sample_type.as_deref(),
+        dart_skip_drop,
+        mvs_reg,
     )?;
-    // v0.10.4: MorphBoost — parse the per-label `morph_config` dict
-    // (built by `alloygbm._morph.build_morph_config_dict`) into a
-    // `MorphConfig`. `None` means non-morph training. Validation runs in
-    // `parse_morph_config_from_pydict` (mirrors single-output path).
-    let parsed_morph_config = match morph_config.as_ref() {
-        Some(dict) => Some(parse_morph_config_from_pydict(dict)?),
-        None => None,
-    };
     // v0.10.5: DRO leaf solver — mirrors the single-output path.
     let parsed_leaf_solver = parse_leaf_solver(&leaf_solver)?;
     let parsed_dro_config = parse_dro_config(parsed_leaf_solver, dro_radius, &dro_metric)?;
@@ -271,10 +453,30 @@ pub(crate) fn train_joint_multi_label_ranker(
         factor_neutralization_lambda,
         factor_penalty,
     )?;
+    let is_exposure_penalty = parsed_neutralization_config
+        .is_some_and(|c| c.kind == alloygbm_core::NeutralizationKind::ExposurePenalty);
     let neutralization_active = parsed_neutralization_config
         .map(|c| c.kind != alloygbm_core::NeutralizationKind::None)
         .unwrap_or(false);
-    if neutralization_active && parsed_factor_exposures.is_none() {
+    if neutralization_per_era && !is_exposure_penalty {
+        return Err(PyValueError::new_err(
+            "neutralization_per_era is only valid with neutralization='exposure_penalty'",
+        ));
+    }
+    if is_exposure_penalty && neutralization_per_era && time_index.is_none() {
+        return Err(PyValueError::new_err(
+            "time_index is required when neutralization='exposure_penalty' and neutralization_per_era=True",
+        ));
+    }
+    if let Some(times) = time_index.as_ref()
+        && times.len() != row_count
+    {
+        return Err(PyValueError::new_err(format!(
+            "time_index length {} does not match X row_count {row_count}",
+            times.len()
+        )));
+    }
+    if neutralization_active && !is_exposure_penalty && parsed_factor_exposures.is_none() {
         return Err(PyValueError::new_err(
             "factor_exposures are required when neutralization is active",
         ));
@@ -309,8 +511,11 @@ pub(crate) fn train_joint_multi_label_ranker(
         leaf_solver: parsed_leaf_solver,
         dro_config: parsed_dro_config,
         neutralization_config: parsed_neutralization_config,
+        neutralization_per_era,
         tweedie_variance_power: tweedie_variance_power.unwrap_or(1.5),
+        poisson_max_delta_step: poisson_max_delta_step.unwrap_or(0.7),
         quantile_alpha: quantile_alpha.unwrap_or(0.5),
+        joint_dro_robust_split_gain: dro_robust_split,
         ..TrainParams::default()
     };
 
@@ -417,7 +622,7 @@ pub(crate) fn train_joint_multi_label_ranker(
             }
             let cat_max_bin = (num_categories - 1) as u16;
             if cat_max_bin > prepared.binned_matrix.max_bin {
-                prepared.binned_matrix.max_bin = cat_max_bin;
+                prepared.binned_matrix.set_max_bin(cat_max_bin);
             }
             cat_features.push(CategoricalFeatureInfo {
                 feature_index: fi,
@@ -454,12 +659,18 @@ pub(crate) fn train_joint_multi_label_ranker(
         // to do the same here. Compare the EFFECTIVE config (inert configs
         // — kind=None or SplitPenalty-with-zero-penalty — collapse to None,
         // mirroring `effective_neutralization_config` in joint.rs).
+        // `exposure_penalty` is now recorded in the artifact too (kind-15
+        // section), but its resume contract (penalty, per-era) is checked by
+        // the Python wrapper against `_per_label_kwargs`, so leave it out of
+        // this comparison exactly as the current config side does.
         let prior_effective = prior_model
             .neutralization_metadata
             .as_ref()
-            .map(|m| m.config);
+            .map(|m| m.config)
+            .filter(|cfg| cfg.kind != alloygbm_core::NeutralizationKind::ExposurePenalty);
         let curr_effective = parsed_neutralization_config.filter(|cfg| {
             cfg.kind != alloygbm_core::NeutralizationKind::None
+                && cfg.kind != alloygbm_core::NeutralizationKind::ExposurePenalty
                 && !(cfg.kind == alloygbm_core::NeutralizationKind::SplitPenalty
                     && cfg.split_penalty == 0.0)
         });
@@ -529,7 +740,7 @@ pub(crate) fn train_joint_multi_label_ranker(
         None
     };
 
-    let summary = alloygbm_engine::joint::fit_joint_multi_output_with_warm_start(
+    let summary = alloygbm_engine::joint::fit_joint_multi_output_with_context(
         &params,
         feature_count,
         &prepared.binned_matrix,
@@ -540,6 +751,8 @@ pub(crate) fn train_joint_multi_label_ranker(
         &cat_features,
         warm_start,
         parsed_factor_exposures.as_ref(),
+        Some(&x_values),
+        time_index.as_deref(),
     )
     .map_err(PyValueError::new_err)?;
 
@@ -553,5 +766,6 @@ pub(crate) fn train_joint_multi_label_ranker(
         summary.baselines,
         feature_count,
         summary.rounds_completed,
+        prepared.metadata.into(),
     ))
 }

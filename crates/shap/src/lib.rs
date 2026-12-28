@@ -5,11 +5,11 @@ mod brute_force;
 mod error;
 mod importance;
 mod linear_leaf;
+mod quadrature;
 mod tree_shap;
 mod types;
 
-use binning::MAX_EXACT_SPLIT_FEATURES;
-use brute_force::{explain_rows_brute_force, validate_rows};
+use brute_force::validate_rows;
 use linear_leaf::scale_model_by_tree_weight;
 use tree_shap::{explain_interactions_from_model, explain_rows_tree_shap};
 use types::load_artifact_context;
@@ -63,9 +63,11 @@ pub fn explain_rows_from_artifact_bytes_with_binning(
 
 /// Compute pairwise SHAP interaction values for the given rows.
 ///
-/// Implements Lundberg et al. (2020) Algorithm 2, "Polynomial-time consistent
-/// individualized feature attributions" — extended to pairwise interactions.
-/// Cost: `O(T · L · D² · M)` where `M` is the feature count.
+/// Uses stack-allocated Gauss-Legendre Quadrature TreeSHAP (exact to machine
+/// precision for paths with `<= 64` distinct features), with automatic fallback
+/// to Lundberg et al. (2020) Algorithm 2 for trees with `max_depth > 64`.
+/// Cost: `O(T · L · D · N_q)` where `N_q ∈ {4, 8, 16, 32}` is chosen from each
+/// tree's `max_depth` (no `O(M)` conditioning pass over features).
 ///
 /// For piecewise-linear leaves (`leaf_model="linear"`), the row-dependent linear
 /// deviation is distributed strictly to the diagonal of the interaction matrix
@@ -149,7 +151,8 @@ pub fn explain_rows_from_artifact_bytes_with_binning_per_output(
 /// docs for the output-index mapping across multiclass and multi-output
 /// artifact types.
 ///
-/// Cost: `O(K · T · L · D² · M)` where `K` is the number of outputs.
+/// Cost: `O(K · T · L · D · N_q)` where `K` is the number of outputs and
+/// `N_q ∈ {4, 8, 16, 32}` is chosen from each tree's `max_depth`.
 pub fn explain_interactions_from_artifact_bytes_per_output(
     artifact_bytes: &[u8],
     rows: &[Vec<f32>],
@@ -229,25 +232,12 @@ pub(crate) fn explain_rows_from_model(
         return explain_rows_from_model(model, &quantized, Some(&BinningContext::PreBinned));
     }
 
-    // Count distinct split features to choose algorithm.
-    let distinct_split_feature_count = {
-        let mut features: Vec<usize> = model
-            .stumps
-            .iter()
-            .map(|s| s.split.feature_index as usize)
-            .collect();
-        features.sort_unstable();
-        features.dedup();
-        features.len()
-    };
-
-    if distinct_split_feature_count > MAX_EXACT_SPLIT_FEATURES {
-        // Too many features for brute-force O(2^N); use TreeSHAP O(TLD^2).
-        return explain_rows_tree_shap(model, rows, binning);
-    }
-
-    // Brute-force exact Shapley values for models with few split features.
-    explain_rows_brute_force(model, rows, binning)
+    // Gauss-Legendre Quadrature TreeSHAP is exact to machine precision for
+    // tree models (paths with <= 64 distinct features) in O(T·L·D·N_q), with
+    // automatic fallback to Lundberg et al. (2020) recursive TreeSHAP for
+    // trees with max_depth > 64. The legacy recursive implementation and
+    // brute-force O(2^N) path are retained as parity oracles for cargo tests.
+    explain_rows_tree_shap(model, rows, binning)
 }
 
 #[cfg(test)]

@@ -19,8 +19,21 @@ next release" list. They do not add net-new user-facing features.
 Minor releases (`0.7.x → 0.8.0`) add net-new features, change defaults, or
 adjust the public API in a backward-compatible way.
 
-Major releases (`0.x → 1.0`) are reserved for compatibility breaks. AlloyGBM
-has not done one yet — when it happens, this guide will get a new section.
+Major releases (`1.0 → 2.0`) are reserved for compatibility breaks: any change
+to the public Python API, the artifact format's readability guarantee, or the
+determinism contract described under "Stability guarantees" below. `1.0.0`
+was prepared as the first (with four deliberate default changes) but never
+published, so `1.1.0` is the first stable release.
+
+For a major release, additionally:
+
+- [ ] Every breaking change gets its own `CHANGELOG.md` bullet under
+      `### Changed (breaking)`, stating the old value, the new value, the
+      measured justification, and the one-line revert.
+- [ ] `README.md` "Stability" section and the `CHANGELOG.md`
+      "Stability guarantees" block agree on exactly what is covered.
+- [ ] Confirm the artifact-compatibility claim by loading an artifact written
+      by the previous release and checking predictions still match.
 
 Write the release type into the PR description. The type determines the
 CHANGELOG style (new section vs. addendum), the announcement copy, and how
@@ -38,30 +51,36 @@ it as the repo grows.
 
 - [ ] `Cargo.toml` — workspace `version = "X.Y.Z"`
 - [ ] `pyproject.toml` — `version = "X.Y.Z"`
-- [ ] `docs/site/source/conf.py` — `version = "X.Y.Z"` (Sphinx site footer)
+- [ ] `bindings/python/alloygbm/__init__.py` — `__version__ = "X.Y.Z"`
+- [ ] `bindings/python/tests/test_module_identity.py` — the `__version__`
+      assertion (it pins the value above, so it fails the suite if missed)
 
-These three must match exactly. If they drift, the publish workflow may upload
+The Sphinx site (`docs/conf.py`) reads its version from `pyproject.toml`, so
+it needs no bump.
+
+These must all match exactly. If they drift, the publish workflow may upload
 a wheel whose internal metadata claims the wrong version.
 
 ### Required content updates (release-blocking)
 
-- [ ] `CHANGELOG.md` — prepend a new `## X.Y.Z` section above the previous
-      release. Keep the previous release's section intact.
-- [ ] `docs/site/source/release.rst` — prepend a new `What's new in X.Y.Z`
-      section above the previous release. Keep the previous section intact.
+- [ ] `CHANGELOG.md` — turn the `## Unreleased` section into `## X.Y.Z (date)`
+      and start a new empty `## Unreleased` above it. The site renders the
+      changelog directly, so there is no separate release-notes page.
+- [ ] Release-status notes — `README.md`, `docs/index.md`,
+      `docs/user/installation.md` and `docs/limitations.md` say which version
+      is on PyPI and that `main` is unreleased. Update them once the release
+      is published.
 - [ ] `docs/roadmap/current.md` — prepend a new `## What Shipped In X.Y.Z`
       section and update the top-of-file release-direction paragraph.
-- [ ] `docs/limitations.md` — update "Last updated for vX.Y.Z" line; move any
-      newly-resolved limitations from "Remaining Limitations" to "Resolved
-      (Previously Limitations)"; add any new known limitations (the ones
-      queued for the next release) under "Remaining Limitations".
+- [ ] `docs/limitations.md` — remove limitations the release fixes (the
+      changelog records them) and add new known ones.
 
 ### Version-conditional updates (only if the restriction still applies)
 
 Search the repo for the previous version string and review every hit:
 
 ```bash
-git grep -n '0\.7\.0\|v0\.7\.0' \
+git grep -n '1\.0\.0\|v1\.0\.0' \
   -- 'docs/**' 'README.md' 'CLAUDE.md' '*.toml' '*.py' '*.rs'
 ```
 
@@ -78,8 +97,7 @@ Common places these references live:
 - Python error messages in `bindings/python/alloygbm/regressor.py`,
   `classifier.py`, `ranker.py`, `multi_label_ranker.py`
 - `docs/user/*.md` parameter docs and limitation notes
-- `docs/site/source/*.rst` (mirrors of `docs/user/*.md`)
-- README "Current Limitations" section
+- `docs/limitations.md`
 - Wheel target list in `README.md` and `docs/user/installation.md`
 
 ### Documentation updates (release-blocking when shipped features change)
@@ -88,28 +106,23 @@ When a release ships net-new user-facing surface (new estimator, new
 parameter, new behavior), every one of these has to be updated in lockstep.
 Skipping any one of them is what made v0.7.1 docs drift.
 
-- [ ] `README.md`
-  - "When To Use AlloyGBM" bullet list (add new capability if it widens fit)
-  - Quick Examples section (add a snippet for any new top-level API)
-  - "Feature Summary" → Estimators / Training Features / Inference and
-    Explanations / Validation Helpers / Metrics
-  - "Current Limitations" (add new, remove resolved)
-- [ ] `docs/user/quickstart.md` — add a section for any new top-level API
-- [ ] `docs/user/gbmregressor.md` — parameters table, post-fit attributes,
-      compatibility tables, limitations subsections
-- [ ] `docs/user/gbmclassifier.md` — inherited-parameters list, post-fit attrs
-- [ ] `docs/user/gbmranker.md` — inherited-parameters list, "Current Scope",
-      cross-references to multi-output ranker if applicable
-- [ ] `docs/user/explanations.md` — SHAP / feature importance compatibility
-- [ ] `docs/user/morphboost.md` — when MorphBoost composability changes
-- [ ] `docs/user/validation.md` — when validation helpers change
-- [ ] `docs/user/benchmarks.md` — when benchmark arms or stories change
-- [ ] `docs/site/source/index.rst` — the top-of-page release note paragraph
-- [ ] `docs/site/source/estimator.rst` — parallel to `gbmregressor.md`
-- [ ] `docs/site/source/classifier.rst` — parallel to `gbmclassifier.md`
-- [ ] `docs/site/source/ranker.rst` — parallel to `gbmranker.md`
-- [ ] `docs/site/source/quickstart.rst` — parallel to `quickstart.md`
-- [ ] `docs/site/source/explanations.rst` — parallel to `explanations.md`
+- [ ] `README.md` — only the highlights list and the release-status note;
+      details belong in the user guide.
+- [ ] `docs/user/parameters.md` — every new or changed constructor parameter
+      (default, allowed values, one-line meaning).
+- [ ] The topic page for the feature: `defaults.md` (anything automatic),
+      `data.md` (inputs, binning, categoricals), `special-modes.md` (training
+      modes), `persistence.md`, `explanations.md`, `validation.md`,
+      `tuning.md`, `morphboost.md`, or the estimator pages
+      (`gbmregressor.md`, `gbmclassifier.md`, `gbmranker.md`). Keep one page
+      per topic and link to it instead of repeating it.
+- [ ] `docs/user/quickstart.md` — only for a new top-level workflow; keep
+      every example runnable.
+- [ ] `docs/user/benchmarks.md` — when benchmark arms or results change; date
+      the results.
+- [ ] `docs/api.rst` — when a public class, function or module is added.
+- [ ] Build the site with warnings as errors:
+      `sphinx-build -W -b html docs docs/_build/html`.
 - [ ] `benchmarks/README.md` — default model arm list, scenario table
 
 ### Bookkeeping (release-blocking)
@@ -137,15 +150,16 @@ git grep -nE \
   -- 'docs/**' README.md CLAUDE.md benchmarks/README.md
 
 # Old version references that should have been bumped or removed.
-git grep -nE 'v?0\.7\.0' \
+git grep -nE 'v?1\.0\.0' \
   -- 'docs/**' README.md CLAUDE.md '*.toml' '*.py' '*.rs' \
-  | grep -v 'archive\|CHANGELOG\|release\.rst\|roadmap/current\.md'
+  | grep -v 'archive\|CHANGELOG\|roadmap/current\.md\|docs/reviews/\|docs/benchmarks/'
 ```
 
 Both queries should return zero non-historical hits. Historical hits in
-`CHANGELOG.md`, `docs/site/source/release.rst`, `docs/roadmap/current.md`,
-and anything under `docs/archive/` are expected — those are intentionally
-preserved release history.
+`CHANGELOG.md`, `docs/roadmap/current.md`,
+and anything under `docs/archive/`, `docs/reviews/`, or `docs/benchmarks/` are
+expected — those are intentionally preserved release history and point-in-time
+evidence reports.
 
 ---
 
@@ -174,6 +188,22 @@ Run the full verification suite from a clean tree. Do not skip any of these.
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(20,3)).astype(np.float32); y=(X[:,0]*X[:,1]).astype(np.float32); m=GBMRegressor(n_estimators=5); m.fit(X,y); print(np.asarray(m.shap_interaction_values(X[:3])).shape)"
 # v0.12.5 PL-leaf SHAP interactions
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(11); X=rng.normal(size=(40,3)).astype(np.float32); y=(X[:,0]+0.5*X[:,1]).astype(np.float32); m=GBMRegressor(n_estimators=5, leaf_model='linear', deterministic=True, seed=11); m.fit(X,y); print(np.asarray(m.shap_interaction_values(X[:3])).shape)"
+# v1.0.0 version surface
+.venv/bin/python -c "import alloygbm; print(alloygbm.__version__)"
+# Current defaults (n_estimators="auto", dart_skip_drop=0.5, lambdarank_truncation_level=30)
+.venv/bin/python -c "from alloygbm import GBMRegressor, GBMRanker; assert GBMRegressor().n_estimators == 'auto'; assert GBMRegressor().dart_skip_drop == 0.5; assert GBMRanker().lambdarank_truncation_level == 30; print('defaults ok')"
+# v1.1.0 predict_from_artifact on raw values matches predict
+.venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,4)); y=X[:,0]; m=GBMRegressor(n_estimators=10).fit(X,y); assert np.allclose(GBMRegressor.predict_from_artifact(m.artifact_bytes, X[:20]), m.predict(X[:20])); print('predict_from_artifact ok')"
+# v1.0.0 thread control and per-node colsample
+.venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,6)).astype(np.float32); y=X[:,0].astype(np.float32); a=GBMRegressor(n_estimators=10, seed=1, n_jobs=1).fit(X,y).artifact_bytes; b=GBMRegressor(n_estimators=10, seed=1, n_jobs=4).fit(X,y).artifact_bytes; assert a == b, 'n_jobs must not change results'; print('determinism across n_jobs ok')"
+.venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,8)).astype(np.float32); y=X[:,0].astype(np.float32); m=GBMRegressor(n_estimators=10, colsample_bynode=0.5).fit(X,y); print('colsample_bynode:', m.predict(X[:2]))"
+```
+
+Also run both quality gates before tagging:
+
+```bash
+.venv/bin/python benchmarks/mode_quality_gate.py --quick --gate
+.venv/bin/python benchmarks/perf_regression_benchmark.py --quick --gate
 ```
 
 If you added new top-level API in this release, add a one-liner for it here
@@ -214,13 +244,16 @@ Order matters. Each step depends on the previous one being clean.
    ```bash
    git fetch origin main && git checkout main && git pull --ff-only
    ```
-3. **Create the annotated tag** (annotated, not lightweight — the release
-   workflow keys off tag metadata):
+3. **Create the annotated tag** (annotated, not lightweight, so the tag
+   records who cut the release and when). Pushing the tag publishes nothing
+   by itself:
    ```bash
    git tag -a vX.Y.Z -m "vX.Y.Z"
    git push origin vX.Y.Z
    ```
-4. **Create the GitHub release.** Use the same content as the
+4. **Create the GitHub release.** Publishing the release is what starts
+   `publish.yml` (see section 6). If you skip step 3, `gh release create`
+   with `--target <merge commit>` creates the tag for you. Use the same content as the
    `CHANGELOG.md` section. Keep it concise — the changelog is the source of
    truth; the release notes link to it. Example:
    ```bash
@@ -241,9 +274,16 @@ Order matters. Each step depends on the previous one being clean.
 
 ## 6. Publish
 
-The `publish.yml` workflow fires on tag push and builds + uploads wheels.
+The `publish.yml` workflow starts when the GitHub release is **published**
+(`on: release: types: [published]`), not when the tag is pushed; a draft
+release doesn't start it either. It builds the wheels and sdist, smoke-tests
+the wheels, then uploads to PyPI through trusted publishing.
 
-- [ ] Confirm `publish.yml` ran on the tag and finished green. If it fails,
+- [ ] Approve the upload. The final "Publish to PyPI" job runs in the `pypi`
+      environment, which requires a reviewer's approval: open the workflow run
+      in the Actions tab, choose **Review deployments**, tick `pypi`, then
+      **Approve and deploy**. Until then the run shows as waiting.
+- [ ] Confirm `publish.yml` ran for the release and finished green. If it fails,
       fix forward in a new patch release — never delete a published tag.
 - [ ] Confirm the new version appears on PyPI:
       `pip index versions alloygbm` should list `X.Y.Z`.
@@ -290,27 +330,65 @@ deployment matrix users actually have.
 Public-facing benchmark claims live in `README.md` and `docs/user/benchmarks.md`.
 They must stay honest about both strengths and weak spots — never claim
 parity or dominance unless the comparative results actually support it. The
-current public claim (as of v0.7.1):
+current public claim (measured for v1.0.0; full tables in
+`docs/benchmarks/v1.0.0_comparison.md`):
 
-- **Regression:** strongest on `panel_time_series`; strong on
-  `dow_jones_financial`; competitive on `dense_numeric`; trails on
-  `california_housing` and `bike_sharing`.
-- **Classification:** competitive with established libraries on standard
-  datasets (`breast_cancer`, `synthetic_classification`).
-- **Ranking:** competes via native LambdaMART on synthetic ranking scenarios.
+- **Accuracy:** wins 5 of 15 curated scenarios, top-two on 11. Strongest on
+  `histogram_stress`; leads `bike_sharing`, `dow_jones_financial`, and both
+  ranking scenarios; trails on `panel_time_series`, `california_housing`,
+  `breast_cancer`, `adult_income`. Effectively tied with all peers at
+  200k-1M rows.
+- **Fit speed:** the weak axis, and stated as such. LightGBM/XGBoost are
+  ~3-4x faster per core on the curated suite (fixed per-round overhead
+  dominates at those sizes), narrowing to ~1.3x at 200k rows and 1.5-1.8x at
+  1M. Parallel scaling reaches 1.6-1.8x on 10 cores against LightGBM's
+  2.5-2.8x and CatBoost's 4.0-4.2x.
+- **Prediction speed:** competitive; markedly faster than LightGBM
+  single-threaded.
+
+**Fairness is part of the claim.** A benchmark number is only publishable
+alongside an equal thread budget for every library, matched hyperparameters
+(including `subsample_freq=1` and `num_leaves=2**max_depth` for LightGBM,
+without which its bagging is silently disabled and its trees are capped at
+half the peers' capacity), and a recorded environment. The harness enforces
+and records all of this; see `params.fairness` in the JSON output. Do not
+publish a comparison produced without it -- the pre-1.0 harness pinned peers
+to one thread while AlloyGBM used every core, and every speed claim from that
+era was inflated.
 
 Do not broaden these claims unless a new benchmark run materially changes
 the picture. If the picture changes, update both the README and the
 benchmark guide in the same PR.
 
-### Pre-1.0 stability policy
+### Stability guarantees (from v1.0.0)
 
-AlloyGBM is pre-1.0. Backward-incompatible API changes are allowed in minor
-releases but should be called out in `CHANGELOG.md` under a `### Breaking
-Changes` heading. Artifacts written by an older minor are best-effort
-readable by a newer minor — we make a serious effort to back-compat artifact
-sections (e.g. `FeatureBaseline` added in v0.7.1 reads as zero means on
-older artifacts) but do not guarantee it.
+AlloyGBM follows semantic versioning from `1.0.0`. Covered:
+
+- **The public Python API** — `GBMRegressor`, `GBMClassifier`, `GBMRanker`,
+  `MultiLabelGBMRanker`, `alloygbm.evaluation`, `alloygbm.validation`,
+  including constructor parameters, fitted attributes, and method signatures.
+  Breaking changes require a major version.
+- **The binary artifact format** — a `1.x` artifact stays readable by any later
+  `1.x` release. Adding a new optional section is a minor-version change;
+  removing one or changing an existing section's meaning is major.
+- **Determinism** — a fixed `seed` with `deterministic=True` produces
+  byte-identical artifacts across repeated fits and across `n_jobs` thread
+  counts.
+
+Explicitly not covered, and therefore changeable in a minor release:
+
+- The Rust crates. They are internal implementation detail and are not
+  published to crates.io.
+- Exact floating-point model values across releases. Algorithmic fixes and
+  optimizations may shift predictions; quality is guarded by the benchmark
+  gates (`benchmarks/mode_quality_gate.py`,
+  `benchmarks/perf_regression_benchmark.py`) rather than by bit-exact
+  reproduction across versions.
+- Parameters documented as experimental.
+
+A parameter that cannot be honoured on some path must **raise**, never be
+silently ignored — see the `colsample_bynode` multiclass rejection and the
+`feature_bundling` inert-bundling warning for the two precedents.
 
 ---
 

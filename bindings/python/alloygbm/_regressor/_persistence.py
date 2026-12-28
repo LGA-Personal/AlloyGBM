@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import math
+
 from . import _base
 from ._base import _max_data_bin_for_max_bins
+from ._validation import _resolved_training_policy_from_metadata
 
 
 class _PersistenceMixin:
@@ -26,18 +29,35 @@ class _PersistenceMixin:
         self._continuous_feature_sorted_values = None
         self._continuous_feature_quantile_cuts = None
         self._continuous_feature_linear_rank_flags = None
-        self.feature_names_in_ = None
-        self.best_iteration_ = None
-        self.best_score_ = None
-        self.n_estimators_ = None
-        self.rounds_completed_ = None
-        self.stop_reason_ = None
-        self.diagnostics_per_round_ = None
-        self.evals_result_ = None
-        self.fit_timing_ = None
+        self._native_cat_mappings_ = None
+        self._target_encoding_bins_ = None
+        self._ovr_target_encoding_ = None
+        for attribute in (
+            "n_features_in_",
+            "feature_names_in_",
+            "feature_quantile_cut_methods_",
+            "best_iteration_",
+            "best_score_",
+            "n_estimators_",
+            "rounds_completed_",
+            "stop_reason_",
+            "diagnostics_per_round_",
+            "resolved_training_policy_",
+            "factor_exposure_diagnostics_",
+            "feature_bundling_diagnostics_",
+            "evals_result_",
+            "fit_timing_",
+            "learning_rate_",
+            "auto_rounds_",
+            "classes_",
+            "n_classes_",
+        ):
+            if hasattr(self, attribute):
+                delattr(self, attribute)
         self._fit_neutralization = None
         self._fit_factor_neutralization_lambda = None
         self._fit_factor_penalty = None
+        self._fit_neutralization_per_era = None
 
     # ── Serialization / persistence ──────────────────────────────────────
 
@@ -62,6 +82,76 @@ class _PersistenceMixin:
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
+        if not hasattr(self, "n_jobs"):
+            self.n_jobs = None
+        if not hasattr(self, "random_strength"):
+            self.random_strength = None
+        if not hasattr(self, "multiclass_strategy"):
+            self.multiclass_strategy = "per_class_trees"
+        if not hasattr(self, "multiclass_hessian"):
+            self.multiclass_hessian = "diagonal"
+        if not hasattr(self, "glm_hessian"):
+            self.glm_hessian = "exact"
+        if not hasattr(self, "grn_strength"):
+            self.grn_strength = 0.0
+        if not hasattr(self, "grn_form"):
+            self.grn_form = "per_leaf"
+        if not hasattr(self, "quantized_grad"):
+            self.quantized_grad = False
+        if not hasattr(self, "quantized_grad_bits"):
+            self.quantized_grad_bits = 4
+        if not hasattr(self, "multiclass_sketch"):
+            self.multiclass_sketch = "none"
+        if not hasattr(self, "multiclass_sketch_dim"):
+            self.multiclass_sketch_dim = 5
+        if not hasattr(self, "era_split_mode"):
+            self.era_split_mode = "none"
+        if not hasattr(self, "era_split_buckets"):
+            self.era_split_buckets = 64
+        if not hasattr(self, "era_split_min_eras"):
+            self.era_split_min_eras = 2
+        if not hasattr(self, "era_split_beta"):
+            self.era_split_beta = 0.0
+        if not hasattr(self, "era_split_directional_power"):
+            self.era_split_directional_power = 1.0
+        if not hasattr(self, "categorical_encoding_folds"):
+            # Models saved before out-of-fold encoding refit as they trained.
+            self.categorical_encoding_folds = 0
+        if not hasattr(self, "_ovr_target_encoding_"):
+            self._ovr_target_encoding_ = None
+        if not hasattr(self, "neutralization_per_era"):
+            self.neutralization_per_era = False
+        if not hasattr(self, "_fit_neutralization_per_era"):
+            self._fit_neutralization_per_era = None
+        if not hasattr(self, "mvs_reg"):
+            self.mvs_reg = None
+        if not hasattr(self, "feature_bundling"):
+            self.feature_bundling = "off"
+        if not hasattr(self, "tail_bin_fraction"):
+            self.tail_bin_fraction = 0.0
+        if self._is_fitted and not hasattr(self, "feature_bundling_diagnostics_"):
+            self.feature_bundling_diagnostics_ = {
+                "active": False,
+                "original_feature_count": 0,
+                "effective_feature_count": 0,
+                "bundle_count": 0,
+                "bundled_feature_count": 0,
+                "skipped_feature_count": 0,
+                "observed_conflict_count": 0,
+            }
+        if self._is_fitted and not hasattr(self, "resolved_training_policy_"):
+            self.resolved_training_policy_ = None
+        if self._is_fitted:
+            self.n_features_in_ = int(self._n_features_in)
+            names = getattr(self, "feature_names_in_", None)
+            if names is not None:
+                import numpy as np
+
+                self.feature_names_in_ = np.asarray(names, dtype=object)
+            elif hasattr(self, "feature_names_in_"):
+                del self.feature_names_in_
+        else:
+            self._reset_fitted_state()
         self._native_predictor_handle = None
         self._float_thresholds_converted = False
         self._predictor_needs_rebuild = True
@@ -73,8 +163,7 @@ class _PersistenceMixin:
         metadata, training history) followed by the raw binary artifact.  Use
         :meth:`load_model` to restore.
         """
-        if not self._is_fitted:
-            raise ValueError("Model must be fitted before saving")
+        self._require_fitted()
         import json
 
         saved_params = self.get_params()
@@ -89,29 +178,59 @@ class _PersistenceMixin:
             "continuous_feature_maxs": self._continuous_feature_maxs,
             "continuous_feature_sorted_values": self._continuous_feature_sorted_values,
             "continuous_feature_quantile_cuts": self._continuous_feature_quantile_cuts,
+            "feature_quantile_cut_methods": getattr(
+                self, "feature_quantile_cut_methods_", None
+            ),
+            "feature_bundling_diagnostics": getattr(
+                self, "feature_bundling_diagnostics_", None
+            ),
             "continuous_feature_linear_rank_flags": self._continuous_feature_linear_rank_flags,
             "best_iteration": self.best_iteration_,
             "best_score": self.best_score_,
             "n_estimators_actual": self.n_estimators_,
+            "learning_rate_actual": getattr(self, "learning_rate_", None),
+            "auto_rounds": getattr(self, "auto_rounds_", None),
             "evals_result": self.evals_result_,
-            "feature_names_in": self.feature_names_in_,
+            "feature_names_in": (
+                self.feature_names_in_.tolist()
+                if hasattr(self, "feature_names_in_")
+                else None
+            ),
+            "resolved_training_policy": _resolved_training_policy_from_metadata(
+                self.resolved_training_policy_
+            ),
             "fit_neutralization": self._fit_neutralization,
             "fit_factor_neutralization_lambda": self._fit_factor_neutralization_lambda,
             "fit_factor_penalty": self._fit_factor_penalty,
+            "fit_neutralization_per_era": getattr(
+                self, "_fit_neutralization_per_era", None
+            ),
             "native_cat_mappings": (
                 {str(k): v for k, v in self._native_cat_mappings_.items()}
                 if self._native_cat_mappings_
                 else None
             ),
+            "target_encoding_bins": (
+                {str(k): v for k, v in self._target_encoding_bins_.items()}
+                if getattr(self, "_target_encoding_bins_", None)
+                else None
+            ),
+            "ovr_target_encoding": getattr(self, "_ovr_target_encoding_", None),
         }
         # Classifier-specific metadata
         from alloygbm.classifier import GBMClassifier
         if isinstance(self, GBMClassifier):
-            metadata["classifier_classes"] = getattr(self, "classes_", None)
+            classes = getattr(self, "classes_", None)
+            metadata["classifier_classes"] = (
+                classes.tolist() if hasattr(classes, "tolist") else classes
+            )
             metadata["classifier_n_classes"] = getattr(self, "n_classes_", None)
             encoder = getattr(self, "_label_encoder", None)
             metadata["classifier_label_encoder"] = (
                 {str(k): v for k, v in encoder.items()} if encoder is not None else None
+            )
+            metadata["classifier_label_encoder_items"] = (
+                list(encoder.items()) if encoder is not None else None
             )
             metadata["classifier_num_classes_for_training"] = getattr(
                 self, "_num_classes_for_training", None
@@ -158,8 +277,12 @@ class _PersistenceMixin:
             # Fallback: accept all saved params.
             known = set(params.keys())
         model = cls(**{k: v for k, v in params.items() if k in known})
+        if "categorical_encoding_folds" not in params and "categorical_encoding_folds" in known:
+            # Saved before out-of-fold encoding: refit as the model trained.
+            model.categorical_encoding_folds = 0
         model._artifact_bytes = artifact_bytes
         model._n_features_in = metadata["n_features_in"]
+        model.n_features_in_ = int(model._n_features_in)
         model._uses_continuous_binning = metadata["uses_continuous_binning"]
         model._continuous_feature_mins = metadata.get("continuous_feature_mins")
         model._continuous_feature_maxs = metadata.get("continuous_feature_maxs")
@@ -169,14 +292,40 @@ class _PersistenceMixin:
         model._continuous_feature_quantile_cuts = metadata.get(
             "continuous_feature_quantile_cuts"
         )
+        model.feature_quantile_cut_methods_ = metadata.get(
+            "feature_quantile_cut_methods"
+        )
+        model.feature_bundling_diagnostics_ = metadata.get(
+            "feature_bundling_diagnostics",
+            {
+                "active": False,
+                "original_feature_count": model._n_features_in,
+                "effective_feature_count": model._n_features_in,
+                "bundle_count": 0,
+                "bundled_feature_count": 0,
+                "skipped_feature_count": 0,
+                "observed_conflict_count": 0,
+            },
+        )
         model._continuous_feature_linear_rank_flags = metadata.get(
             "continuous_feature_linear_rank_flags"
         )
         model.best_iteration_ = metadata.get("best_iteration")
         model.best_score_ = metadata.get("best_score")
         model.n_estimators_ = metadata.get("n_estimators_actual")
+        if metadata.get("learning_rate_actual") is not None:
+            model.learning_rate_ = metadata["learning_rate_actual"]
+        if metadata.get("auto_rounds") is not None:
+            model.auto_rounds_ = metadata["auto_rounds"]
         model.evals_result_ = metadata.get("evals_result")
-        model.feature_names_in_ = metadata.get("feature_names_in")
+        saved_feature_names = metadata.get("feature_names_in")
+        if saved_feature_names is not None:
+            import numpy as np
+
+            model.feature_names_in_ = np.asarray(saved_feature_names, dtype=object)
+        model.resolved_training_policy_ = _resolved_training_policy_from_metadata(
+            metadata.get("resolved_training_policy")
+        )
         saved_cat_mappings = metadata.get("native_cat_mappings")
         if saved_cat_mappings:
             model._native_cat_mappings_ = {
@@ -184,6 +333,13 @@ class _PersistenceMixin:
             }
         else:
             model._native_cat_mappings_ = None
+        saved_te_bins = metadata.get("target_encoding_bins")
+        model._target_encoding_bins_ = (
+            {int(k): v for k, v in saved_te_bins.items()} if saved_te_bins else None
+        )
+        model._ovr_target_encoding_ = metadata.get("ovr_target_encoding")
+        if model._ovr_target_encoding_:
+            model.n_features_in_ = int(model._ovr_target_encoding_["n_input_features"])
         model._fit_neutralization = metadata.get("fit_neutralization", model.neutralization)
         model._fit_factor_neutralization_lambda = metadata.get(
             "fit_factor_neutralization_lambda",
@@ -193,12 +349,17 @@ class _PersistenceMixin:
             "fit_factor_penalty",
             model.factor_penalty,
         )
+        model._fit_neutralization_per_era = metadata.get(
+            "fit_neutralization_per_era",
+            model.neutralization_per_era,
+        )
         model._is_fitted = True
         model._native_predictor_handle = None
         model._float_thresholds_converted = False
         # Eagerly reconstruct the native predictor so predict() uses the fast path.
         model._native_predictor_handle = cls._build_native_predictor_handle(
-            artifact_bytes
+            artifact_bytes,
+            required=True,
         )
         model._convert_predictor_thresholds_to_float()
 
@@ -206,15 +367,25 @@ class _PersistenceMixin:
         from alloygbm.classifier import GBMClassifier
 
         if isinstance(model, GBMClassifier):
+            import numpy as np
+
             saved_classes = metadata.get("classifier_classes")
             if saved_classes is not None:
-                model.classes_ = saved_classes
+                model.classes_ = np.asarray(saved_classes)
                 model.n_classes_ = metadata.get("classifier_n_classes", len(saved_classes))
             else:
-                model.classes_ = [0, 1]
+                model.classes_ = np.asarray([0, 1])
                 model.n_classes_ = 2
+            saved_encoder_items = metadata.get("classifier_label_encoder_items")
             saved_encoder = metadata.get("classifier_label_encoder")
-            if saved_encoder is not None:
+            if saved_encoder_items is not None:
+                model._label_encoder = {
+                    key: int(value) for key, value in saved_encoder_items
+                }
+                model._label_decoder = {
+                    value: key for key, value in model._label_encoder.items()
+                }
+            elif saved_encoder is not None:
                 model._label_encoder = {int(k): v for k, v in saved_encoder.items()}
                 model._label_decoder = {v: int(k) for k, v in saved_encoder.items()}
             else:
@@ -229,13 +400,13 @@ class _PersistenceMixin:
     def save_artifact(self, path: str) -> None:
         """Save only the raw model artifact bytes to a file.
 
-        The resulting file can be loaded with :meth:`predict_from_artifact` for
-        lightweight deployment scenarios where retraining is not needed.
+        The file holds the same bytes as :attr:`artifact_bytes`, so it can be
+        read back and passed to :meth:`predict_from_artifact` for lightweight
+        serving where retraining is not needed.
         """
-        if not self._is_fitted:
-            raise ValueError("Model must be fitted before saving artifact")
+        payload = self.artifact_bytes
         with open(path, "wb") as f:
-            f.write(self._artifact_bytes)
+            f.write(payload)
 
     @property
     def artifact_bytes(self) -> bytes:
@@ -243,27 +414,118 @@ class _PersistenceMixin:
 
         Can be stored externally (database, object store) and used with
         :meth:`predict_from_artifact` for serving without the full model.
+        From 1.1.0 the bytes include a ``FeatureBinning`` section recording
+        how raw feature values map to the trees' bins, so
+        :meth:`predict_from_artifact` gives the same predictions as
+        :meth:`predict` on raw input.
         """
-        if not self._is_fitted:
-            raise ValueError("Model must be fitted to access artifact bytes")
-        return self._artifact_bytes
+        self._require_fitted()
+        try:
+            attach = _base._load_native_artifact_with_feature_binning()
+        except RuntimeError:
+            return self._artifact_bytes
+        strategy, kwargs = self._feature_binning_export_spec()
+        return bytes(attach(bytes(self._artifact_bytes), strategy, **kwargs))
+
+    def _categorical_feature_columns(self) -> list[int]:
+        """Columns whose encoding lives in Python estimator state."""
+        columns: set[int] = set()
+        for mapping in (
+            getattr(self, "_target_encoding_bins_", None),
+            getattr(self, "_native_cat_mappings_", None),
+        ):
+            if mapping:
+                columns.update(int(index) for index in mapping)
+        indices = getattr(self, "categorical_feature_indices", None)
+        if indices:
+            columns.update(int(index) for index in indices)
+        index = getattr(self, "categorical_feature_index", None)
+        if index is not None:
+            columns.add(int(index))
+        return sorted(columns)
+
+    def _feature_binning_export_spec(self) -> tuple[str, dict]:
+        """Describe how raw feature values map to bins, for the artifact."""
+        categorical = self._categorical_feature_columns()
+        kwargs: dict = {"categorical_features": categorical}
+        if getattr(self, "_ovr_target_encoding_", None):
+            kwargs["unsupported_reason"] = (
+                "multiclass one-vs-rest target encoding adds columns at prediction time"
+            )
+            return "unsupported", kwargs
+        if getattr(self, "_is_multiclass", False):
+            kwargs["unsupported_reason"] = "multiclass models predict one score per class"
+            return "unsupported", kwargs
+        if not self._uses_continuous_binning:
+            return "prebinned", kwargs
+        strategy = self.continuous_binning_strategy
+        if strategy == "quantile":
+            cuts = self._continuous_feature_quantile_cuts
+            if cuts is None:
+                kwargs["unsupported_reason"] = "quantile cuts are missing"
+                return "unsupported", kwargs
+            # Cuts come from observed values, so they are finite; filter any
+            # stray infinity anyway, since the stored record must be JSON.
+            kwargs["cuts"] = [
+                [float(v) for v in feature_cuts if math.isfinite(float(v))]
+                for feature_cuts in cuts
+            ]
+            return "quantile", kwargs
+        if strategy == "linear":
+            rank_flags = self._continuous_feature_linear_rank_flags
+            if rank_flags is not None and any(rank_flags):
+                kwargs["unsupported_reason"] = (
+                    "linear binning with rank-binned features needs the training values"
+                )
+                return "unsupported", kwargs
+            mins, maxs = self._require_continuous_feature_bounds()
+            # An all-missing column has bounds (inf, -inf). No tree splits on
+            # its values, so any finite stand-in works; use (0, 0), which the
+            # stored record (JSON) can hold.
+            finite_mins: list[float] = []
+            finite_maxs: list[float] = []
+            for low, high in zip(mins, maxs):
+                low, high = float(low), float(high)
+                if not (math.isfinite(low) and math.isfinite(high)) or low > high:
+                    low, high = 0.0, 0.0
+                finite_mins.append(low)
+                finite_maxs.append(high)
+            kwargs["mins"] = finite_mins
+            kwargs["maxs"] = finite_maxs
+            kwargs["max_data_bin"] = int(
+                _max_data_bin_for_max_bins(self.continuous_binning_max_bins)
+            )
+            return "linear", kwargs
+        kwargs["unsupported_reason"] = (
+            f"continuous_binning_strategy={strategy!r} needs the training values"
+        )
+        return "unsupported", kwargs
 
     @staticmethod
-    def _build_native_predictor_handle(artifact_bytes: bytes) -> object | None:
+    def _build_native_predictor_handle(
+        artifact_bytes: bytes,
+        *,
+        required: bool = False,
+    ) -> object | None:
         try:
             native_predictor_handle_class = _base._load_native_predictor_handle_class()
         except RuntimeError:
             return None
         try:
             return native_predictor_handle_class(artifact_bytes, strict=True)
-        except Exception:
-            pass
-        # Fallback: non-strict loading (required for multi-class models which
-        # use MultiClassTrees section instead of the dual Trees+PredictorLayout
-        # format that strict mode requires).
+        except Exception as strict_error:
+            # Compatibility mode accepts legacy Trees-only and multiclass
+            # artifacts that do not satisfy the single-output strict contract.
+            strict_error_message = str(strict_error)
         try:
             return native_predictor_handle_class(artifact_bytes, strict=False)
-        except Exception:
+        except Exception as compatibility_error:
+            if required:
+                raise RuntimeError(
+                    "native predictor rejected the model artifact in both strict "
+                    f"and compatibility modes (strict: {strict_error_message}; "
+                    f"compatibility: {compatibility_error})"
+                ) from compatibility_error
             return None
 
     def _convert_predictor_thresholds_to_float(self) -> None:
