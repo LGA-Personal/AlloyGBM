@@ -35,7 +35,7 @@ optuna>=4.0
 # Benchmarks (cross-library comparison)
 lightgbm>=4.0
 xgboost>=2.0
-catboost>=1.2
+catboost>=1.2.10
 
 # Docs
 sphinx>=7.0
