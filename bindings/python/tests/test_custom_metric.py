@@ -129,8 +129,10 @@ class TestRegressorCustomMetric(unittest.TestCase):
         self.assertEqual(model.stop_reason_, "CustomMetricPlateau")
         self.assertEqual(model.rounds_completed_, 5)
         self.assertEqual(model.best_iteration_, 4)  # zero-based, like XGBoost
-        mse = model.evals_result_["validation"]["mse"]
-        self.assertAlmostEqual(model.best_score_, mse[4], places=5)
+        # best_score_ is the custom metric's value at that round.
+        self.assertAlmostEqual(model.best_score_, 0.0, places=6)
+        peak = model.evals_result_["validation"]["peak"]
+        self.assertAlmostEqual(model.best_score_, peak[4], places=6)
 
     def test_custom_metric_higher_is_better(self):
         """Metric with higher_is_better=True (e.g. R²)."""

@@ -1,11 +1,27 @@
 # Changelog
 
-## 1.1.0 (unreleased)
+## Unreleased
 
-Nothing below has been tagged or published yet. The latest release on PyPI is
-**0.12.10** (2026-07-02). A 1.0.0 release was prepared but never published,
-so 1.1.0 is planned as the first release after 0.12.10 and the first stable
-one. This section covers everything merged to `main` since 0.12.10: the
+### Added
+
+- `benchmarks/numerai_scale.py`: an at-scale Numerai benchmark that trains,
+  early-stops and tests on separate chronological era chunks with deep,
+  heavily regularized trees for every library. Results are in
+  `docs/benchmarks/numerai_scale_v1.md`.
+
+### Fixed
+
+- **`best_iteration_` and `best_score_` follow a custom `eval_metric`.** When
+  an `eval_metric` callable drove early stopping, the model was cut back to the
+  metric's best round, but `best_iteration_` and `best_score_` still described
+  the round where the built-in validation loss was lowest, which could lie past
+  the trees the model kept. `best_iteration_` is now the metric's best round
+  and `best_score_` the metric's value there, as with XGBoost and LightGBM.
+
+## 1.1.0 (2026-12-28)
+
+1.1.0 is the first release after 0.12.10 and the first stable one; a 1.0.0
+release was prepared but never published. This section covers everything merged to `main` since 0.12.10: the
 1.1.0 bug fixes, an upgrade summary, July 2026 changes that were missing from
 earlier notes, the changes made after the 1.0.0 readiness review, and the
 readiness review itself (originally dated 2026-09-05).
@@ -480,11 +496,6 @@ These were merged after 0.12.10 and before the readiness review.
   5-class task with a 40-level category, test log loss fell from 1.575 to
   0.947.
 
-- **`best_iteration_` follows a custom `eval_metric`.** When an `eval_metric`
-  callable drove early stopping, the model was truncated at the metric's best
-  round but `best_iteration_` and `best_score_` still reported where the
-  built-in validation loss bottomed out, which could lie past the kept trees.
-  Both now describe the custom metric's best round.
 - **Quantile leaf refinement now counts NaN and categorical rows in the
   right leaf.** The pass that resets quantile leaves to the empirical
   quantile of their residuals sent every row left when its bin was at or
