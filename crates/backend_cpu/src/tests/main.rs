@@ -2022,6 +2022,68 @@ fn owned_partition_matches_parallel_chunk_statistic_order() {
 }
 
 #[test]
+fn parallel_partition_keeps_row_order_and_statistics_on_irregular_nodes() {
+    // An odd row count (a partial last chunk), a node that skips rows, a
+    // missing bin and an irregular left/right pattern: the chunked parallel
+    // partition must still list exactly the rows a serial stable partition
+    // would, with statistics folded in the fixed chunk order.
+    const ROWS: usize = 3 * 41_153;
+
+    let backend = CpuBackend;
+    let bins = (0..ROWS)
+        .map(|row| match (row * 7919) % 13 {
+            0 => alloygbm_core::MISSING_BIN_U8,
+            value => value as u8,
+        })
+        .collect();
+    let matrix = BinnedMatrix::new(ROWS, 1, 12, bins).expect("valid matrix");
+    let gradients = (0..ROWS)
+        .map(|row| {
+            let grad = ((row * 31) % 97) as f32 - 48.5;
+            GradientPair::new(
+                grad * 1.0e3_f32.powi((row % 3) as i32),
+                0.5 + (row % 5) as f32,
+            )
+            .expect("gradient")
+        })
+        .collect::<Vec<_>>();
+    let rows: Vec<u32> = (0..ROWS as u32).filter(|row| row % 4 != 1).collect();
+    let node = NodeSlice::new(0, rows).expect("node");
+
+    for default_left in [false, true] {
+        let split = split_candidate(0, 6, default_left, false, None);
+        let expected = legacy_parallel_partition_with_stats(&matrix, &gradients, &node, &split);
+        assert!(!expected.0.left_row_indices.is_empty());
+        assert!(!expected.0.right_row_indices.is_empty());
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("test pool");
+            let (borrowed, owned) = pool.install(|| {
+                (
+                    backend
+                        .apply_split_with_stats(&matrix, &gradients, &node, &split)
+                        .expect("borrowed partition"),
+                    backend
+                        .apply_split_owned_with_stats(&matrix, &gradients, node.clone(), &split)
+                        .expect("owned partition"),
+                )
+            });
+            assert_eq!(borrowed, expected, "borrowed, {threads} threads");
+            assert_eq!(owned, expected, "owned, {threads} threads");
+        }
+        // The owned path hands the parent's buffer on as the right child.
+        let parent = node.clone();
+        let parent_ptr = parent.row_indices.as_ptr();
+        let owned = backend
+            .apply_split_owned_with_stats(&matrix, &gradients, parent, &split)
+            .expect("owned partition");
+        assert_eq!(owned.0.right_row_indices.as_ptr(), parent_ptr);
+    }
+}
+
+#[test]
 fn reduce_sums_aggregates_requested_rows() {
     let backend = CpuBackend;
     let stats = backend
