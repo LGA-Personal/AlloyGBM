@@ -913,7 +913,7 @@ fn grow_level_wise(
     final_leaves: &mut Vec<(Vec<u32>, Vec<f64>)>,
 ) -> EngineResult<()> {
     let inputs = builder.inputs;
-    let max_depth = inputs.params.max_depth as usize;
+    let max_depth = inputs.params.tree_depth_limit();
     let min_split_gain = f64::from(inputs.controls.min_split_gain);
     let root_rows = inputs.root_rows.clone();
     let root_histogram = builder.build_histogram(&root_rows);
@@ -1002,7 +1002,7 @@ fn grow_leaf_wise(
     final_leaves: &mut Vec<(Vec<u32>, Vec<f64>)>,
 ) -> EngineResult<()> {
     let inputs = builder.inputs;
-    let max_depth = inputs.params.max_depth as usize;
+    let max_depth = inputs.params.tree_depth_limit();
     let max_leaves = inputs.controls.max_leaves.unwrap_or(usize::MAX);
     let min_split_gain = f64::from(inputs.controls.min_split_gain);
     let class_count = builder.class_count;

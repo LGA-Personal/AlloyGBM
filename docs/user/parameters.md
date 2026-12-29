@@ -38,7 +38,10 @@ otherwise, except where an entry says a non-default value raises.
 
 `max_depth: int | "auto" = "auto"`
 : Maximum depth. `"auto"` is 4 for regression-family objectives under the auto
-  policy and 6 otherwise ([details](defaults.md#tree-depth)).
+  policy and 6 otherwise ([details](defaults.md#tree-depth)). Trees never grow
+  past depth 16, the deepest the model format can store: a larger value, such
+  as `max_depth=64` for LightGBM-style unlimited leaf-wise growth, trains
+  exactly like `max_depth=16`.
 
 `tree_growth: str = "level"`
 : `"level"` grows every node at a depth before going deeper. `"leaf"` always

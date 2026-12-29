@@ -54,7 +54,7 @@ pub use binned::{
 };
 pub use config::{
     BoostingMode, DartNormalize, DartSampleType, Device, EraSplitConfig, EraSplitMode, GlmHessian,
-    GrnForm, LeafModelKind, LeafSolverKind, MAX_TREE_NODE_SLOTS, MulticlassHessian,
+    GrnForm, LeafModelKind, LeafSolverKind, MAX_TREE_DEPTH, MAX_TREE_NODE_SLOTS, MulticlassHessian,
     MulticlassSketch, MulticlassStrategy, TrainParams, TreeGrowth,
 };
 pub use dataset::{

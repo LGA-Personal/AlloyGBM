@@ -2494,3 +2494,17 @@ fn feature_binning_section_rejects_non_finite_values() {
     assert!(validate_feature_binning_payload(&payload).is_err());
     assert!(artifact_with_feature_binning_section(&bytes, &payload).is_err());
 }
+
+#[test]
+fn tree_depth_limit_caps_max_depth_at_the_node_id_capacity() {
+    // `config.rs` checks at compile time that the deepest split node fits
+    // and one level deeper would not.
+    assert_eq!(MAX_TREE_DEPTH, 16);
+    for (max_depth, expected) in [(1_u16, 1), (6, 6), (16, 16), (17, 16), (64, 16)] {
+        let params = TrainParams {
+            max_depth,
+            ..TrainParams::default()
+        };
+        assert_eq!(params.tree_depth_limit(), expected, "max_depth {max_depth}");
+    }
+}

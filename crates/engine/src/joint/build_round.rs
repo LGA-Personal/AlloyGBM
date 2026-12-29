@@ -109,7 +109,7 @@ pub(super) fn build_joint_round_inner(
         }
     }
 
-    let max_depth = params.max_depth.max(1) as usize;
+    let max_depth = params.tree_depth_limit().max(1);
     let min_rows_per_leaf = params.min_data_in_leaf.max(1) as usize;
     let lambda_l2 = params.lambda_l2;
 
@@ -666,7 +666,7 @@ pub(super) fn build_joint_round_leafwise(
         }
     }
 
-    let max_depth = params.max_depth.max(1) as usize;
+    let max_depth = params.tree_depth_limit().max(1);
     let min_rows_per_leaf = params.min_data_in_leaf.max(1) as usize;
     let lambda_l2 = params.lambda_l2;
 
