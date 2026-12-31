@@ -19,12 +19,10 @@ model.fit(X_train, y_train)
 predictions = model.predict(X_test)
 ```
 
-> **Release status.** The `main` branch is version 1.1.0, which has **not been
-> published yet** (a 1.0.0 release was prepared but never published). The
-> latest release on PyPI is **0.12.10** (July 2026), and most of what this
-> README and the documentation describe is newer than that release. Install
-> from source to use it. See the [changelog](CHANGELOG.md) for what changed
-> since 0.12.10.
+> **Release status.** The latest release is **1.1.1** (`pip install alloygbm`).
+> The documentation describes the `main` branch, which may include changes
+> that are not released yet; the [changelog](CHANGELOG.md) lists them under
+> *Unreleased*.
 
 ## Highlights
 

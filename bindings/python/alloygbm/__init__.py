@@ -1,6 +1,6 @@
 """Public Python API for the AlloyGBM gradient-boosted decision tree library."""
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 from ._alloygbm import native_runtime_info
 from . import conformal
