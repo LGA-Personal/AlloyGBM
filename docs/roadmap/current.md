@@ -4,7 +4,9 @@
 
 AlloyGBM is a Rust-first gradient boosting system with Python bindings, supporting regression, binary and multi-class classification, and learning-to-rank. It is aimed at strong practical performance on structured tabular workloads, with particular strength on financial and time-aware problems.
 
-`1.0.0` is the first stable release. The public Python API, the binary artifact format, and the determinism guarantees are now under semantic versioning — breaking changes require a major version. It ships the full pre-1.0 development series (PRs #71–#141: split-search feasibility, quantile binning by default, monotone bounds propagation, node-level parallelism, SoA histograms, compact predictor nodes, GIL release, `n_jobs`, EFB, quantile sketches, and the MorphBoost/DRO/PL/DART calibration work) together with the fixes from three review passes recorded in `docs/reviews/`.
+**Release status (2026-12-31):** the latest release is `1.1.1`. `1.0.0` was prepared but never published, so `1.1.0` (2026-12-28) was the first stable release after 0.12.10; see the [changelog](../../CHANGELOG.md) for both. The paragraphs below describe the 1.0.0 readiness work that 1.1.0 shipped.
+
+`1.0.0` was planned as the first stable release. The public Python API, the binary artifact format, and the determinism guarantees are now under semantic versioning — breaking changes require a major version. It ships the full pre-1.0 development series (PRs #71–#141: split-search feasibility, quantile binning by default, monotone bounds propagation, node-level parallelism, SoA histograms, compact predictor nodes, GIL release, `n_jobs`, EFB, quantile sketches, and the MorphBoost/DRO/PL/DART calibration work) together with the fixes from three review passes recorded in `docs/reviews/`.
 
 Four defaults changed deliberately at the 1.0 boundary — `n_estimators` 6→100, `lambdarank_truncation_level` None→30, the new `dart_skip_drop=0.5`, and unrounded `predict_proba` — each because the previous value was measurably wrong. Three correctness defects were fixed: piecewise-linear leaves diverging at `lambda_l2=0`, SHAP routing typical models through a brute-force O(2^N) path, and `feature_bundling="exact"` silently no-opping under the default binning.
 
@@ -166,7 +168,25 @@ fresh post-duplicate-storage baseline, the full candidate held mean/p99/max rank
 [candidate evidence](../benchmarks/architectural_backlog_v1.md#approximate-quantile-sketch-candidate)
 and [completed plan](../benchmarks/architectural_backlog_quantile_sketches_implementation.md).
 
-## What Shipped In v1.0.0
+## What Shipped In v1.1.1
+
+Released 2026-12-31. Missing values that a node never saw in training go to
+its larger child (changes predictions for such rows); large nodes are
+partitioned in parallel (5-11% faster at 500k-1M rows, identical models);
+trees stop at depth 16 instead of failing deep leaf-wise fits; with a custom
+`eval_metric`, `best_iteration_` and `best_score_` follow that metric; the
+Numerai at-scale benchmark; dependency and CI updates. Details in the
+changelog.
+
+## What Shipped In v1.1.0
+
+Released 2026-12-28, the first release after 0.12.10. Everything in the
+v1.0.0 section below, plus raw-value `predict_from_artifact` (artifact section
+16), independent-mode `MultiLabelGBMRanker.feature_importances`, numeric
+native categorical labels, a `serde_json` security update, and the
+documentation rewrite.
+
+## What Shipped In v1.0.0 (prepared, never published; shipped in v1.1.0)
 
 **Stability commitment.** Semantic versioning now covers the public Python API,
 the binary artifact format (a 1.x artifact stays readable by any later 1.x),

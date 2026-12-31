@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 1.1.1 (2026-12-31)
+
+Two changes in this release can change results for existing code: missing
+values at nodes that saw none in training now go to the larger child (see
+*Changed*), and with a custom `eval_metric`, `best_score_` reports that
+metric's value instead of the built-in validation loss (see *Fixed*).
+
 ### Added
 
 - `benchmarks/numerai_scale.py`: an at-scale Numerai benchmark that trains,
@@ -49,6 +56,20 @@
   the round where the built-in validation loss was lowest, which could lie past
   the trees the model kept. `best_iteration_` is now the metric's best round
   and `best_score_` the metric's value there, as with XGBoost and LightGBM.
+
+### Dependencies
+
+- `serde` 1.0.230 and `pyo3` 0.29.3 in `Cargo.lock`.
+- CI actions: `actions/checkout` v7, `actions/setup-python` v7,
+  `codecov/codecov-action` v7.
+- Development requirements: `pytest>=9.1.1`, `coverage>=7.14.3`,
+  `pandas>=3.0.3`, `lightgbm>=4.6.0`, `catboost>=1.2.10`.
+
+### Documentation
+
+- The release checklist now says that publishing the GitHub release, not
+  pushing the tag, starts the PyPI workflow, and that the upload waits for an
+  approval in the `pypi` environment.
 
 ## 1.1.0 (2026-12-28)
 
