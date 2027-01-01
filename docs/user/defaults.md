@@ -29,7 +29,8 @@ four modes recorded in `auto_rounds_["mode"]`:
   stops after 50 rounds without a 0.1% relative improvement in validation loss.
   It is then refit on every row for the chosen count divided by 0.9 (the share
   of rows it trained on), because the refit sees more rows per round.
-  - When `fit` receives `time_index`, the holdout is the newest periods instead
+  - When `fit` receives `time_index` — or `eras` with `era_split_mode != "none"`
+    or `benchmark_mode != "none"` — the holdout is the newest periods instead
     of random rows: whole periods, newest first, until at least 10% of the rows
     are held out. `auto_rounds_["holdout_split"]` is `"latest_periods"`
     instead of `"random"`.
@@ -104,7 +105,7 @@ yours as given.
 "Small, wide" means fewer than 1,024 rows, at least 8 features and fewer than
 64 rows per feature. The extra Newton steps for binary classification are
 skipped with `lambda_l1`, DRO leaves, MorphBoost, linear leaves, monotone
-constraints and gradient neutralization.
+constraints, gradient neutralization and benchmark-orthogonal boosting.
 
 **Rows per leaf.** An explicit `min_data_in_leaf` above 1 is always respected
 as a floor.

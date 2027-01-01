@@ -136,6 +136,11 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             Per-round callbacks. See :meth:`GBMRegressor.fit` and
             :mod:`alloygbm.callbacks`. Multiclass fits report no
             ``custom_metric``.
+        benchmark : array-like of shape (n_samples,) or (n_samples, n_benchmarks) or None, optional
+            Existing prediction set for benchmark-orthogonal boosting
+            (``benchmark_mode`` in ``{"leaf", "split", "both"}``). Supported
+            for binary classification (applied to the raw log-odds margin);
+            multiclass fits raise ``ValueError``.
 
         Returns
         -------

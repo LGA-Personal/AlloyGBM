@@ -197,6 +197,8 @@ Run the full verification suite from a clean tree. Do not skip any of these.
 # v1.0.0 thread control and per-node colsample
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,6)).astype(np.float32); y=X[:,0].astype(np.float32); a=GBMRegressor(n_estimators=10, seed=1, n_jobs=1).fit(X,y).artifact_bytes; b=GBMRegressor(n_estimators=10, seed=1, n_jobs=4).fit(X,y).artifact_bytes; assert a == b, 'n_jobs must not change results'; print('determinism across n_jobs ok')"
 .venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,8)).astype(np.float32); y=X[:,0].astype(np.float32); m=GBMRegressor(n_estimators=10, colsample_bynode=0.5).fit(X,y); print('colsample_bynode:', m.predict(X[:2]))"
+# v1.2.0 benchmark-orthogonal boosting
+.venv/bin/python -c "from alloygbm import GBMRegressor; import numpy as np; rng=np.random.default_rng(0); X=rng.normal(size=(200,4)); eras=np.repeat(np.arange(10),20); b=X[:,0]; y=b+X[:,1]; m=GBMRegressor(n_estimators=10, benchmark_mode='both', benchmark_budget=0.0, seed=0).fit(X,y,eras=eras,benchmark=b); print('benchmark_orthogonal ok:', m.predict(X[:2]))"
 ```
 
 Also run both quality gates before tagging:

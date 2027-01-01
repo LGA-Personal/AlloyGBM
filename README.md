@@ -19,7 +19,7 @@ model.fit(X_train, y_train)
 predictions = model.predict(X_test)
 ```
 
-> **Release status.** The latest release is **1.1.1** (`pip install alloygbm`).
+> **Release status.** The latest release is **1.2.0** (`pip install alloygbm`).
 > The documentation describes the `main` branch, which may include changes
 > that are not released yet; the [changelog](CHANGELOG.md) lists them under
 > *Unreleased*.
@@ -34,8 +34,9 @@ predictions = model.predict(X_test)
   `MultiLabelGBMRanker`, compatible with scikit-learn `clone`, pipelines and
   model selection.
 - **Time-ordered data:** purged cross-validation splits, time-aware
-  categorical encoding, era-aware split scoring, and factor neutralization
-  against known exposures.
+  categorical encoding, era-aware split scoring, factor neutralization
+  against known exposures, and benchmark-orthogonal boosting against an
+  existing prediction set.
 - **Explanations:** exact TreeSHAP values and interaction values for every
   model type.
 - **Prediction intervals:** split conformal and LoBoost local conformal
@@ -50,6 +51,12 @@ predictions = model.predict(X_test)
 
 ## Installation
 
+From PyPI:
+
+```bash
+pip install alloygbm
+```
+
 From source (Rust 1.92+ and Python 3.11+):
 
 ```bash
@@ -59,8 +66,7 @@ python -m pip install --upgrade maturin
 maturin develop --manifest-path bindings/python/Cargo.toml --release
 ```
 
-`pip install alloygbm` installs the older 0.12.10 release. See
-[Installation](docs/user/installation.md).
+See [Installation](docs/user/installation.md) for wheel platforms and build details.
 
 ## Examples
 

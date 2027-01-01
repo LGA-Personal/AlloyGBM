@@ -31,6 +31,7 @@ AlloyGBM/
     engine/src/                 # (v0.12.0: lib.rs decomposed into focused modules)
       lib.rs                    # ~100 lines: mod declarations + pub use re-exports only
       error.rs                  # EngineError, EngineResult
+      benchmark.rs              # Benchmark-orthogonal boosting (leaf projection, gradient steering, optional split penalty)
       env.rs                    # ALLOYGBM_EXPERIMENT_* env-var consts + parsers
       tree_node.rs              # TREE_NODE_STRIDE + tree-node ID encode/decode
       morph_state.rs            # MorphState + resolve_lr_schedule + MorphTreeContext

@@ -1,7 +1,7 @@
 # Current limitations
 
 What AlloyGBM does not do yet, or does with caveats, as of the `main` branch
-(package version 1.1.1). Fixed limitations are recorded in the
+(package version 1.2.0). Fixed limitations are recorded in the
 [changelog](changelog.md), not here.
 
 ## Release and platforms
@@ -59,9 +59,10 @@ What AlloyGBM does not do yet, or does with caveats, as of the `main` branch
 - **Benchmark-orthogonal boosting** (`benchmark_mode`) is available on
   `GBMRegressor` and binary `GBMClassifier` only (not `GBMRanker`,
   `MultiLabelGBMRanker` or multiclass), and not with DART, linear leaves or
-  monotone constraints. Orthogonality is exact in the era-mean sense on the
-  training rows, not inside every era. The optional gain penalty
-  (`benchmark_split_penalty > 0`) also rules out era splitting,
+  monotone constraints; steering (`"split"`, `"both"`) also rejects the
+  `quantile` objective (use `"leaf"` for quantile). Orthogonality is exact in
+  the era-mean sense on the training rows, not inside every era. The optional
+  gain penalty (`benchmark_split_penalty > 0`) also rules out era splitting,
   `split_penalty` neutralization and quantized gradients.
 - **DRO leaves** are a robust leaf update, not a full distributionally robust
   guarantee. In joint `MultiLabelGBMRanker`, split selection ignores DRO unless

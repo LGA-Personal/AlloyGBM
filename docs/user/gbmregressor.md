@@ -34,8 +34,10 @@ Set `objective=`:
 - **Quantile** (`quantile_alpha`, default 0.5, in `(0, 1)`) minimizes pinball
   loss. Splits use a unit Hessian, and after each tree every leaf value is
   replaced by the empirical quantile of the residuals of all training rows in
-  the leaf. Quantile works with DART, MorphBoost and linear leaves; leaf
-  refinement is skipped while `neutralization="exposure_penalty"` is active.
+  the leaf. Quantile works with DART, MorphBoost, linear leaves and
+  `benchmark_mode="leaf"`; `benchmark_mode="split"` and `"both"` reject it,
+  and leaf refinement is skipped while `neutralization="exposure_penalty"` is
+  active.
 - **Custom objective**: a callable `objective(y_true, y_pred)` returning
   `(gradient, hessian)` arrays, one value per row. Training starts from the
   weighted mean of `y`. Custom objectives always use the fixed 100 rounds when
@@ -63,16 +65,18 @@ fit(X, y, *, sample_weight=None, eval_set=None, eval_sample_weight=None,
     eval_time_index=None, time_index=None, eras=None,
     categorical_feature_values=None, categorical_feature_values_list=None,
     init_model=None, eval_metric=None, factor_exposures=None,
-    time_limit=None, callbacks=None)
+    time_limit=None, callbacks=None, benchmark=None)
 ```
 
 - `eval_set=(X_val, y_val)`: validation data for early stopping and for
   `evals_result_`. With `n_estimators="auto"` it replaces the internal holdout.
 - `time_index`: the period of each row (integers). With
   `n_estimators="auto"` the holdout becomes the newest periods; it also feeds
-  `categorical_time_aware` encoding, per-era exposure penalties and era
-  splitting. `eval_time_index` is the same for `eval_set`.
-- `eras`: era labels for era splitting; defaults to `time_index`.
+  `categorical_time_aware` encoding, per-era exposure penalties, era
+  splitting and benchmark-orthogonal boosting. `eval_time_index` is the same
+  for `eval_set`.
+- `eras`: era labels for era splitting and benchmark-orthogonal boosting;
+  defaults to `time_index`.
 - `categorical_feature_values(_list)`: raw category labels; see
   [Data handling](data.md#categorical-features).
 - `init_model`: a fitted model to continue from; see
@@ -85,6 +89,10 @@ fit(X, y, *, sample_weight=None, eval_set=None, eval_sample_weight=None,
   neutralization.
 - `time_limit`: a wall-clock budget in seconds (see below).
 - `callbacks`: functions called after every round (see below).
+- `benchmark`: a 1-D `(n_rows,)` or 2-D `(n_rows, n_benchmarks)` array of
+  existing predictions for benchmark-orthogonal boosting (`benchmark_mode` in
+  `{"leaf", "split", "both"}`); see
+  [Benchmark-orthogonal boosting](special-modes.md#benchmark-orthogonal-boosting).
 
 `group` and `eval_group` are accepted for compatibility with the ranker and are
 not used by regression objectives.

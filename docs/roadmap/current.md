@@ -4,7 +4,7 @@
 
 AlloyGBM is a Rust-first gradient boosting system with Python bindings, supporting regression, binary and multi-class classification, and learning-to-rank. It is aimed at strong practical performance on structured tabular workloads, with particular strength on financial and time-aware problems.
 
-**Release status (2026-12-31):** the latest release is `1.1.1`. `1.0.0` was prepared but never published, so `1.1.0` (2026-12-28) was the first stable release after 0.12.10; see the [changelog](../../CHANGELOG.md) for both. The paragraphs below describe the 1.0.0 readiness work that 1.1.0 shipped.
+**Release status (2026-12-31):** the latest release is `1.2.0`. `1.0.0` was prepared but never published, so `1.1.0` (2026-12-28) was the first stable release after 0.12.10; see the [changelog](../../CHANGELOG.md) for full release notes. The paragraphs below describe the 1.0.0 readiness work that 1.1.0 shipped.
 
 `1.0.0` was planned as the first stable release. The public Python API, the binary artifact format, and the determinism guarantees are now under semantic versioning — breaking changes require a major version. It ships the full pre-1.0 development series (PRs #71–#141: split-search feasibility, quantile binning by default, monotone bounds propagation, node-level parallelism, SoA histograms, compact predictor nodes, GIL release, `n_jobs`, EFB, quantile sketches, and the MorphBoost/DRO/PL/DART calibration work) together with the fixes from three review passes recorded in `docs/reviews/`.
 
@@ -167,6 +167,23 @@ fresh post-duplicate-storage baseline, the full candidate held mean/p99/max rank
 0.896x, and incremental fit RSS from 145.86 MiB to 81.36 MiB. See the
 [candidate evidence](../benchmarks/architectural_backlog_v1.md#approximate-quantile-sketch-candidate)
 and [completed plan](../benchmarks/architectural_backlog_quantile_sketches_implementation.md).
+
+## What Shipped In v1.2.0
+
+Released 2026-12-31. **Benchmark-orthogonal boosting** (`benchmark_mode` in
+`{"none", "leaf", "split", "both"}`, `benchmark_budget`,
+`benchmark_split_penalty`, `fit(..., benchmark=B)`): finds signal that an
+existing prediction set does not already carry, inside the boosting loop
+instead of neutralizing inputs or targets first. `"leaf"` re-solves each tree's
+leaves in the Newton metric so its era-mean covariance with the standardized
+benchmark fits the budget (fixed cap, linear/list/callable schedule, or
+adaptive `{"target_corr": c}`); `"split"` steers each round's per-era gradients
+away from the benchmark direction left out by the budget (with an optional
+depth-varying `benchmark_split_penalty`); `"both"` combines steering with the
+exact leaf projection. Supports multi-column benchmarks and sample weights on
+`GBMRegressor` and binary `GBMClassifier`, with no artifact format change and
+byte-identical default fits. Details in the changelog and
+[Specialized training modes](../user/special-modes.md#benchmark-orthogonal-boosting).
 
 ## What Shipped In v1.1.1
 
