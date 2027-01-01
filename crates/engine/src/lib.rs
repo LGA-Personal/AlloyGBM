@@ -15,6 +15,9 @@ use alloygbm_core::{ModelSectionKind, NodeStats};
 mod error;
 pub use error::{EngineError, EngineResult};
 
+mod benchmark;
+pub use benchmark::{BenchmarkBudget, BenchmarkOrthogonalConfig, BenchmarkRoundDiagnostics};
+
 mod env;
 mod tree_node;
 pub(crate) use tree_node::*;

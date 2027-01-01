@@ -67,6 +67,7 @@ pub struct Trainer {
     fit_time_limit: Option<std::time::Duration>,
     era_ids: Option<Vec<i64>>,
     round_observer: Option<RoundObserverHandle>,
+    benchmark: Option<crate::BenchmarkOrthogonalConfig>,
 }
 
 /// Shared handle to a [`RoundObserver`]. Equality is identity, so two
@@ -498,6 +499,7 @@ impl Trainer {
             fit_time_limit: None,
             era_ids: None,
             round_observer: None,
+            benchmark: None,
         })
     }
 
@@ -563,6 +565,53 @@ impl Trainer {
     pub fn with_era_ids(mut self, eras: Vec<i64>) -> Self {
         self.era_ids = Some(eras);
         self
+    }
+
+    /// Opt into benchmark-orthogonal boosting (single-output fits only).
+    /// `None` or an inactive config leaves training unchanged.
+    pub fn with_benchmark_orthogonal(
+        mut self,
+        config: Option<crate::BenchmarkOrthogonalConfig>,
+    ) -> Self {
+        self.benchmark = config.filter(crate::BenchmarkOrthogonalConfig::is_active);
+        self
+    }
+
+    fn resolve_benchmark_state(
+        &self,
+        dataset: &TrainingDataset,
+        objective_has_quantile: bool,
+        dart_active: bool,
+    ) -> EngineResult<Option<crate::benchmark::BenchmarkState>> {
+        let Some(config) = self.benchmark.as_ref() else {
+            return Ok(None);
+        };
+        if dart_active {
+            return Err(EngineError::InvalidConfig(
+                "benchmark-orthogonal boosting is not supported with boosting_mode='dart'"
+                    .to_string(),
+            ));
+        }
+        if self.params.leaf_model == LeafModelKind::Linear {
+            return Err(EngineError::InvalidConfig(
+                "benchmark-orthogonal boosting is not supported with leaf_model='linear'"
+                    .to_string(),
+            ));
+        }
+        if self.params.monotone_constraints.iter().any(|&c| c != 0) {
+            return Err(EngineError::InvalidConfig(
+                "benchmark-orthogonal boosting is not supported with monotone_constraints"
+                    .to_string(),
+            ));
+        }
+        let _ = objective_has_quantile;
+        let fallback = self.era_ids.as_deref().or(dataset.time_index.as_deref());
+        Ok(Some(crate::benchmark::BenchmarkState::new(
+            config,
+            fallback,
+            dataset.sample_weights.as_deref(),
+            dataset.row_count(),
+        )?))
     }
 
     fn resolve_era_buckets(
@@ -1243,6 +1292,11 @@ impl Trainer {
             .fit_time_limit
             .map(|limit| (std::time::Instant::now(), limit));
         let k = objective.num_classes;
+        if self.benchmark.is_some() {
+            return Err(EngineError::NotImplemented(
+                "benchmark-orthogonal boosting is not supported for multiclass models".to_string(),
+            ));
+        }
         validate_iteration_controls(controls)?;
         if controls.early_stopping_rounds.is_some() && validation.is_none() {
             return Err(EngineError::InvalidConfig(
@@ -2796,14 +2850,18 @@ impl Trainer {
             && self.params.monotone_constraints.iter().all(|&c| c == 0)
             && gradient_neutralization_config(&self.params).is_none()
             && !has_active_exposure_penalty(&self.params)
+            && self.benchmark.is_none()
         {
             crate::env::experiment_binary_leaf_newton_steps()
                 .unwrap_or(controls.auto_leaf_newton_steps)
         } else {
             0
         };
+        // Benchmark leaf projection rewrites the round's leaves after the
+        // builder, so the candidate predictions are replayed in full.
         let requires_full_replay =
-            requires_full_prediction_replay(dart_params.is_some(), objective.quantile_alpha());
+            requires_full_prediction_replay(dart_params.is_some(), objective.quantile_alpha())
+                || self.benchmark.is_some();
         // v0.10.0: DART + warm_start is now supported. See the dart_state
         // seeding logic below — `dart_state.tree_weights` is initialized from
         // `warm_start.initial_dart_tree_weights` when present, falling back
@@ -2876,6 +2934,11 @@ impl Trainer {
                 });
         let fit_contract =
             self.evaluate_fit_contract_on_active_dataset(active_dataset, objective)?;
+        let benchmark_state = self.resolve_benchmark_state(
+            active_dataset,
+            objective.quantile_alpha().is_some(),
+            dart_params.is_some(),
+        )?;
         let gradient_projector = if let Some(config) = gradient_neutralization_config(&self.params)
         {
             let exposures = active_dataset.factor_exposures.as_ref().ok_or_else(|| {
@@ -3525,6 +3588,20 @@ impl Trainer {
                 )?;
             }
 
+            if let Some(state) = benchmark_state.as_ref()
+                && state.leaf_projection()
+            {
+                state.project_round(
+                    &mut candidate_round_stumps,
+                    binned_matrix,
+                    gradients,
+                    &predictions,
+                    round_index,
+                    self.params.lambda_l2,
+                    controls.max_abs_leaf_value,
+                )?;
+            }
+
             if requires_full_replay {
                 // DART and quantile leaf refinement replace builder-side
                 // candidate updates, so preserve their full replay lifecycle.
@@ -4023,6 +4100,7 @@ impl Trainer {
             && objective.supports_leaf_refinement()
             && gradient_neutralization_config(&self.params).is_none()
             && !has_active_exposure_penalty(&self.params)
+            && self.benchmark.is_none()
         {
             // Leaf refinement re-solves leaves against targets, so skip it for
             // per-round factor-neutralized gradients until refinement can apply
