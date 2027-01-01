@@ -284,6 +284,136 @@ def test_multiclass_is_rejected() -> None:
         )
 
 
+# ── Split search (benchmark_mode="split" / "both") ─────────────────────────
+
+
+@pytest.mark.parametrize("penalty", [0.0, 3.0])
+def test_split_mode_steers_splits_away_from_the_benchmark(penalty: float) -> None:
+    X, y, benchmark, eras, _ = _panel(n_eras=30, rows_per_era=100)
+    kw = dict(n_estimators=1, max_depth=1, learning_rate=0.5, training_policy="manual")
+    plain = _model(**kw).fit(X, y, eras=eras)
+    split = _model(benchmark_mode="split", benchmark_split_penalty=penalty, **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    # A one-split tree: the plain model splits on the benchmark's feature, the
+    # steered one on a feature the benchmark does not explain.
+    assert abs(np.corrcoef(plain.predict(X), X[:, 0])[0, 1]) > 0.5
+    assert abs(_era_mean_corr(split.predict(X), benchmark, eras)) < 0.05
+
+
+def test_split_steering_matches_a_neutralized_target_for_squared_error() -> None:
+    # For squared error with a zero budget, steering each round's gradient is
+    # the in-loop form of fitting the per-era neutralized target.
+    X, y, benchmark, eras, orthogonal = _panel(n_eras=30, rows_per_era=100)
+    kw = dict(n_estimators=120, learning_rate=0.05)
+    neutral_y = np.empty_like(y)
+    for e in np.unique(eras):
+        m = eras == e
+        b = benchmark[m] - benchmark[m].mean()
+        v = y[m] - y[m].mean()
+        neutral_y[m] = v - (b @ v) / (b @ b) * b
+    pre = _model(**kw).fit(X, neutral_y, eras=eras)
+    split = _model(benchmark_mode="split", **kw).fit(X, y, eras=eras, benchmark=benchmark)
+    plain = _model(**kw).fit(X, y, eras=eras)
+    split_corr = _era_mean_corr(split.predict(X), benchmark, eras)
+    assert abs(split_corr) < 0.15 < _era_mean_corr(plain.predict(X), benchmark, eras)
+    np.testing.assert_allclose(
+        _era_mean_corr(split.predict(X), orthogonal, eras),
+        _era_mean_corr(pre.predict(X), orthogonal, eras),
+        atol=0.03,
+    )
+
+
+def test_split_steering_respects_a_positive_cap_softly() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    model = _model(benchmark_mode="split", benchmark_budget=0.3).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    corr = _era_mean_corr(model.predict(X), benchmark, eras)
+    assert 0.15 < corr < 0.45
+
+
+def test_split_steering_binary_classifier() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    labels = (y > np.median(y)).astype(int)
+    kw = dict(n_estimators=40, learning_rate=0.1, max_depth=4, seed=1, deterministic=True)
+    plain = GBMClassifier(**kw).fit(X, labels, eras=eras)
+    split = GBMClassifier(benchmark_mode="split", **kw).fit(
+        X, labels, eras=eras, benchmark=benchmark
+    )
+
+    def margin(model):
+        p = np.clip(model.predict_proba(X)[:, 1], 1e-7, 1 - 1e-7)
+        return np.log(p / (1 - p))
+
+    assert abs(_era_mean_corr(margin(split), benchmark, eras)) < 0.5 * _era_mean_corr(
+        margin(plain), benchmark, eras
+    )
+
+
+def test_both_is_exactly_orthogonal_and_recovers_at_least_as_much() -> None:
+    X, y, benchmark, eras, orthogonal = _panel(n_eras=30, rows_per_era=100)
+    kw = dict(n_estimators=120, learning_rate=0.05)
+    leaf = _model(benchmark_mode="leaf", **kw).fit(X, y, eras=eras, benchmark=benchmark)
+    both = _model(benchmark_mode="both", **kw).fit(X, y, eras=eras, benchmark=benchmark)
+    pred = both.predict(X)
+    assert abs(_era_mean_cov(pred, benchmark, eras)) < 1e-3 * np.std(pred)
+    assert _era_mean_corr(pred, orthogonal, eras) > (
+        _era_mean_corr(leaf.predict(X), orthogonal, eras) + 0.05
+    )
+
+
+def test_split_penalty_by_depth_tuple_matches_list() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    kw = dict(max_depth=4, benchmark_mode="split")
+    as_tuple = _model(benchmark_split_penalty=(4.0, 1.0), **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    as_list = _model(benchmark_split_penalty=[4.0, 3.0, 2.0, 1.0], **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    assert as_tuple.artifact_bytes == as_list.artifact_bytes
+    flat = _model(benchmark_split_penalty=1.0, **kw).fit(X, y, eras=eras, benchmark=benchmark)
+    assert flat.artifact_bytes != as_list.artifact_bytes
+    off = _model(benchmark_split_penalty=0.0, **kw).fit(X, y, eras=eras, benchmark=benchmark)
+    assert off.artifact_bytes != flat.artifact_bytes
+
+
+@pytest.mark.parametrize("penalty", [-1.0, float("inf"), (1.0,), [], [1.0, -2.0], "high"])
+def test_invalid_split_penalties_are_rejected(penalty) -> None:
+    X, y, benchmark, eras, _ = _panel()
+    with pytest.raises(ValueError, match="benchmark_split_penalty"):
+        _model(benchmark_mode="split", benchmark_split_penalty=penalty).fit(
+            X, y, eras=eras, benchmark=benchmark
+        )
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        ({"era_split_mode": "directional"}, "era_split_mode"),
+        ({"neutralization": "split_penalty", "factor_penalty": 1.0}, "split_penalty"),
+        ({"quantized_grad": True}, "quantized"),
+    ],
+)
+def test_split_mode_unsupported_combinations_raise(extra, message) -> None:
+    X, y, benchmark, eras, _ = _panel()
+    fit_kwargs = {"eras": eras, "benchmark": benchmark}
+    if "factor_penalty" in extra:
+        fit_kwargs["factor_exposures"] = X[:, :2]
+    with pytest.raises(ValueError, match=message):
+        _model(benchmark_mode="split", benchmark_split_penalty=1.0, **extra).fit(
+            X, y, **fit_kwargs
+        )
+
+
+def test_steering_alone_combines_with_era_splitting() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    model = _model(benchmark_mode="both", era_split_mode="directional").fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    pred = model.predict(X)
+    assert abs(_era_mean_cov(pred, benchmark, eras)) < 1e-3 * np.std(pred)
 def test_step_schedule_ending_at_zero_pulls_the_model_back() -> None:
     X, y, benchmark, eras, _ = _panel()
     model = _model(
@@ -323,3 +453,47 @@ def test_schedule_with_auto_rounds_needs_explicit_n_estimators() -> None:
         GBMRegressor(benchmark_mode="leaf", benchmark_budget=(0.0, 0.3)).fit(
             X, y, eras=eras, benchmark=benchmark
         )
+
+
+def test_split_penalty_with_leaf_mode_is_rejected() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    with pytest.raises(ValueError, match="only applies"):
+        _model(benchmark_mode="leaf", benchmark_split_penalty=2.0).fit(
+            X, y, eras=eras, benchmark=benchmark
+        )
+
+
+def test_steering_rejects_quantile_objective() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    with pytest.raises(ValueError, match="quantile"):
+        _model(benchmark_mode="split", objective="quantile").fit(
+            X, y, eras=eras, benchmark=benchmark
+        )
+
+
+def test_split_penalty_tuple_follows_the_resolved_depth() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    # max_depth="auto" resolves to the tree's real depth, so the tuple's last
+    # value lands on the deepest level.
+    kw = dict(benchmark_mode="split", max_depth="auto")
+    probe = _model(**kw)
+    depth = probe._resolved_max_depth()
+    values = [4.0 + (1.0 - 4.0) * d / (depth - 1) for d in range(depth)]
+    as_tuple = _model(benchmark_split_penalty=(4.0, 1.0), **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    as_list = _model(benchmark_split_penalty=values, **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    assert as_tuple.artifact_bytes == as_list.artifact_bytes
+
+
+def test_split_steering_survives_confident_binary_rows() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    labels = (y > np.median(y)).astype(int)
+    model = GBMClassifier(
+        n_estimators=200, learning_rate=0.3, max_depth=6, seed=1, deterministic=True,
+        benchmark_mode="both", benchmark_budget=0.2,
+    ).fit(X, labels, eras=eras, benchmark=benchmark)
+    proba = model.predict_proba(X)[:, 1]
+    assert np.all(np.isfinite(proba))

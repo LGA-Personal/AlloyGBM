@@ -4078,6 +4078,7 @@ fn default_backend_neutralization_split_penalty_context_returns_error() {
         exposures: &exposures,
         row_indices: &rows,
         factor_penalty: 0.1,
+        benchmark: None,
     };
     let histograms = HistogramBundle::new_zeroed(&[], 0);
 
@@ -5067,6 +5068,7 @@ fn sampled_builder_deltas_plus_excluded_replay(
             raw_features,
             None,
             None,
+            None,
         )?
     } else {
         build_tree_level_wise(
@@ -5085,6 +5087,7 @@ fn sampled_builder_deltas_plus_excluded_replay(
             None,
             None,
             raw_features,
+            None,
             None,
             None,
         )?

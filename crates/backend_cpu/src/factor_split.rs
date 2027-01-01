@@ -1,4 +1,4 @@
-use alloygbm_engine::{EngineError, EngineResult, FactorSplitContext};
+use alloygbm_engine::{BenchmarkSplitTerms, EngineError, EngineResult, FactorSplitContext};
 use std::cell::RefCell;
 
 thread_local! {
@@ -207,6 +207,7 @@ impl FactorSplitScratch {
         right_leaf_value: f32,
         factor_penalty: f32,
         row_count: usize,
+        benchmark: Option<(BenchmarkSplitTerms<'_>, f32)>,
     ) -> f32 {
         if factor_penalty == 0.0 {
             return 0.0;
@@ -226,6 +227,23 @@ impl FactorSplitScratch {
             } else {
                 non_missing_right + missing
             };
+            if let Some((terms, parent_leaf_value)) = benchmark {
+                // Exposure the split adds on top of its parent's value,
+                // penalized only where it leaves the allowed interval.
+                let added = left_sum * (left_leaf_value - parent_leaf_value)
+                    + right_sum * (right_leaf_value - parent_leaf_value);
+                let low = terms.low.get(factor_index).copied().unwrap_or(0.0);
+                let high = terms.high.get(factor_index).copied().unwrap_or(0.0);
+                let excess = if added < low {
+                    low - added
+                } else if added > high {
+                    added - high
+                } else {
+                    0.0
+                };
+                norm_sq += excess * excess;
+                continue;
+            }
             let load = left_sum * left_leaf_value + right_sum * right_leaf_value;
             norm_sq += load * load;
         }
@@ -239,6 +257,7 @@ impl FactorSplitScratch {
         right_leaf_value: f32,
         factor_penalty: f32,
         row_count: usize,
+        benchmark: Option<(BenchmarkSplitTerms<'_>, f32)>,
     ) -> f32 {
         self.prefix_penalty(
             default_left,
@@ -246,6 +265,7 @@ impl FactorSplitScratch {
             right_leaf_value,
             factor_penalty,
             row_count,
+            benchmark,
         )
     }
 
@@ -256,6 +276,7 @@ impl FactorSplitScratch {
         right_leaf_value: f32,
         factor_penalty: f32,
         row_count: usize,
+        benchmark: Option<(BenchmarkSplitTerms<'_>, f32)>,
     ) -> f32 {
         self.prefix_penalty(
             default_left,
@@ -263,6 +284,7 @@ impl FactorSplitScratch {
             right_leaf_value,
             factor_penalty,
             row_count,
+            benchmark,
         )
     }
 }
@@ -387,11 +409,12 @@ pub(crate) fn validate_factor_split_context(context: &FactorSplitContext<'_>) ->
             expected_len
         )));
     }
-    if context
-        .exposures
-        .values
-        .iter()
-        .any(|value| !value.is_finite())
+    if context.benchmark.is_none()
+        && context
+            .exposures
+            .values
+            .iter()
+            .any(|value| !value.is_finite())
     {
         return Err(EngineError::ContractViolation(
             "factor_exposures must contain only finite values".to_string(),
@@ -440,6 +463,7 @@ mod tests {
             exposures: &exposures,
             row_indices: &rows,
             factor_penalty: 0.75,
+            benchmark: None,
         };
         let scan_limit = 4;
         let mut prefix_scratch = FactorSplitScratch::new(exposures.factor_count);
@@ -472,6 +496,7 @@ mod tests {
                     -0.5,
                     context.factor_penalty,
                     context.row_indices.len(),
+                    None,
                 );
                 assert!(
                     (slow - fast).abs() < 1e-6,
@@ -489,12 +514,13 @@ mod tests {
             exposures: &exposures,
             row_indices: &rows,
             factor_penalty: 0.0,
+            benchmark: None,
         };
         let mut scratch = FactorSplitScratch::new(exposures.factor_count);
         scratch.prepare_numeric_prefix(&context, 0, 4, binned.missing_bin() as usize);
         scratch.add_numeric_threshold_bin_to_left(0);
         assert_eq!(
-            scratch.numeric_prefix_penalty(true, 0.25, -0.5, 0.0, rows.len()),
+            scratch.numeric_prefix_penalty(true, 0.25, -0.5, 0.0, rows.len(), None),
             0.0
         );
     }
@@ -507,6 +533,7 @@ mod tests {
             exposures: &exposures,
             row_indices: &rows,
             factor_penalty: 0.75,
+            benchmark: None,
         };
         let sorted_categories = [2_u16, 0, 3, 1];
         let mut prefix_scratch = FactorSplitScratch::new(exposures.factor_count);
@@ -543,6 +570,7 @@ mod tests {
                     -0.5,
                     context.factor_penalty,
                     context.row_indices.len(),
+                    None,
                 );
                 assert!(
                     (slow - fast).abs() < 1e-6,
@@ -560,6 +588,7 @@ mod tests {
             exposures: &exposures,
             row_indices: &rows,
             factor_penalty: 0.75,
+            benchmark: None,
         };
 
         let first_buffers = with_factor_split_scratch(exposures.factor_count, |scratch| {

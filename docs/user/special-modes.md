@@ -174,7 +174,7 @@ carry. Instead of neutralizing the target or the inputs before training, each
 tree is built so that its output is orthogonal to the benchmark.
 
 ```python
-model = GBMRegressor(benchmark_mode="leaf", benchmark_budget=0.0)
+model = GBMRegressor(benchmark_mode="both", benchmark_budget=0.0)
 model.fit(X, y, eras=eras, benchmark=benchmark_predictions)
 ```
 
@@ -215,11 +215,44 @@ The cap is on the model, not on each tree: boosting keeps chasing whatever
 part of the residual the benchmark explains, so a fixed allowance per tree
 adds up until the model is as exposed as a plain one.
 
+**Choosing splits, not just leaves.** `benchmark_mode="leaf"` keeps the usual
+split search, so trees still spend splits on directions the benchmark already
+explains, and the projection then shrinks them. `benchmark_mode="split"`
+steers the split search instead: before each tree, within each era, it
+removes from the gradients the part of the benchmark direction that the budget
+does not leave room for, so the tree looks for what the benchmark misses. The
+model's own accidental exposure stays visible, so later trees correct it.
+`benchmark_mode="both"` steers the splits and then applies the exact leaf
+projection, and is the usual choice when the budget must hold exactly.
+
+For squared error with a zero budget, steering is the in-loop form of fitting
+the target neutralized against the benchmark in each era (the two give nearly
+the same model). Steering goes further: it follows a budget, a schedule or a
+target correlation, works for binary classification, and leaves `y` and `X`
+untouched. Steering alone only approximately meets the budget, and it can only
+shrink the benchmark part of what each tree fits toward zero: on its own it
+does not push the model to a negative `target_corr` or add exposure the data
+does not supply. The projection in `"both"` enforces the budget exactly,
+including targets, at some cost in out-of-sample signal (in our synthetic
+tests, recovery of the planted orthogonal signal fell from 0.97 to 0.93).
+
+`benchmark_split_penalty` (default `0.0`, off) adds a gain penalty in the split
+search for the exposure a candidate split would add beyond the budget. At
+`1.0` a split that lines up fully with the benchmark loses about half its gain;
+from about `2.0` such splits are not taken. It can vary by depth:
+`(root, deepest)` moves linearly from the root to the deepest level
+(the resolved `max_depth`), and a list gives
+one value per depth, the last value repeating. In our tests it added little on
+top of steering and slows fitting, so it is off by default.
+
 Training-set exposure is exact; on new data the correlation is close to zero
 only as far as the benchmark's relationship with the features holds there.
 The benchmark is needed only for `fit`, not for prediction. `GBMRegressor` and
 binary `GBMClassifier` (on the raw margin) are supported; `GBMRanker`,
-multiclass, DART, linear leaves and monotone constraints are not.
+multiclass, DART, linear leaves and monotone constraints are not, and
+steering (`"split"`, `"both"`) does not support the quantile objective. The
+optional gain penalty also does not combine with era splitting,
+`split_penalty` factor neutralization or quantized gradients.
 
 ## Quantized gradients
 

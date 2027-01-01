@@ -60,7 +60,9 @@ What AlloyGBM does not do yet, or does with caveats, as of the `main` branch
   `GBMRegressor` and binary `GBMClassifier` only (not `GBMRanker`,
   `MultiLabelGBMRanker` or multiclass), and not with DART, linear leaves or
   monotone constraints. Orthogonality is exact in the era-mean sense on the
-  training rows, not inside every era.
+  training rows, not inside every era. The optional gain penalty
+  (`benchmark_split_penalty > 0`) also rules out era splitting,
+  `split_penalty` neutralization and quantized gradients.
 - **DRO leaves** are a robust leaf update, not a full distributionally robust
   guarantee. In joint `MultiLabelGBMRanker`, split selection ignores DRO unless
   `dro_robust_split=True` (experimental).

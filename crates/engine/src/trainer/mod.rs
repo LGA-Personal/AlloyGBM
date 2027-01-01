@@ -581,6 +581,7 @@ impl Trainer {
         &self,
         dataset: &TrainingDataset,
         objective_requires_group: bool,
+        objective_is_quantile: bool,
         dart_active: bool,
     ) -> EngineResult<Option<crate::benchmark::BenchmarkState>> {
         let Some(config) = self.benchmark.as_ref() else {
@@ -601,6 +602,37 @@ impl Trainer {
         if self.params.monotone_constraints.iter().any(|&c| c != 0) {
             return Err(EngineError::InvalidConfig(
                 "benchmark-orthogonal boosting is not supported with monotone_constraints"
+                    .to_string(),
+            ));
+        }
+        if config.split_penalty_active() {
+            if self
+                .params
+                .era_split_config
+                .is_some_and(|c| c.mode != alloygbm_core::EraSplitMode::None)
+            {
+                return Err(EngineError::InvalidConfig(
+                    "benchmark split penalty is not supported with era splitting".to_string(),
+                ));
+            }
+            if self.params.neutralization_config.is_some_and(|c| {
+                c.kind == alloygbm_core::NeutralizationKind::SplitPenalty && c.split_penalty > 0.0
+            }) {
+                return Err(EngineError::InvalidConfig(
+                    "benchmark split penalty is not supported with split_penalty neutralization"
+                        .to_string(),
+                ));
+            }
+            if self.params.quantized_grad_bits.is_some() {
+                return Err(EngineError::InvalidConfig(
+                    "benchmark split penalty is not supported with quantized gradients".to_string(),
+                ));
+            }
+        }
+        if config.steer_gradients && objective_is_quantile {
+            return Err(EngineError::InvalidConfig(
+                "benchmark steering (benchmark_mode 'split' or 'both') is not supported with the \
+                 quantile objective"
                     .to_string(),
             ));
         }
@@ -1921,6 +1953,7 @@ impl Trainer {
                                 era_tree_ctx,
                                 raw_feature_values,
                                 dataset.factor_exposures.as_ref(),
+                                None, // benchmark split penalty: single-output only
                                 // colsample_bynode is single-output-only in this PR;
                                 // the multiclass path stays unaffected regardless of
                                 // the configured rate (deferred parity follow-up).
@@ -1944,6 +1977,7 @@ impl Trainer {
                                 era_tree_ctx,
                                 raw_feature_values,
                                 dataset.factor_exposures.as_ref(),
+                                None, // benchmark split penalty: single-output only
                                 None,
                             )?
                         };
@@ -2866,7 +2900,7 @@ impl Trainer {
         // builder, so the candidate predictions are replayed in full.
         let requires_full_replay =
             requires_full_prediction_replay(dart_params.is_some(), objective.quantile_alpha())
-                || self.benchmark.is_some();
+                || self.benchmark.as_ref().is_some_and(|b| b.leaf_projection);
         // v0.10.0: DART + warm_start is now supported. See the dart_state
         // seeding logic below — `dart_state.tree_weights` is initialized from
         // `warm_start.initial_dart_tree_weights` when present, falling back
@@ -2942,6 +2976,7 @@ impl Trainer {
         let benchmark_state = self.resolve_benchmark_state(
             active_dataset,
             objective.requires_group_id(),
+            objective.quantile_alpha().is_some(),
             dart_params.is_some(),
         )?;
         let gradient_projector = if let Some(config) = gradient_neutralization_config(&self.params)
@@ -3366,6 +3401,16 @@ impl Trainer {
                     self.params.learning_rate,
                 )?;
             }
+            // Benchmark-orthogonal boosting: steer the split search away from
+            // benchmark directions the budget does not allow.
+            if let Some(state) = benchmark_state.as_ref() {
+                let round_lr = morph_state
+                    .as_ref()
+                    .map_or(self.params.learning_rate, |ms| {
+                        ms.lr_for_iter(effective_round_index)
+                    });
+                state.steer_gradients(round_index, &predictions, &mut gradient_buffer, round_lr)?;
+            }
             let grn_lambda = grn_round_lambda(
                 self.params.grn_strength,
                 [&gradient_buffer[..]],
@@ -3427,6 +3472,20 @@ impl Trainer {
                 })?;
             let sampled_row_count = root_row_indices.len();
             let gradients = &gradient_buffer;
+            let benchmark_split_round = benchmark_state.as_ref().and_then(|state| {
+                let round_lr = morph_state
+                    .as_ref()
+                    .map_or(self.params.learning_rate, |ms| {
+                        ms.lr_for_iter(effective_round_index)
+                    });
+                state.split_round(
+                    round_index,
+                    &predictions,
+                    round_lr,
+                    gradients,
+                    &root_row_indices,
+                )
+            });
             validate_gradient_pair_length(gradients, active_dataset.row_count())?;
             if cfg!(debug_assertions) {
                 validate_gradient_pairs(gradients, active_dataset.row_count())?;
@@ -3514,6 +3573,7 @@ impl Trainer {
                             era_tree_ctx,
                             raw_fv,
                             active_dataset.factor_exposures.as_ref(),
+                            benchmark_split_round.as_ref(),
                             colsample_bynode,
                         )?
                     } else {
@@ -3534,6 +3594,7 @@ impl Trainer {
                             era_tree_ctx,
                             raw_fv,
                             active_dataset.factor_exposures.as_ref(),
+                            benchmark_split_round.as_ref(),
                             colsample_bynode,
                         )?
                     })
@@ -3568,8 +3629,11 @@ impl Trainer {
                 break;
             }
 
+            // Quantile leaf refinement re-fits leaves to the raw residuals,
+            // which would undo benchmark steering, so it is skipped then.
             if let Some(alpha) = objective.quantile_alpha()
                 && !has_active_exposure_penalty(&self.params)
+                && !self.benchmark.as_ref().is_some_and(|b| b.steer_gradients)
             {
                 let morph_scale_context = morph_state
                     .as_ref()

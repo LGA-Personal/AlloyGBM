@@ -116,6 +116,18 @@ pub struct FactorSplitContext<'a> {
     pub exposures: &'a FactorExposureMatrix,
     pub row_indices: &'a [u32],
     pub factor_penalty: f32,
+    /// Benchmark-orthogonal split penalty: when set, `exposures` hold the
+    /// benchmark coefficients and the penalty is on the split's *added*
+    /// exposure outside `[low, high]` instead of its whole exposure.
+    pub benchmark: Option<BenchmarkSplitTerms<'a>>,
+}
+
+/// Per-column exposure interval a split may add without penalty, in units
+/// of unscaled (pre-learning-rate) leaf values.
+#[derive(Debug, Clone, Copy)]
+pub struct BenchmarkSplitTerms<'a> {
+    pub low: &'a [f32],
+    pub high: &'a [f32],
 }
 
 /// Per-round context for morph-gain split selection.

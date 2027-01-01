@@ -17,6 +17,7 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
+use crate::benchmark::BenchmarkSplitRound;
 use crate::colsample::{ColsampleBynode, filter_histograms_for_node};
 use crate::error::{EngineError, EngineResult};
 use crate::morph_state::MorphTreeContext;
@@ -31,6 +32,22 @@ use crate::trainer::monotone::{
     monotone_constraint_for_feature, reconstruct_bounded_child,
 };
 use crate::trainer::validate::{factor_split_context_for_node, validate_training_alignment};
+
+/// The split-penalty context for a node: the benchmark penalty when it is
+/// active this round, otherwise the factor `split_penalty` neutralization.
+fn node_factor_context<'a>(
+    params: &TrainParams,
+    binned_matrix: &'a BinnedMatrix,
+    factor_exposures: Option<&'a FactorExposureMatrix>,
+    row_indices: &'a [u32],
+    benchmark_split: Option<&'a BenchmarkSplitRound<'_>>,
+    local_node_id: u32,
+) -> Option<FactorSplitContext<'a>> {
+    if let Some(round) = benchmark_split {
+        return round.context_for_node(binned_matrix, row_indices, local_node_id);
+    }
+    factor_split_context_for_node(params, binned_matrix, factor_exposures, row_indices)
+}
 use crate::traits::{BackendOps, HistogramExecution};
 use crate::tree_node::{encode_tree_node_id, left_child_node_id, right_child_node_id};
 use crate::types::{
@@ -133,6 +150,7 @@ struct LevelProposalContext<'a, B> {
     raw_feature_values: &'a [f32],
     feature_scaler: &'a LinearFeatureScaler,
     factor_exposures: Option<&'a FactorExposureMatrix>,
+    benchmark_split: Option<&'a BenchmarkSplitRound<'a>>,
     constraint_index: Option<&'a InteractionConstraintIndex>,
     colsample_bynode: Option<ColsampleBynode>,
     histogram_execution: HistogramExecution,
@@ -592,11 +610,13 @@ fn propose_level_node<B: BackendOps>(
     } = active_node;
     let node_id = encode_tree_node_id(context.round_index, local_node_id)?;
     let node = NodeSlice::new(node_id, row_indices)?;
-    let factor_context = factor_split_context_for_node(
+    let factor_context = node_factor_context(
         context.params,
         context.binned_matrix,
         context.factor_exposures,
         &node.row_indices,
+        context.benchmark_split,
+        local_node_id,
     );
     let parent_row_count = node.row_indices.len();
 
@@ -1021,6 +1041,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
     era: Option<EraTreeContext<'_>>,
     raw_feature_values: &[f32],
     factor_exposures: Option<&FactorExposureMatrix>,
+    benchmark_split: Option<&BenchmarkSplitRound<'_>>,
     colsample_bynode: Option<ColsampleBynode>,
 ) -> EngineResult<(Vec<TrainedStump>, IterationStopReason)> {
     let mut candidate_round_stumps = Vec::new();
@@ -1110,6 +1131,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
             raw_feature_values,
             feature_scaler: &feature_scaler,
             factor_exposures,
+            benchmark_split,
             constraint_index: constraint_index.as_ref(),
             colsample_bynode,
             histogram_execution,
@@ -1315,6 +1337,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
     era: Option<EraTreeContext<'_>>,
     raw_feature_values: &[f32],
     factor_exposures: Option<&FactorExposureMatrix>,
+    benchmark_split: Option<&BenchmarkSplitRound<'_>>,
     colsample_bynode: Option<ColsampleBynode>,
 ) -> EngineResult<(Vec<TrainedStump>, IterationStopReason)> {
     let max_leaves = controls.max_leaves.unwrap_or(usize::MAX);
@@ -1348,11 +1371,13 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
     if let Some(idx) = constraint_index.as_ref() {
         node_active_groups.insert(0, idx.root_active_groups());
     }
-    let root_factor_context = factor_split_context_for_node(
+    let root_factor_context = node_factor_context(
         params,
         binned_matrix,
         factor_exposures,
         &root_node.row_indices,
+        benchmark_split,
+        0,
     );
     let root_filtered_storage = filter_histograms_for_node(
         &root_histograms,
@@ -1817,11 +1842,13 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
             };
 
             // Find best split for each child and enqueue if valid.
-            let smaller_factor_context = factor_split_context_for_node(
+            let smaller_factor_context = node_factor_context(
                 params,
                 binned_matrix,
                 factor_exposures,
                 &smaller_node.row_indices,
+                benchmark_split,
+                smaller_local,
             );
             let smaller_filtered_storage = filter_histograms_for_node(
                 &smaller_histograms,
@@ -1875,11 +1902,13 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
             }
 
             let larger_node = NodeSlice::new(larger_node_id, larger_indices)?;
-            let larger_factor_context = factor_split_context_for_node(
+            let larger_factor_context = node_factor_context(
                 params,
                 binned_matrix,
                 factor_exposures,
                 &larger_node.row_indices,
+                benchmark_split,
+                larger_local,
             );
             let larger_filtered_storage = filter_histograms_for_node(
                 &larger_histograms,

@@ -51,8 +51,9 @@ pub(crate) use factor::{
 
 mod split_options;
 pub use split_options::{
-    CategoricalFeatureInfo, EraSplitContext, FactorSplitContext, LinearContext, MorphContext,
-    PreparedLinearSplit, SplitNoise, SplitSelectionOptions, SplitShortlist, feature_weighted_gain,
+    BenchmarkSplitTerms, CategoricalFeatureInfo, EraSplitContext, FactorSplitContext,
+    LinearContext, MorphContext, PreparedLinearSplit, SplitNoise, SplitSelectionOptions,
+    SplitShortlist, feature_weighted_gain,
 };
 
 mod traits;
