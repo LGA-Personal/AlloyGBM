@@ -166,6 +166,56 @@ full agreement more easily.
 Era splitting rebuilds per-era histograms at every node, so fits are typically
 3 to 9 times slower. The saved model format is unchanged.
 
+## Benchmark-orthogonal boosting
+
+Use this when you already have a prediction set, a submodel, a factor or a
+benchmark, and you want the model to find signal that it does not already
+carry. Instead of neutralizing the target or the inputs before training, each
+tree is built so that its output is orthogonal to the benchmark.
+
+```python
+model = GBMRegressor(benchmark_mode="leaf", benchmark_budget=0.0)
+model.fit(X, y, eras=eras, benchmark=benchmark_predictions)
+```
+
+`benchmark` is a 1-D array, or a 2-D array with one column per benchmark
+(every column is handled at once). `eras` (or `time_index` when `eras` is
+omitted) gives each row's period; without either the whole training set is
+one period.
+
+**What is kept at zero.** Within each era the benchmark is standardized, and
+the model's *exposure* is the era-mean of its within-era covariance with it.
+With `benchmark_mode="leaf"`, every tree grows its splits as usual; then its
+leaf values are moved as little as possible (in the Newton metric the tree was
+fitted with) so that the tree's exposure fits the budget. With a zero budget
+every tree, and so the whole model, has exactly zero exposure: its era-mean
+correlation with the benchmark is zero. Exact zero inside every single era is
+not generally possible (a tree has far fewer leaves than there are eras), so
+individual eras still scatter around zero by about the noise of an era's
+sample size.
+
+**`benchmark_budget`** sets how much benchmark correlation the model may keep.
+Each value is a cap on the model's era-mean correlation with the benchmark:
+
+| Value | Meaning |
+| --- | --- |
+| `0.0` (default) | Strictly orthogonal. |
+| `0.2` | The model's era-mean correlation stays within ±0.2. |
+| `(0.0, 0.5)` | The cap moves linearly from the first tree to the last: strict early, looser late. `(0.5, 0.0)` is the reverse, and the late trees pull the model back to orthogonal. |
+| `[0.0, 0.0, 0.1, ...]` | The cap after each tree; the last value repeats. |
+| `lambda i, n: ...` | Any schedule, called with the tree index and the number of trees. |
+| `{"target_corr": 0.3}` | Adaptive: each tree's budget is set from the model so far, so the model's correlation stays at 0.3. Negative targets are allowed. |
+
+The cap is on the model, not on each tree: boosting keeps chasing whatever
+part of the residual the benchmark explains, so a fixed allowance per tree
+adds up until the model is as exposed as a plain one.
+
+Training-set exposure is exact; on new data the correlation is close to zero
+only as far as the benchmark's relationship with the features holds there.
+The benchmark is needed only for `fit`, not for prediction. `GBMRegressor` and
+binary `GBMClassifier` (on the raw margin) are supported; `GBMRanker`,
+multiclass, DART, linear leaves and monotone constraints are not.
+
 ## Quantized gradients
 
 `quantized_grad=True` builds split histograms from gradients stochastically

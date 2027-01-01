@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- **Benchmark-orthogonal boosting** (`benchmark_mode="leaf"`,
+  `benchmark_budget`, `fit(..., benchmark=B)`): finds signal that an existing
+  prediction set does not already carry, inside the boosting loop instead of
+  by neutralizing the target first. Each tree's leaf values are re-solved so
+  its era-mean covariance with the (era-standardized) benchmark fits a budget.
+  The budget caps the model's era-mean correlation with the benchmark and can
+  be fixed (`0.0` is strictly orthogonal), scheduled across trees, or adaptive
+  (`{"target_corr": c}`). Supports several benchmark columns and sample
+  weights, on `GBMRegressor` and binary `GBMClassifier`. Off by default;
+  default fits are unchanged.
+
 ## 1.1.1 (2026-12-31)
 
 Two changes in this release can change results for existing code: missing
