@@ -444,7 +444,9 @@ class GBMRanker(_GBMEstimatorCore):
             f"era_split_min_eras={self.era_split_min_eras}, "
             f"era_split_beta={self.era_split_beta}, "
             f"era_split_directional_power={self.era_split_directional_power}, "
-            f"categorical_encoding_folds={self.categorical_encoding_folds}"
+            f"categorical_encoding_folds={self.categorical_encoding_folds}, "
+            f"benchmark_mode='{self.benchmark_mode}', "
+            f"benchmark_budget={self.benchmark_budget!r}"
             ")"
         )
 

@@ -114,6 +114,10 @@ class _PersistenceMixin:
             self.era_split_beta = 0.0
         if not hasattr(self, "era_split_directional_power"):
             self.era_split_directional_power = 1.0
+        if not hasattr(self, "benchmark_mode"):
+            self.benchmark_mode = "none"
+        if not hasattr(self, "benchmark_budget"):
+            self.benchmark_budget = 0.0
         if not hasattr(self, "categorical_encoding_folds"):
             # Models saved before out-of-fold encoding refit as they trained.
             self.categorical_encoding_folds = 0

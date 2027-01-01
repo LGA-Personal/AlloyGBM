@@ -120,6 +120,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         factor_exposures: object | None = None,
         time_limit: float | None = None,
         callbacks: object | None = None,
+        benchmark: object | None = None,
     ) -> "GBMClassifier":
         """Fit the classifier.
 
@@ -239,6 +240,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             factor_exposures=factor_exposures,
             time_limit=remaining,
             callbacks=callbacks,
+            benchmark=benchmark,
         )
         self.classes_ = np.asarray(sorted_classes)
         self.n_classes_ = n_classes
@@ -725,7 +727,9 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             f"era_split_min_eras={self.era_split_min_eras}, "
             f"era_split_beta={self.era_split_beta}, "
             f"era_split_directional_power={self.era_split_directional_power}, "
-            f"categorical_encoding_folds={self.categorical_encoding_folds}"
+            f"categorical_encoding_folds={self.categorical_encoding_folds}, "
+            f"benchmark_mode='{self.benchmark_mode}', "
+            f"benchmark_budget={self.benchmark_budget!r}"
             ")"
         )
 
