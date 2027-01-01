@@ -14,11 +14,17 @@
   (`{"target_corr": c}`). Supports several benchmark columns and sample
   weights, on `GBMRegressor` and binary `GBMClassifier`. Off by default;
   default fits are unchanged.
-- **Benchmark-aware split search** (`benchmark_mode="split"` or `"both"`,
-  `benchmark_split_penalty`): subtracts a penalty for the benchmark exposure a
-  candidate split would add beyond the budget, so trees prefer directions the
-  benchmark misses; `"both"` adds the exact leaf projection on top. The
-  strength can vary by depth.
+- **Benchmark-aware split search** (`benchmark_mode="split"` or `"both"`):
+  before each tree, removes from the gradients, within each era, the part of
+  the benchmark direction that the budget leaves no room for, so trees look
+  for signal the benchmark misses while the model's own exposure stays visible
+  to later trees. For squared error with a zero budget this reproduces fitting
+  the per-era neutralized target, without changing `y`; it also follows
+  budgets, schedules and target correlations, and works for binary
+  classification. `"both"` adds the exact leaf projection. An optional gain
+  penalty (`benchmark_split_penalty`, off by default) can vary by depth.
+  Steering skips quantile leaf refinement and the binary auto policy's extra
+  Newton steps.
 
 ## 1.1.1 (2026-12-31)
 

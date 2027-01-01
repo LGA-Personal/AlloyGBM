@@ -212,31 +212,38 @@ adds up until the model is as exposed as a plain one.
 
 **Choosing splits, not just leaves.** `benchmark_mode="leaf"` keeps the usual
 split search, so trees still spend splits on directions the benchmark already
-explains and the projection then shrinks them. `benchmark_mode="split"`
-instead subtracts a penalty from each candidate split's gain for the exposure
-the split would add beyond the budget, so trees prefer directions the
-benchmark misses. `benchmark_mode="both"` does both: the penalty shapes the
-splits and the leaf projection then makes the budget exact. On its own the
-penalty only steers; it does not guarantee the budget.
+explains, and the projection then shrinks them. `benchmark_mode="split"`
+steers the split search instead: before each tree, within each era, it
+removes from the gradients the part of the benchmark direction that the budget
+does not leave room for, so the tree looks for what the benchmark misses. The
+model's own accidental exposure stays visible, so later trees correct it.
+`benchmark_mode="both"` steers the splits and then applies the exact leaf
+projection, and is the usual choice when the budget must hold exactly.
 
-`benchmark_split_penalty` sets the penalty's strength. At `1.0` a split that
-lines up fully with the benchmark loses about half its gain; from about `2.0`
-such splits are never taken. Partly aligned splits lose less. It can vary by
-depth: `(root, deepest)` moves linearly from the root to the deepest level
+For squared error with a zero budget, steering is the in-loop form of fitting
+the target neutralized against the benchmark in each era (the two give nearly
+the same model). Steering goes further: it follows a budget, a schedule or a
+target correlation, works for binary classification, and leaves `y` and `X`
+untouched. Steering alone only approximately meets the budget; the projection
+in `"both"` makes it exact, at some cost in out-of-sample signal (see the
+evaluation in the project's research notes).
+
+`benchmark_split_penalty` (default `0.0`, off) adds a gain penalty in the split
+search for the exposure a candidate split would add beyond the budget. At
+`1.0` a split that lines up fully with the benchmark loses about half its gain;
+from about `2.0` such splits are not taken. It can vary by depth:
+`(root, deepest)` moves linearly from the root to the deepest level
 (`max_depth`, or 6 levels when `max_depth` is not a number), and a list gives
-one value per depth with the last value repeating for deeper nodes. For
-example `(0.0, 5.0)` lets the first splits of each tree follow the benchmark
-and keeps the later, finer splits away from it. The penalty uses the model's
-correlation so far to convert the budget, so under a positive cap the first
-tree's splits are kept orthogonal.
+one value per depth, the last value repeating. In our tests it added little on
+top of steering and slows fitting, so it is off by default.
 
 Training-set exposure is exact; on new data the correlation is close to zero
 only as far as the benchmark's relationship with the features holds there.
 The benchmark is needed only for `fit`, not for prediction. `GBMRegressor` and
 binary `GBMClassifier` (on the raw margin) are supported; `GBMRanker`,
-multiclass, DART, linear leaves and monotone constraints are not. The split
-penalty also does not combine with era splitting, `split_penalty` factor
-neutralization or quantized gradients.
+multiclass, DART, linear leaves and monotone constraints are not. The
+optional gain penalty also does not combine with era splitting,
+`split_penalty` factor neutralization or quantized gradients.
 
 ## Quantized gradients
 

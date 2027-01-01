@@ -305,8 +305,9 @@ from `time_index` when `eras` is omitted.
 
 `benchmark_mode: str = "none"`
 : `"leaf"` re-solves each tree's leaf values so its benchmark exposure fits
-  the budget; `"split"` penalizes splits that add exposure beyond it;
-  `"both"` does both.
+  the budget; `"split"` steers the split search by removing, per era, the
+  benchmark direction the budget leaves no room for from each round's
+  gradients; `"both"` does both.
 
 `benchmark_budget: float | tuple | list | callable | dict = 0.0`
 : Cap on the model's era-mean correlation with the benchmark: a number, a
@@ -314,9 +315,10 @@ from `time_index` when `eras` is omitted.
   callable `f(tree_index, n_trees)`, or `{"target_corr": c}` to hold the
   correlation at `c`.
 
-`benchmark_split_penalty: float | tuple | list = 1.0`
-: Strength of the `"split"`/`"both"` penalty: a number, `(root, deepest)`
-  linear over depth, or one value per depth.
+`benchmark_split_penalty: float | tuple | list = 0.0`
+: Optional gain penalty in `"split"`/`"both"` for exposure a split adds beyond
+  the budget: a number, `(root, deepest)` linear over depth, or one value per
+  depth. Off by default.
 
 ## MorphBoost and learning-rate schedules
 
