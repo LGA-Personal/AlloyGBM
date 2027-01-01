@@ -225,6 +225,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     init_continuous_feature_quantile_cuts: Option<&[Vec<f32>]>,
     max_fit_seconds: Option<f64>,
     eras: Option<Vec<i64>>,
+    benchmark: Option<alloygbm_engine::BenchmarkOrthogonalConfig>,
     round_observer: Option<std::sync::Arc<dyn alloygbm_engine::RoundObserver>>,
 ) -> Result<NativeTrainingResult, EngineError> {
     if !matches!(feature_bundling, "off" | "exact") {
@@ -611,6 +612,12 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     if let Some(era_values) = eras {
         trainer = trainer.with_era_ids(era_values);
     }
+    if benchmark.is_some() && num_classes.is_some_and(|k| k > 2) {
+        return Err(EngineError::NotImplemented(
+            "benchmark-orthogonal boosting is not supported for multiclass models".to_string(),
+        ));
+    }
+    trainer = trainer.with_benchmark_orthogonal(benchmark);
     let backend = CpuBackend;
     let native_start = Instant::now();
 
@@ -1250,6 +1257,7 @@ pub(crate) fn train_regression_artifact(
                 None, // init_continuous_feature_quantile_cuts
                 None, // max_fit_seconds
                 eras,
+                None, // benchmark
                 None, // round_observer
             )
             .map_err(engine_error_to_pyerr)
@@ -1517,6 +1525,7 @@ pub(crate) fn train_regression_artifact_dense(
                 None, // init_continuous_feature_quantile_cuts
                 None, // max_fit_seconds
                 eras,
+                None, // benchmark
                 None, // round_observer
             )
             .map_err(engine_error_to_pyerr)
@@ -1627,6 +1636,12 @@ pub(crate) fn train_regression_artifact_dense(
     era_split_beta=0.0,
     era_split_directional_power=1.0,
     eras=None::<Vec<i64>>,
+    benchmark_values=None::<Vec<f32>>,
+    benchmark_column_count=0,
+    benchmark_eras=None::<Vec<i64>>,
+    benchmark_mode="none",
+    benchmark_budget=None::<Vec<f32>>,
+    benchmark_target_corr=None::<f32>,
     round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1733,9 +1748,23 @@ pub(crate) fn train_regression_artifact_with_summary(
     era_split_beta: f32,
     era_split_directional_power: f32,
     eras: Option<Vec<i64>>,
+    benchmark_values: Option<Vec<f32>>,
+    benchmark_column_count: usize,
+    benchmark_eras: Option<Vec<i64>>,
+    benchmark_mode: &str,
+    benchmark_budget: Option<Vec<f32>>,
+    benchmark_target_corr: Option<f32>,
     round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
+    let benchmark_config = parse_benchmark_config(
+        benchmark_values,
+        benchmark_column_count,
+        benchmark_eras,
+        benchmark_mode,
+        benchmark_budget,
+        benchmark_target_corr,
+    )?;
     let round_observer = round_callback.map(PythonRoundObserver::new);
     let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
@@ -1906,6 +1935,7 @@ pub(crate) fn train_regression_artifact_with_summary(
                 init_continuous_feature_quantile_cuts.as_deref(),
                 max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
                 eras,
+                benchmark_config,
                 engine_round_observer,
             )
             .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
@@ -2087,6 +2117,12 @@ mod tests {
     era_split_beta=0.0,
     era_split_directional_power=1.0,
     eras=None::<Vec<i64>>,
+    benchmark_values=None::<Vec<f32>>,
+    benchmark_column_count=0,
+    benchmark_eras=None::<Vec<i64>>,
+    benchmark_mode="none",
+    benchmark_budget=None::<Vec<f32>>,
+    benchmark_target_corr=None::<f32>,
     round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -2196,9 +2232,23 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     era_split_beta: f32,
     era_split_directional_power: f32,
     eras: Option<Vec<i64>>,
+    benchmark_values: Option<Vec<f32>>,
+    benchmark_column_count: usize,
+    benchmark_eras: Option<Vec<i64>>,
+    benchmark_mode: &str,
+    benchmark_budget: Option<Vec<f32>>,
+    benchmark_target_corr: Option<f32>,
     round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
+    let benchmark_config = parse_benchmark_config(
+        benchmark_values,
+        benchmark_column_count,
+        benchmark_eras,
+        benchmark_mode,
+        benchmark_budget,
+        benchmark_target_corr,
+    )?;
     let round_observer = round_callback.map(PythonRoundObserver::new);
     let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
@@ -2350,6 +2400,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
                 init_continuous_feature_quantile_cuts.as_deref(),
                 max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
                 eras,
+                benchmark_config,
                 engine_round_observer,
             )
             .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
@@ -2491,6 +2542,12 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     era_split_beta=0.0,
     era_split_directional_power=1.0,
     eras=None::<Vec<i64>>,
+    benchmark_values=None::<Vec<f32>>,
+    benchmark_column_count=0,
+    benchmark_eras=None::<Vec<i64>>,
+    benchmark_mode="none",
+    benchmark_budget=None::<Vec<f32>>,
+    benchmark_target_corr=None::<f32>,
     round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -2600,9 +2657,23 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     era_split_beta: f32,
     era_split_directional_power: f32,
     eras: Option<Vec<i64>>,
+    benchmark_values: Option<Vec<f32>>,
+    benchmark_column_count: usize,
+    benchmark_eras: Option<Vec<i64>>,
+    benchmark_mode: &str,
+    benchmark_budget: Option<Vec<f32>>,
+    benchmark_target_corr: Option<f32>,
     round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
+    let benchmark_config = parse_benchmark_config(
+        benchmark_values,
+        benchmark_column_count,
+        benchmark_eras,
+        benchmark_mode,
+        benchmark_budget,
+        benchmark_target_corr,
+    )?;
     let round_observer = round_callback.map(PythonRoundObserver::new);
     let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
@@ -2760,6 +2831,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
                 init_continuous_feature_quantile_cuts.as_deref(),
                 max_fit_seconds.map(|limit| limit - fit_entry.elapsed().as_secs_f64()),
                 eras,
+                benchmark_config,
                 engine_round_observer,
             )
             .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
@@ -2804,4 +2876,44 @@ fn apply_era_split_params(
         era_split_directional_power,
     )?;
     Ok(())
+}
+
+/// Parse the opt-in benchmark-orthogonal boosting kwargs. `"none"` returns
+/// `None` so default fits are unchanged.
+fn parse_benchmark_config(
+    values: Option<Vec<f32>>,
+    column_count: usize,
+    eras: Option<Vec<i64>>,
+    mode: &str,
+    budget: Option<Vec<f32>>,
+    target_corr: Option<f32>,
+) -> PyResult<Option<alloygbm_engine::BenchmarkOrthogonalConfig>> {
+    let leaf_projection = match mode {
+        "none" => return Ok(None),
+        "leaf" => true,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "benchmark_mode must be 'none' or 'leaf', got '{other}'"
+            )));
+        }
+    };
+    let values =
+        values.ok_or_else(|| PyValueError::new_err("benchmark_mode requires benchmark values"))?;
+    let budget = match (budget, target_corr) {
+        (Some(_), Some(_)) => {
+            return Err(PyValueError::new_err(
+                "pass either a benchmark budget schedule or a target correlation, not both",
+            ));
+        }
+        (Some(schedule), None) => alloygbm_engine::BenchmarkBudget::Schedule(schedule),
+        (None, Some(target_corr)) => alloygbm_engine::BenchmarkBudget::Adaptive { target_corr },
+        (None, None) => alloygbm_engine::BenchmarkBudget::Schedule(vec![0.0]),
+    };
+    Ok(Some(alloygbm_engine::BenchmarkOrthogonalConfig {
+        values,
+        column_count,
+        eras,
+        leaf_projection,
+        budget,
+    }))
 }
