@@ -1916,6 +1916,7 @@ impl Trainer {
                                 era_tree_ctx,
                                 raw_feature_values,
                                 dataset.factor_exposures.as_ref(),
+                                None, // benchmark split penalty: single-output only
                                 // colsample_bynode is single-output-only in this PR;
                                 // the multiclass path stays unaffected regardless of
                                 // the configured rate (deferred parity follow-up).
@@ -1939,6 +1940,7 @@ impl Trainer {
                                 era_tree_ctx,
                                 raw_feature_values,
                                 dataset.factor_exposures.as_ref(),
+                                None, // benchmark split penalty: single-output only
                                 None,
                             )?
                         };
@@ -2850,7 +2852,7 @@ impl Trainer {
             && self.params.monotone_constraints.iter().all(|&c| c == 0)
             && gradient_neutralization_config(&self.params).is_none()
             && !has_active_exposure_penalty(&self.params)
-            && self.benchmark.is_none()
+            && !self.benchmark.as_ref().is_some_and(|b| b.leaf_projection)
         {
             crate::env::experiment_binary_leaf_newton_steps()
                 .unwrap_or(controls.auto_leaf_newton_steps)
@@ -2861,7 +2863,7 @@ impl Trainer {
         // builder, so the candidate predictions are replayed in full.
         let requires_full_replay =
             requires_full_prediction_replay(dart_params.is_some(), objective.quantile_alpha())
-                || self.benchmark.is_some();
+                || self.benchmark.as_ref().is_some_and(|b| b.leaf_projection);
         // v0.10.0: DART + warm_start is now supported. See the dart_state
         // seeding logic below — `dart_state.tree_weights` is initialized from
         // `warm_start.initial_dart_tree_weights` when present, falling back
@@ -3422,6 +3424,15 @@ impl Trainer {
                 })?;
             let sampled_row_count = root_row_indices.len();
             let gradients = &gradient_buffer;
+            let benchmark_split_round = benchmark_state.as_ref().and_then(|state| {
+                state.split_round(
+                    round_index,
+                    &predictions,
+                    self.params.learning_rate,
+                    gradients,
+                    &root_row_indices,
+                )
+            });
             validate_gradient_pair_length(gradients, active_dataset.row_count())?;
             if cfg!(debug_assertions) {
                 validate_gradient_pairs(gradients, active_dataset.row_count())?;
@@ -3509,6 +3520,7 @@ impl Trainer {
                             era_tree_ctx,
                             raw_fv,
                             active_dataset.factor_exposures.as_ref(),
+                            benchmark_split_round.as_ref(),
                             colsample_bynode,
                         )?
                     } else {
@@ -3529,6 +3541,7 @@ impl Trainer {
                             era_tree_ctx,
                             raw_fv,
                             active_dataset.factor_exposures.as_ref(),
+                            benchmark_split_round.as_ref(),
                             colsample_bynode,
                         )?
                     })

@@ -1516,6 +1516,7 @@ fn factor_split_penalty_reduces_factor_loaded_gain() {
         exposures: &exposures,
         row_indices: &node.row_indices,
         factor_penalty: 0.1,
+        benchmark: None,
     };
     let penalized = backend
         .best_split_with_factor_context(
@@ -1576,6 +1577,7 @@ fn morph_neutralization_split_penalty_reduces_factor_loaded_gain() {
         exposures: &exposures,
         row_indices: &node.row_indices,
         factor_penalty: 0.1,
+        benchmark: None,
     };
     let penalized = backend
         .best_split_morph_with_factor_context(
@@ -1662,6 +1664,7 @@ fn factor_split_penalty_rejects_malformed_factor_context() {
             exposures: &malformed,
             row_indices: &node.row_indices,
             factor_penalty: 0.1,
+            benchmark: None,
         };
 
         let err = backend
@@ -4163,6 +4166,7 @@ fn dro_factor_and_morph_combinations_retain_scalar_fallbacks() {
         exposures: &exposures,
         row_indices: &node.row_indices,
         factor_penalty: 0.1,
+        benchmark: None,
     };
     let factor_routed = with_histogram_feature(&feature, |view| {
         CpuBackend::best_split_for_feature(view, 13, options, Some(&factor_context))

@@ -52,11 +52,12 @@
 
 use std::collections::HashMap;
 
-use alloygbm_core::{BinnedMatrix, GradientPair, LeafValue};
+use alloygbm_core::{BinnedMatrix, FactorExposureMatrix, GradientPair, LeafValue};
 use rayon::prelude::*;
 
 use crate::error::{EngineError, EngineResult};
 use crate::round::binned_split_went_left;
+use crate::split_options::{BenchmarkSplitTerms, FactorSplitContext};
 use crate::tree_node::{decode_tree_node_id, left_child_node_id, right_child_node_id};
 use crate::types::TrainedStump;
 
@@ -116,6 +117,9 @@ pub struct BenchmarkOrthogonalConfig {
     /// Re-solve each tree's leaf values under the budget.
     pub leaf_projection: bool,
     pub budget: BenchmarkBudget,
+    /// Split-search penalty strength by node depth (`split_penalty[d]` for
+    /// depth `d`, the last value repeating). Empty or all zero: off.
+    pub split_penalty: Vec<f32>,
 }
 
 impl BenchmarkOrthogonalConfig {
@@ -139,6 +143,15 @@ impl BenchmarkOrthogonalConfig {
                 "benchmark must contain only finite values".to_string(),
             ));
         }
+        if self
+            .split_penalty
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0)
+        {
+            return Err(EngineError::InvalidConfig(
+                "benchmark split penalty values must be finite and >= 0".to_string(),
+            ));
+        }
         if let Some(eras) = &self.eras
             && eras.len() != row_count
         {
@@ -152,7 +165,11 @@ impl BenchmarkOrthogonalConfig {
 
     /// `true` when the config changes training at all.
     pub fn is_active(&self) -> bool {
-        self.leaf_projection
+        self.leaf_projection || self.split_penalty_active()
+    }
+
+    pub fn split_penalty_active(&self) -> bool {
+        self.split_penalty.iter().any(|&v| v > 0.0)
     }
 }
 
@@ -179,6 +196,59 @@ pub(crate) struct BenchmarkState {
     row_weights: Option<Vec<f32>>,
     leaf_projection: bool,
     budget: BenchmarkBudget,
+    split_penalty: Vec<f32>,
+    /// `a_ik` as f32 for the split search; `None` when the penalty is off.
+    split_exposures: Option<FactorExposureMatrix>,
+}
+
+/// One round's benchmark split-penalty inputs, shared by every node.
+#[derive(Debug, Clone)]
+pub(crate) struct BenchmarkSplitRound<'a> {
+    exposures: &'a FactorExposureMatrix,
+    low: Vec<f32>,
+    high: Vec<f32>,
+    penalty_by_depth: &'a [f32],
+    hess_total: f32,
+    root_row_count: usize,
+}
+
+impl<'a> BenchmarkSplitRound<'a> {
+    /// The split context for the node with heap-style `local_node_id`, or
+    /// `None` when the penalty at its depth is zero.
+    pub(crate) fn context_for_node<'b>(
+        &'b self,
+        binned_matrix: &'b BinnedMatrix,
+        row_indices: &'b [u32],
+        local_node_id: u32,
+    ) -> Option<FactorSplitContext<'b>>
+    where
+        'a: 'b,
+    {
+        let depth = (local_node_id + 1).ilog2() as usize;
+        let penalty = *self
+            .penalty_by_depth
+            .get(depth)
+            .or(self.penalty_by_depth.last())?;
+        if penalty <= 0.0 {
+            return None;
+        }
+        // The backend computes `factor_penalty * excess^2 / node_rows`. A
+        // split's exposure scales with the node's share of the rows while its
+        // gain scales with the node's hessian, so the penalty is scaled by
+        // `hess_total * root_rows / node_rows` overall: then `penalty = 1`
+        // costs a split fully aligned with the benchmark roughly its whole
+        // gain at every depth.
+        Some(FactorSplitContext {
+            binned_matrix,
+            exposures: self.exposures,
+            row_indices,
+            factor_penalty: penalty * self.hess_total * self.root_row_count as f32,
+            benchmark: Some(BenchmarkSplitTerms {
+                low: &self.low,
+                high: &self.high,
+            }),
+        })
+    }
 }
 
 impl BenchmarkState {
@@ -276,6 +346,18 @@ impl BenchmarkState {
                 coefficients[i * m + k] = scale * z;
             }
         }
+        let split_exposures = if config.split_penalty_active() {
+            Some(
+                FactorExposureMatrix::new(
+                    row_count,
+                    m,
+                    coefficients.iter().map(|&a| a as f32).collect(),
+                )
+                .map_err(EngineError::Core)?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             column_count: m,
             coefficients,
@@ -284,6 +366,37 @@ impl BenchmarkState {
             row_weights: sample_weights.map(<[f32]>::to_vec),
             leaf_projection: config.leaf_projection,
             budget: config.budget.clone(),
+            split_penalty: config.split_penalty.clone(),
+            split_exposures,
+        })
+    }
+
+    /// Split-penalty inputs for round `round`, or `None` when the penalty
+    /// is off. The allowed interval comes from the budget with the ensemble
+    /// as it stands before the tree, in unscaled (pre-learning-rate) units.
+    pub(crate) fn split_round(
+        &self,
+        round: usize,
+        ensemble: &[f32],
+        learning_rate: f32,
+        gradients: &[GradientPair],
+        root_rows: &[u32],
+    ) -> Option<BenchmarkSplitRound<'_>> {
+        let exposures = self.split_exposures.as_ref()?;
+        let zeros = vec![0.0_f32; ensemble.len()];
+        let interval = self.budget_interval(round, ensemble, &zeros);
+        let lr = f64::from(learning_rate.max(f32::MIN_POSITIVE));
+        let hess_total: f64 = root_rows
+            .iter()
+            .map(|&row| f64::from(gradients[row as usize].hess))
+            .sum();
+        Some(BenchmarkSplitRound {
+            exposures,
+            low: interval.iter().map(|&(lo, _)| (lo / lr) as f32).collect(),
+            high: interval.iter().map(|&(_, hi)| (hi / lr) as f32).collect(),
+            penalty_by_depth: &self.split_penalty,
+            hess_total: hess_total as f32,
+            root_row_count: root_rows.len(),
         })
     }
 
@@ -737,6 +850,7 @@ mod tests {
                 eras: Some(eras),
                 leaf_projection: true,
                 budget,
+                split_penalty: Vec::new(),
             },
             None,
             None,

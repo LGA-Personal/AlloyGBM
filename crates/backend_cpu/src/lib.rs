@@ -1782,12 +1782,19 @@ impl CpuBackend {
                 {
                     let left_leaf_value = -left_grad_for_gain / left_denom;
                     let right_leaf_value = -right_grad_for_gain / right_denom;
+                    let benchmark = ctx.benchmark.map(|terms| {
+                        let parent_leaf_value = (left_denom * left_leaf_value
+                            + right_denom * right_leaf_value)
+                            / (left_denom + right_denom);
+                        (terms, parent_leaf_value)
+                    });
                     gain -= scratch.numeric_prefix_penalty(
                         candidate.default_left,
                         left_leaf_value,
                         right_leaf_value,
                         ctx.factor_penalty,
                         ctx.row_indices.len(),
+                        benchmark,
                     );
                 }
 
@@ -2182,12 +2189,19 @@ impl CpuBackend {
                 {
                     let left_leaf_value = -left_grad_for_gain / left_denom;
                     let right_leaf_value = -right_grad_for_gain / right_denom;
+                    let benchmark = ctx.benchmark.map(|terms| {
+                        let parent_leaf_value = (left_denom * left_leaf_value
+                            + right_denom * right_leaf_value)
+                            / (left_denom + right_denom);
+                        (terms, parent_leaf_value)
+                    });
                     gain -= scratch.categorical_prefix_penalty(
                         candidate.default_left,
                         left_leaf_value,
                         right_leaf_value,
                         ctx.factor_penalty,
                         ctx.row_indices.len(),
+                        benchmark,
                     );
                 }
 
