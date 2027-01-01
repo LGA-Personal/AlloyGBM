@@ -2898,7 +2898,9 @@ fn parse_benchmark_config(
     target_corr: Option<f32>,
     split_penalty: Option<Vec<f32>>,
 ) -> PyResult<Option<alloygbm_engine::BenchmarkOrthogonalConfig>> {
-    let (leaf_projection, uses_split_penalty) = match mode {
+    // "split" steers the split search (gradient steering plus the optional
+    // gain penalty); "both" adds the exact leaf projection.
+    let (leaf_projection, steers_splits) = match mode {
         "none" => return Ok(None),
         "leaf" => (true, false),
         "split" => (false, true),
@@ -2909,8 +2911,8 @@ fn parse_benchmark_config(
             )));
         }
     };
-    let split_penalty = if uses_split_penalty {
-        split_penalty.unwrap_or_else(|| vec![1.0])
+    let split_penalty = if steers_splits {
+        split_penalty.unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -2932,6 +2934,7 @@ fn parse_benchmark_config(
         eras,
         leaf_projection,
         budget,
+        steer_gradients: steers_splits,
         split_penalty,
     }))
 }

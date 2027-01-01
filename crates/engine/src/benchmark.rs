@@ -117,8 +117,12 @@ pub struct BenchmarkOrthogonalConfig {
     /// Re-solve each tree's leaf values under the budget.
     pub leaf_projection: bool,
     pub budget: BenchmarkBudget,
-    /// Split-search penalty strength by node depth (`split_penalty[d]` for
-    /// depth `d`, the last value repeating). Empty or all zero: off.
+    /// Steer the split search: before each tree, remove from the gradients
+    /// the per-era benchmark direction that the budget does not allow the
+    /// model to move along, so splits are found on what the benchmark misses.
+    pub steer_gradients: bool,
+    /// Extra split-search penalty strength by node depth (`split_penalty[d]`
+    /// for depth `d`, the last value repeating). Empty or all zero: off.
     pub split_penalty: Vec<f32>,
 }
 
@@ -165,7 +169,7 @@ impl BenchmarkOrthogonalConfig {
 
     /// `true` when the config changes training at all.
     pub fn is_active(&self) -> bool {
-        self.leaf_projection || self.split_penalty_active()
+        self.leaf_projection || self.steer_gradients || self.split_penalty_active()
     }
 
     pub fn split_penalty_active(&self) -> bool {
@@ -199,6 +203,9 @@ pub(crate) struct BenchmarkState {
     split_penalty: Vec<f32>,
     /// `a_ik` as f32 for the split search; `None` when the penalty is off.
     split_exposures: Option<FactorExposureMatrix>,
+    /// Era-standardized benchmark `z_ik` (row-major) for gradient steering;
+    /// `None` when steering is off.
+    standardized: Option<Vec<f32>>,
 }
 
 /// One round's benchmark split-penalty inputs, shared by every node.
@@ -334,6 +341,7 @@ impl BenchmarkState {
             }
         }
         let mut coefficients = vec![0.0_f64; row_count * m];
+        let mut standardized = config.steer_gradients.then(|| vec![0.0_f32; row_count * m]);
         for i in 0..row_count {
             let e = era_of_row[i] as usize;
             if era_weight[e] <= 0.0 {
@@ -344,6 +352,9 @@ impl BenchmarkState {
                 let z = (f64::from(config.values[i * m + k]) - era_mean[e * m + k])
                     * era_inv_sd[e * m + k];
                 coefficients[i * m + k] = scale * z;
+                if let Some(zs) = standardized.as_mut() {
+                    zs[i * m + k] = z as f32;
+                }
             }
         }
         let split_exposures = if config.split_penalty_active() {
@@ -368,7 +379,132 @@ impl BenchmarkState {
             budget: config.budget.clone(),
             split_penalty: config.split_penalty.clone(),
             split_exposures,
+            standardized,
         })
+    }
+
+    /// Remove from `gradients`, within each era, the part of each benchmark
+    /// direction that the round's budget does not allow the next tree to
+    /// move along. Hessians are untouched; rows with zero hessian keep zero
+    /// gradient. Returns the number of columns (partly) projected out.
+    pub(crate) fn steer_gradients(
+        &self,
+        round: usize,
+        ensemble: &[f32],
+        gradients: &mut [GradientPair],
+        learning_rate: f32,
+    ) -> EngineResult<usize> {
+        let Some(z) = self.standardized.as_ref() else {
+            return Ok(0);
+        };
+        let m = self.column_count;
+        let row_count = gradients.len();
+        if ensemble.len() != row_count || z.len() != row_count * m {
+            return Err(EngineError::ContractViolation(
+                "benchmark gradient steering inputs do not match the row count".to_string(),
+            ));
+        }
+        let zeros = vec![0.0_f32; row_count];
+        let interval = self.budget_interval(round, ensemble, &zeros);
+        // The tree fits the Newton pseudo-response `u = -g/h`. Removing a
+        // share `r` of the benchmark part of `F + u` changes the exposure
+        // the next tree would add from `lr * M(u)` to
+        // `lr * (M(u) - r * M(F + u))`. Pick the smallest share in [0, 1]
+        // that lands that inside the round's budget; the leaf projection
+        // (when on) then makes the budget exact.
+        let lr = f64::from(learning_rate);
+        let mut response = vec![0.0_f32; row_count];
+        for (i, g) in gradients.iter().enumerate() {
+            if g.hess > 0.0 {
+                response[i] = -g.grad / g.hess;
+            }
+        }
+        let exposure_u = self.exposure(&response);
+        let exposure_f = self.exposure(ensemble);
+        let mut active = Vec::new();
+        let mut remove_share = Vec::new();
+        for k in 0..m {
+            let (lo, hi) = interval[k];
+            let added = lr * exposure_u[k];
+            if added >= lo && added <= hi {
+                continue;
+            }
+            let total = exposure_f[k] + exposure_u[k];
+            if total.abs() < 1e-300 || lr <= 0.0 {
+                continue;
+            }
+            let wanted = added.clamp(lo, hi);
+            let share = ((added - wanted) / (lr * total)).clamp(0.0, 1.0);
+            if share > 0.0 {
+                active.push(k);
+                remove_share.push(share);
+            }
+        }
+        let s = active.len();
+        if s == 0 {
+            return Ok(0);
+        }
+        // Newton form of "fit the target's orthogonal part": the tree fits
+        // the pseudo-response `u = -g/h` with weights `h`, so the new total
+        // `F + u` has its benchmark part (h-weighted, per era, with an era
+        // intercept) removed by subtracting `h * Z * gamma` from the
+        // gradient, where `gamma` regresses `F + u = F - g/h` on `[1, Z]`.
+        // For squared error this is exactly the gradient of the target
+        // neutralized per era, while the model's own accidental exposure
+        // stays visible to later trees.
+        let e_count = self.era_count;
+        let cols = s + 1; // intercept + active columns
+        let mut gram = vec![0.0_f64; e_count * cols * cols];
+        let mut rhs = vec![0.0_f64; e_count * cols];
+        let mut basis = vec![0.0_f64; cols];
+        for (i, g) in gradients.iter().enumerate() {
+            if g.hess <= 0.0 {
+                continue;
+            }
+            let e = self.era_of_row[i] as usize;
+            let h = f64::from(g.hess);
+            let response = f64::from(ensemble[i]) - f64::from(g.grad) / h;
+            basis[0] = 1.0;
+            for (a, &ka) in active.iter().enumerate() {
+                basis[a + 1] = f64::from(z[i * m + ka]);
+            }
+            let gram_e = &mut gram[e * cols * cols..(e + 1) * cols * cols];
+            for a in 0..cols {
+                rhs[e * cols + a] += h * basis[a] * response;
+                for b in 0..cols {
+                    gram_e[a * cols + b] += h * basis[a] * basis[b];
+                }
+            }
+        }
+        let mut gamma = vec![0.0_f64; e_count * cols];
+        for e in 0..e_count {
+            let gram_e = &mut gram[e * cols * cols..(e + 1) * cols * cols];
+            let trace: f64 = (0..cols).map(|a| gram_e[a * cols + a]).sum();
+            if trace <= 0.0 {
+                continue;
+            }
+            for a in 0..cols {
+                gram_e[a * cols + a] += 1e-10 * trace;
+            }
+            let mut r_e = rhs[e * cols..(e + 1) * cols].to_vec();
+            let solved = solve_dense(gram_e, &mut r_e, cols)?;
+            gamma[e * cols..(e + 1) * cols].copy_from_slice(&solved);
+        }
+        for (i, g) in gradients.iter_mut().enumerate() {
+            if g.hess <= 0.0 {
+                continue;
+            }
+            let e = self.era_of_row[i] as usize;
+            let mut benchmark_part = 0.0_f64;
+            for (a, &ka) in active.iter().enumerate() {
+                benchmark_part +=
+                    remove_share[a] * f64::from(z[i * m + ka]) * gamma[e * cols + a + 1];
+            }
+            // Removing `benchmark_part` from the pseudo-response adds
+            // `h * benchmark_part` to the gradient.
+            g.grad = (f64::from(g.grad) + f64::from(g.hess) * benchmark_part) as f32;
+        }
+        Ok(s)
     }
 
     /// Split-penalty inputs for round `round`, or `None` when the penalty
@@ -454,13 +590,9 @@ impl BenchmarkState {
         ensemble: &[f32],
         tree_scores: &[f32],
     ) -> Vec<(f64, f64)> {
-        let m = self.column_count;
         match &self.budget {
             BenchmarkBudget::Schedule(schedule) => {
                 let cap = f64::from(schedule[round.min(schedule.len() - 1)]);
-                if cap == 0.0 {
-                    return vec![(0.0, 0.0); m];
-                }
                 let combined: Vec<f32> = ensemble
                     .iter()
                     .zip(tree_scores)
@@ -850,6 +982,7 @@ mod tests {
                 eras: Some(eras),
                 leaf_projection: true,
                 budget,
+                steer_gradients: false,
                 split_penalty: Vec::new(),
             },
             None,

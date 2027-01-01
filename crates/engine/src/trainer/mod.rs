@@ -2852,7 +2852,7 @@ impl Trainer {
             && self.params.monotone_constraints.iter().all(|&c| c == 0)
             && gradient_neutralization_config(&self.params).is_none()
             && !has_active_exposure_penalty(&self.params)
-            && !self.benchmark.as_ref().is_some_and(|b| b.leaf_projection)
+            && self.benchmark.is_none()
         {
             crate::env::experiment_binary_leaf_newton_steps()
                 .unwrap_or(controls.auto_leaf_newton_steps)
@@ -3363,6 +3363,16 @@ impl Trainer {
                     self.params.learning_rate,
                 )?;
             }
+            // Benchmark-orthogonal boosting: steer the split search away from
+            // benchmark directions the budget does not allow.
+            if let Some(state) = benchmark_state.as_ref() {
+                state.steer_gradients(
+                    round_index,
+                    &predictions,
+                    &mut gradient_buffer,
+                    self.params.learning_rate,
+                )?;
+            }
             let grn_lambda = grn_round_lambda(
                 self.params.grn_strength,
                 [&gradient_buffer[..]],
@@ -3576,8 +3586,11 @@ impl Trainer {
                 break;
             }
 
+            // Quantile leaf refinement re-fits leaves to the raw residuals,
+            // which would undo benchmark steering, so it is skipped then.
             if let Some(alpha) = objective.quantile_alpha()
                 && !has_active_exposure_penalty(&self.params)
+                && !self.benchmark.as_ref().is_some_and(|b| b.steer_gradients)
             {
                 let morph_scale_context = morph_state
                     .as_ref()
