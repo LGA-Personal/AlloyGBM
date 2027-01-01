@@ -583,7 +583,7 @@ class _GBMEstimatorCore(
         categorical_encoding_folds: int = 5,
         benchmark_mode: str = "none",
         benchmark_budget: object = 0.0,
-        benchmark_split_penalty: object = 1.0,
+        benchmark_split_penalty: object = 0.0,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
         max_depth = _validate_max_depth(max_depth)
@@ -1107,7 +1107,7 @@ class _GBMEstimatorCore(
         categorical_encoding_folds: int = 5,
         benchmark_mode: str = "none",
         benchmark_budget: object = 0.0,
-        benchmark_split_penalty: object = 1.0,
+        benchmark_split_penalty: object = 0.0,
     ) -> None:
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -2721,27 +2721,33 @@ class _GBMEstimatorCore(
             _resolve_benchmark_budget(self.benchmark_budget, int(self.n_estimators))
         )
         if mode in ("split", "both"):
-            if self.era_split_mode != "none":
-                raise ValueError(
-                    f"benchmark_mode='{mode}' is not supported with era_split_mode"
-                )
-            if self.neutralization == "split_penalty" and float(self.factor_penalty) > 0.0:
-                raise ValueError(
-                    f"benchmark_mode='{mode}' is not supported with "
-                    "neutralization='split_penalty'"
-                )
-            if self.quantized_grad:
-                raise ValueError(
-                    f"benchmark_mode='{mode}' is not supported with quantized gradients"
-                )
             depth_levels = (
                 int(self.max_depth)
                 if isinstance(self.max_depth, numbers.Integral) and int(self.max_depth) > 0
                 else 6
             )
-            kwargs["benchmark_split_penalty"] = _resolve_benchmark_split_penalty(
+            penalty = _resolve_benchmark_split_penalty(
                 self.benchmark_split_penalty, depth_levels
             )
+            if any(value > 0.0 for value in penalty):
+                if self.era_split_mode != "none":
+                    raise ValueError(
+                        "benchmark_split_penalty > 0 is not supported with era_split_mode"
+                    )
+                if (
+                    self.neutralization == "split_penalty"
+                    and float(self.factor_penalty) > 0.0
+                ):
+                    raise ValueError(
+                        "benchmark_split_penalty > 0 is not supported with "
+                        "neutralization='split_penalty'"
+                    )
+                if self.quantized_grad:
+                    raise ValueError(
+                        "benchmark_split_penalty > 0 is not supported with quantized "
+                        "gradients"
+                    )
+                kwargs["benchmark_split_penalty"] = penalty
         return kwargs
 
     def _resolved_learning_rate(self, mode: str, init_model: object | None) -> float:
