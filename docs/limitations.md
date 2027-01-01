@@ -56,6 +56,11 @@ What AlloyGBM does not do yet, or does with caveats, as of the `main` branch
 - **Pairwise and listwise ranking objectives** ignore `sample_weight`.
 - **`neutralization="pre_target"`** is regression with squared error only, and
   rejects `eval_set`. **`exposure_penalty`** skips quantile leaf refinement.
+- **Benchmark-orthogonal boosting** (`benchmark_mode`) is available on
+  `GBMRegressor` and binary `GBMClassifier` only (not `GBMRanker`,
+  `MultiLabelGBMRanker` or multiclass), and not with DART, linear leaves or
+  monotone constraints. Orthogonality is exact in the era-mean sense on the
+  training rows, not inside every era.
 - **DRO leaves** are a robust leaf update, not a full distributionally robust
   guarantee. In joint `MultiLabelGBMRanker`, split selection ignores DRO unless
   `dro_robust_split=True` (experimental).

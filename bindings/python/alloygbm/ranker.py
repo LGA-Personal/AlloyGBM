@@ -231,6 +231,11 @@ class GBMRanker(_GBMEstimatorCore):
         self._validate_hyperparameters()
         if group is None:
             raise ValueError("GBMRanker requires 'group' to be provided in fit()")
+        if getattr(self, "benchmark_mode", "none") != "none":
+            raise ValueError(
+                "benchmark_mode is not supported for GBMRanker; use GBMRegressor or "
+                "binary GBMClassifier"
+            )
         if self.neutralization == "pre_target":
             raise ValueError(
                 "neutralization='pre_target' is only supported for GBMRegressor "
@@ -444,7 +449,9 @@ class GBMRanker(_GBMEstimatorCore):
             f"era_split_min_eras={self.era_split_min_eras}, "
             f"era_split_beta={self.era_split_beta}, "
             f"era_split_directional_power={self.era_split_directional_power}, "
-            f"categorical_encoding_folds={self.categorical_encoding_folds}"
+            f"categorical_encoding_folds={self.categorical_encoding_folds}, "
+            f"benchmark_mode='{self.benchmark_mode}', "
+            f"benchmark_budget={self.benchmark_budget!r}"
             ")"
         )
 

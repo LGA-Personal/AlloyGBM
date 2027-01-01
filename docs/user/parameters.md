@@ -297,6 +297,22 @@ See [Specialized training modes](special-modes.md#era-splitting). Eras come from
 `era_split_directional_power: float = 1.0`
 : Exponent on directional agreement for `"directional_gain"`.
 
+## Benchmark-orthogonal boosting
+
+See [Specialized training modes](special-modes.md#benchmark-orthogonal-boosting).
+The benchmark is passed to `fit(..., benchmark=B)`; eras come from `eras`, or
+from `time_index` when `eras` is omitted.
+
+`benchmark_mode: str = "none"`
+: `"leaf"` re-solves each tree's leaf values so its benchmark exposure fits
+  the budget.
+
+`benchmark_budget: float | tuple | list | callable | dict = 0.0`
+: Cap on the model's era-mean correlation with the benchmark: a number, a
+  `(start, end)` linear schedule over trees, a list with one cap per tree, a
+  callable `f(tree_index, n_trees)`, or `{"target_corr": c}` to hold the
+  correlation at `c`.
+
 ## MorphBoost and learning-rate schedules
 
 See [MorphBoost](morphboost.md).

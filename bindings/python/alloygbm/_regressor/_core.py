@@ -15,6 +15,7 @@ from ..callbacks import (
 
 import contextlib
 import math
+import numbers
 import time
 import warnings
 from numbers import Integral
@@ -289,6 +290,104 @@ def _validate_era_split_beta(value: object) -> float:
     return beta
 
 
+_BENCHMARK_MODES = ("none", "leaf")
+
+
+def _validate_benchmark_mode(value: object) -> str:
+    if value not in _BENCHMARK_MODES:
+        raise ValueError(
+            f"benchmark_mode must be one of {', '.join(repr(m) for m in _BENCHMARK_MODES)}, "
+            f"got {value!r}"
+        )
+    return str(value)
+
+
+def _validate_benchmark_budget(value: object) -> object:
+    """Check the shape of ``benchmark_budget``; see ``_resolve_benchmark_budget``."""
+    _describe_benchmark_budget(value)
+    return value
+
+
+def _check_budget_value(value: object, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"benchmark_budget {what} must be a number, got {value!r}")
+    value = float(value)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"benchmark_budget {what} must be finite and >= 0, got {value!r}")
+    return value
+
+
+def _describe_benchmark_budget(value: object) -> str:
+    """Validate ``benchmark_budget`` and return its kind.
+
+    * a number ``>= 0``: a cap on the model's era-mean correlation with the
+      benchmark (``0`` keeps every tree orthogonal to it);
+    * ``(start, end)``: a cap that moves linearly from the first tree to the last;
+    * a list of numbers: the cap after each tree (the last value repeats);
+    * a callable ``f(tree_index, n_trees) -> float``: any cap schedule;
+    * ``{"target_corr": c}``: adaptive, every tree's budget is set from the
+      model so far so the model's era-mean correlation with the benchmark
+      stays at ``c`` in ``[-1, 1]``.
+    """
+    if isinstance(value, dict):
+        if set(value) != {"target_corr"}:
+            raise ValueError(
+                "benchmark_budget dict must be {'target_corr': value}, "
+                f"got keys {sorted(value)}"
+            )
+        target = value["target_corr"]
+        if isinstance(target, bool) or not isinstance(target, numbers.Real):
+            raise ValueError("benchmark_budget target_corr must be a number")
+        if not math.isfinite(float(target)) or not -1.0 <= float(target) <= 1.0:
+            raise ValueError("benchmark_budget target_corr must be in [-1, 1]")
+        return "adaptive"
+    if callable(value):
+        return "callable"
+    if isinstance(value, tuple):
+        if len(value) != 2:
+            raise ValueError(
+                "benchmark_budget tuple must be (start, end); use a list for a "
+                "per-tree schedule"
+            )
+        _check_budget_value(value[0], "start")
+        _check_budget_value(value[1], "end")
+        return "linear"
+    if isinstance(value, (list, np.ndarray)):
+        values = list(np.asarray(value, dtype=object).ravel())
+        if not values:
+            raise ValueError("benchmark_budget schedule must not be empty")
+        for item in values:
+            _check_budget_value(item, "schedule value")
+        return "schedule"
+    _check_budget_value(value, "value")
+    return "fixed"
+
+
+def _resolve_benchmark_budget(value: object, n_trees: int) -> dict:
+    """Native kwargs for a validated ``benchmark_budget`` over ``n_trees``."""
+    kind = _describe_benchmark_budget(value)
+    if kind == "adaptive":
+        return {"benchmark_target_corr": float(value["target_corr"])}  # type: ignore[index]
+    if kind == "fixed":
+        schedule = [float(value)]  # type: ignore[arg-type]
+    elif kind == "linear":
+        start, end = float(value[0]), float(value[1])  # type: ignore[index]
+        if n_trees <= 1:
+            schedule = [start]
+        else:
+            schedule = [
+                start + (end - start) * i / (n_trees - 1) for i in range(n_trees)
+            ]
+    elif kind == "schedule":
+        schedule = [float(v) for v in np.asarray(value, dtype=float).ravel()]
+    else:
+        schedule = [
+            _check_budget_value(value(i, n_trees), f"callable result for tree {i}")  # type: ignore[operator]
+            for i in range(n_trees)
+        ]
+    return {"benchmark_budget": schedule}
+
+
 def _validate_era_split_directional_power(value: object) -> float:
     message = "era_split_directional_power must be a finite float > 0"
     if isinstance(value, (bool, np.bool_)):
@@ -435,6 +534,8 @@ class _GBMEstimatorCore(
         era_split_beta: float = 0.0,
         era_split_directional_power: float = 1.0,
         categorical_encoding_folds: int = 5,
+        benchmark_mode: str = "none",
+        benchmark_budget: object = 0.0,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
         max_depth = _validate_max_depth(max_depth)
@@ -847,6 +948,8 @@ class _GBMEstimatorCore(
         self.categorical_encoding_folds = _validate_categorical_encoding_folds(
             categorical_encoding_folds
         )
+        self.benchmark_mode = _validate_benchmark_mode(benchmark_mode)
+        self.benchmark_budget = _validate_benchmark_budget(benchmark_budget)
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -951,6 +1054,8 @@ class _GBMEstimatorCore(
         era_split_beta: float = 0.0,
         era_split_directional_power: float = 1.0,
         categorical_encoding_folds: int = 5,
+        benchmark_mode: str = "none",
+        benchmark_budget: object = 0.0,
     ) -> None:
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -1035,6 +1140,8 @@ class _GBMEstimatorCore(
         self.era_split_beta = era_split_beta
         self.era_split_directional_power = era_split_directional_power
         self.categorical_encoding_folds = categorical_encoding_folds
+        self.benchmark_mode = benchmark_mode
+        self.benchmark_budget = benchmark_budget
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -1137,7 +1244,9 @@ class _GBMEstimatorCore(
             f"era_split_min_eras={self.era_split_min_eras}, "
             f"era_split_beta={self.era_split_beta}, "
             f"era_split_directional_power={self.era_split_directional_power}, "
-            f"categorical_encoding_folds={self.categorical_encoding_folds}"
+            f"categorical_encoding_folds={self.categorical_encoding_folds}, "
+            f"benchmark_mode='{self.benchmark_mode}', "
+            f"benchmark_budget={self.benchmark_budget!r}"
             ")"
         )
 
@@ -1228,6 +1337,8 @@ class _GBMEstimatorCore(
             "era_split_beta": self.era_split_beta,
             "era_split_directional_power": self.era_split_directional_power,
             "categorical_encoding_folds": self.categorical_encoding_folds,
+            "benchmark_mode": self.benchmark_mode,
+            "benchmark_budget": self.benchmark_budget,
         }
 
     def _validate_parameter_updates(self, **params: object) -> "_GBMEstimatorCore":
@@ -1316,6 +1427,8 @@ class _GBMEstimatorCore(
             "era_split_beta",
             "era_split_directional_power",
             "categorical_encoding_folds",
+            "benchmark_mode",
+            "benchmark_budget",
         }
         unknown = sorted(set(params) - allowed)
         if unknown:
@@ -1449,6 +1562,10 @@ class _GBMEstimatorCore(
             self.categorical_encoding_folds = _validate_categorical_encoding_folds(
                 params["categorical_encoding_folds"]
             )
+        if "benchmark_mode" in params:
+            self.benchmark_mode = _validate_benchmark_mode(params["benchmark_mode"])
+        if "benchmark_budget" in params:
+            self.benchmark_budget = _validate_benchmark_budget(params["benchmark_budget"])
 
         if "row_subsample" in params:
             row_subsample = float(params["row_subsample"])
@@ -2037,6 +2154,7 @@ class _GBMEstimatorCore(
         factor_exposures: object | None = None,
         time_limit: float | None = None,
         callbacks: object | None = None,
+        benchmark: object | None = None,
     ) -> "GBMRegressor":
         """Fit with an optional positive wall-clock budget in seconds.
 
@@ -2069,7 +2187,8 @@ class _GBMEstimatorCore(
                     eras=eras,
                     init_model=init_model,
                     eval_metric=eval_metric,
-                    factor_exposures=factor_exposures
+                    factor_exposures=factor_exposures,
+                    benchmark=benchmark
                 )
             except TimeoutError:
                 self._reset_fitted_state()
@@ -2099,6 +2218,7 @@ class _GBMEstimatorCore(
         init_model: "GBMRegressor | None" = None,
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
+        benchmark: object | None = None,
     ) -> "GBMRegressor":
         """Fit native-backed regression model artifact state.
 
@@ -2143,6 +2263,7 @@ class _GBMEstimatorCore(
             "init_model": init_model,
             "eval_metric": eval_metric,
             "factor_exposures": factor_exposures,
+            "benchmark": benchmark,
         }
         targets = (
             np.asarray(self._validate_targets(y))
@@ -2150,6 +2271,7 @@ class _GBMEstimatorCore(
             else None
         )
         mode = self._auto_rounds_mode(targets, fit_kwargs)
+        self._check_benchmark_fit_inputs(X, y, benchmark, mode)
         if mode == _auto_rounds.MODE_HOLDOUT:
             self._check_holdout_inputs(X, targets, fit_kwargs)
             validated_holdout_eras = (
@@ -2160,7 +2282,7 @@ class _GBMEstimatorCore(
                 if time_index is not None
                 else (
                     validated_holdout_eras
-                    if self.era_split_mode != "none"
+                    if self.era_split_mode != "none" or self.benchmark_mode != "none"
                     else None
                 )
             )
@@ -2483,6 +2605,86 @@ class _GBMEstimatorCore(
             "eras": effective_eras,
         }
 
+    def _check_benchmark_fit_inputs(
+        self, X: object, y: object, benchmark: object | None, mode: str
+    ) -> None:
+        """Early checks so row slicing and repeats never see a bad benchmark."""
+        if benchmark is None or _validate_benchmark_mode(self.benchmark_mode) == "none":
+            return
+        rows = len(y) if hasattr(y, "__len__") else None  # type: ignore[arg-type]
+        bench_rows = np.asarray(benchmark).shape[0] if np.ndim(benchmark) else 0
+        if rows is not None and bench_rows != rows:
+            raise ValueError(f"benchmark has {bench_rows} rows but X has {rows}")
+        kind = _describe_benchmark_budget(self.benchmark_budget)
+        if mode in (_auto_rounds.MODE_HOLDOUT, _auto_rounds.MODE_EVAL_SET) and kind in (
+            "linear",
+            "schedule",
+            "callable",
+        ):
+            raise ValueError(
+                "a benchmark_budget schedule needs an explicit integer n_estimators: "
+                "with n_estimators='auto' the round count changes between the "
+                "early-stopping pass and the final fit, which would stretch the schedule"
+            )
+
+    def _benchmark_kwargs(
+        self,
+        benchmark: object | None,
+        row_count: int,
+        validated_eras: list[int] | None,
+        validated_time_index: list[int] | None,
+    ) -> dict:
+        """Native kwargs for opt-in benchmark-orthogonal boosting.
+
+        Returns an empty dict when ``benchmark_mode == "none"`` so default fits
+        call the native bridge exactly as before.
+        """
+        mode = _validate_benchmark_mode(self.benchmark_mode)
+        if mode == "none":
+            if benchmark is not None:
+                raise ValueError(
+                    "benchmark was passed to fit() but benchmark_mode='none'; set "
+                    "benchmark_mode='leaf' to use it"
+                )
+            return {}
+        if benchmark is None:
+            raise ValueError(
+                f"benchmark_mode='{mode}' requires fit(..., benchmark=...)"
+            )
+        if self.boosting_mode == "dart":
+            raise ValueError("benchmark_mode is not supported with boosting_mode='dart'")
+        if self.leaf_model == "linear":
+            raise ValueError("benchmark_mode is not supported with leaf_model='linear'")
+        if self.monotone_constraints is not None and any(
+            int(c) != 0 for c in self.monotone_constraints
+        ):
+            raise ValueError("benchmark_mode is not supported with monotone_constraints")
+        values = np.asarray(benchmark, dtype=np.float64)
+        if values.ndim == 1:
+            values = values.reshape(-1, 1)
+        if values.ndim != 2 or values.shape[1] == 0:
+            raise ValueError(
+                "benchmark must be a 1-D array or a 2-D array of shape (n_samples, n_columns)"
+            )
+        if values.shape[0] != row_count:
+            raise ValueError(
+                f"benchmark has {values.shape[0]} rows but X has {row_count}"
+            )
+        if not np.all(np.isfinite(values)):
+            raise ValueError("benchmark must contain only finite values")
+        kwargs = {
+            "benchmark_mode": mode,
+            "benchmark_values": values.astype(np.float32).ravel().tolist(),
+            "benchmark_column_count": int(values.shape[1]),
+            "benchmark_eras": (
+                validated_eras if validated_eras is not None else validated_time_index
+            ),
+        }
+        kwargs.update(
+            _resolve_benchmark_budget(self.benchmark_budget, int(self.n_estimators))
+        )
+        return kwargs
+
     def _resolved_learning_rate(self, mode: str, init_model: object | None) -> float:
         if self.learning_rate != _auto_rounds.AUTO:
             return float(self.learning_rate)
@@ -2550,6 +2752,8 @@ class _GBMEstimatorCore(
             holdout_kwargs["time_index"] = take(fit_kwargs["time_index"], train_idx)
         if fit_kwargs["eras"] is not None:
             holdout_kwargs["eras"] = take(fit_kwargs["eras"], train_idx)
+        if fit_kwargs["benchmark"] is not None:
+            holdout_kwargs["benchmark"] = take(fit_kwargs["benchmark"], train_idx)
         if fit_kwargs["categorical_feature_values"] is not None:
             holdout_kwargs["categorical_feature_values"] = take(
                 fit_kwargs["categorical_feature_values"], train_idx
@@ -2621,7 +2825,10 @@ class _GBMEstimatorCore(
                 "latest_periods"
                 if (
                     fit_kwargs["time_index"] is not None
-                    or (self.era_split_mode != "none" and fit_kwargs["eras"] is not None)
+                    or (
+                        (self.era_split_mode != "none" or self.benchmark_mode != "none")
+                        and fit_kwargs["eras"] is not None
+                    )
                 )
                 else "random"
             ),
@@ -2647,6 +2854,7 @@ class _GBMEstimatorCore(
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
         eval_categorical_feature_values_list: object | None = None,
+        benchmark: object | None = None,
     ) -> "GBMRegressor":
         """One native fit with concrete ``n_estimators`` and ``learning_rate``.
 
@@ -2872,6 +3080,7 @@ class _GBMEstimatorCore(
                     factor_exposures = self._repeat_arraylike_rows(
                         factor_exposures, repeats
                     )
+                    benchmark = self._repeat_arraylike_rows(benchmark, repeats)
                     if categorical_values_list is not None:
                         categorical_values_list = [
                             self._repeat_arraylike_rows(values, repeats).tolist()
@@ -2960,6 +3169,11 @@ class _GBMEstimatorCore(
             self._validate_eras(eras, row_count) if eras is not None else None
         )
         era_split_kwargs = self._era_split_kwargs(validated_eras, validated_time_index)
+        era_split_kwargs.update(
+            self._benchmark_kwargs(
+                benchmark, row_count, validated_eras, validated_time_index
+            )
+        )
 
         validation_X: object | None = None
         validation_targets: list[float] | None = None
@@ -3305,6 +3519,8 @@ class _GBMEstimatorCore(
             else:
                 train_with_summary = _base._load_native_train_regression_artifact_with_summary()
         except RuntimeError:
+            if "benchmark_mode" in era_split_kwargs:
+                raise
             return self._fit_with_legacy_native_bridge(
                 X=X,
                 targets=targets,
