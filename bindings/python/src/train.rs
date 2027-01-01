@@ -1642,6 +1642,7 @@ pub(crate) fn train_regression_artifact_dense(
     benchmark_mode="none",
     benchmark_budget=None::<Vec<f32>>,
     benchmark_target_corr=None::<f32>,
+    benchmark_split_penalty=None::<Vec<f32>>,
     round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1754,6 +1755,7 @@ pub(crate) fn train_regression_artifact_with_summary(
     benchmark_mode: &str,
     benchmark_budget: Option<Vec<f32>>,
     benchmark_target_corr: Option<f32>,
+    benchmark_split_penalty: Option<Vec<f32>>,
     round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
@@ -1764,6 +1766,7 @@ pub(crate) fn train_regression_artifact_with_summary(
         benchmark_mode,
         benchmark_budget,
         benchmark_target_corr,
+        benchmark_split_penalty,
     )?;
     let round_observer = round_callback.map(PythonRoundObserver::new);
     let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
@@ -2123,6 +2126,7 @@ mod tests {
     benchmark_mode="none",
     benchmark_budget=None::<Vec<f32>>,
     benchmark_target_corr=None::<f32>,
+    benchmark_split_penalty=None::<Vec<f32>>,
     round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -2238,6 +2242,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     benchmark_mode: &str,
     benchmark_budget: Option<Vec<f32>>,
     benchmark_target_corr: Option<f32>,
+    benchmark_split_penalty: Option<Vec<f32>>,
     round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
@@ -2248,6 +2253,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         benchmark_mode,
         benchmark_budget,
         benchmark_target_corr,
+        benchmark_split_penalty,
     )?;
     let round_observer = round_callback.map(PythonRoundObserver::new);
     let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
@@ -2548,6 +2554,7 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     benchmark_mode="none",
     benchmark_budget=None::<Vec<f32>>,
     benchmark_target_corr=None::<f32>,
+    benchmark_split_penalty=None::<Vec<f32>>,
     round_callback=None::<Py<PyAny>>
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -2663,6 +2670,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     benchmark_mode: &str,
     benchmark_budget: Option<Vec<f32>>,
     benchmark_target_corr: Option<f32>,
+    benchmark_split_penalty: Option<Vec<f32>>,
     round_callback: Option<Py<PyAny>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
@@ -2673,6 +2681,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         benchmark_mode,
         benchmark_budget,
         benchmark_target_corr,
+        benchmark_split_penalty,
     )?;
     let round_observer = round_callback.map(PythonRoundObserver::new);
     let engine_round_observer = PythonRoundObserver::as_engine_observer(&round_observer);
@@ -2887,15 +2896,23 @@ fn parse_benchmark_config(
     mode: &str,
     budget: Option<Vec<f32>>,
     target_corr: Option<f32>,
+    split_penalty: Option<Vec<f32>>,
 ) -> PyResult<Option<alloygbm_engine::BenchmarkOrthogonalConfig>> {
-    let leaf_projection = match mode {
+    let (leaf_projection, uses_split_penalty) = match mode {
         "none" => return Ok(None),
-        "leaf" => true,
+        "leaf" => (true, false),
+        "split" => (false, true),
+        "both" => (true, true),
         other => {
             return Err(PyValueError::new_err(format!(
-                "benchmark_mode must be 'none' or 'leaf', got '{other}'"
+                "benchmark_mode must be 'none', 'leaf', 'split' or 'both', got '{other}'"
             )));
         }
+    };
+    let split_penalty = if uses_split_penalty {
+        split_penalty.unwrap_or_else(|| vec![1.0])
+    } else {
+        Vec::new()
     };
     let values =
         values.ok_or_else(|| PyValueError::new_err("benchmark_mode requires benchmark values"))?;
@@ -2915,5 +2932,6 @@ fn parse_benchmark_config(
         eras,
         leaf_projection,
         budget,
+        split_penalty,
     }))
 }

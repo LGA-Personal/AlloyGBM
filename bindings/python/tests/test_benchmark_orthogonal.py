@@ -282,3 +282,82 @@ def test_multiclass_is_rejected() -> None:
         GBMClassifier(n_estimators=5, benchmark_mode="leaf").fit(
             X, labels, eras=eras, benchmark=benchmark
         )
+
+
+# ── Split-search penalty (benchmark_mode="split" / "both") ─────────────────
+
+
+def test_split_penalty_steers_splits_away_from_the_benchmark() -> None:
+    X, y, benchmark, eras, _ = _panel(n_eras=30, rows_per_era=100)
+    kw = dict(n_estimators=1, max_depth=1, learning_rate=0.5, training_policy="manual")
+    plain = _model(**kw).fit(X, y, eras=eras)
+    split = _model(benchmark_mode="split", benchmark_split_penalty=3.0, **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    # A one-split tree: the plain model splits on the benchmark's feature, the
+    # penalized one on a feature the benchmark does not explain.
+    assert abs(np.corrcoef(plain.predict(X), X[:, 0])[0, 1]) > 0.5
+    assert abs(_era_mean_corr(split.predict(X), benchmark, eras)) < 0.05
+
+
+def test_zero_split_penalty_is_the_plain_model() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    plain = _model().fit(X, y, eras=eras)
+    split = _model(benchmark_mode="split", benchmark_split_penalty=0.0).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    assert plain.artifact_bytes == split.artifact_bytes
+
+
+def test_both_is_exactly_orthogonal_and_recovers_at_least_as_much() -> None:
+    X, y, benchmark, eras, orthogonal = _panel(n_eras=30, rows_per_era=100)
+    kw = dict(n_estimators=120, learning_rate=0.05)
+    leaf = _model(benchmark_mode="leaf", **kw).fit(X, y, eras=eras, benchmark=benchmark)
+    both = _model(benchmark_mode="both", benchmark_split_penalty=10.0, **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    pred = both.predict(X)
+    assert abs(_era_mean_cov(pred, benchmark, eras)) < 1e-3 * np.std(pred)
+    assert _era_mean_corr(pred, orthogonal, eras) >= (
+        _era_mean_corr(leaf.predict(X), orthogonal, eras) - 0.02
+    )
+
+
+def test_split_penalty_by_depth_tuple_matches_list() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    kw = dict(max_depth=4, benchmark_mode="split")
+    as_tuple = _model(benchmark_split_penalty=(4.0, 1.0), **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    as_list = _model(benchmark_split_penalty=[4.0, 3.0, 2.0, 1.0], **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    assert as_tuple.artifact_bytes == as_list.artifact_bytes
+    flat = _model(benchmark_split_penalty=1.0, **kw).fit(X, y, eras=eras, benchmark=benchmark)
+    assert flat.artifact_bytes != as_list.artifact_bytes
+
+
+@pytest.mark.parametrize("penalty", [-1.0, float("inf"), (1.0,), [], [1.0, -2.0], "high"])
+def test_invalid_split_penalties_are_rejected(penalty) -> None:
+    X, y, benchmark, eras, _ = _panel()
+    with pytest.raises(ValueError, match="benchmark_split_penalty"):
+        _model(benchmark_mode="split", benchmark_split_penalty=penalty).fit(
+            X, y, eras=eras, benchmark=benchmark
+        )
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        ({"era_split_mode": "directional"}, "era_split_mode"),
+        ({"neutralization": "split_penalty", "factor_penalty": 1.0}, "split_penalty"),
+        ({"quantized_grad": True}, "quantized"),
+    ],
+)
+def test_split_mode_unsupported_combinations_raise(extra, message) -> None:
+    X, y, benchmark, eras, _ = _panel()
+    fit_kwargs = {"eras": eras, "benchmark": benchmark}
+    if "factor_penalty" in extra:
+        fit_kwargs["factor_exposures"] = X[:, :2]
+    with pytest.raises(ValueError, match=message):
+        _model(benchmark_mode="split", **extra).fit(X, y, **fit_kwargs)

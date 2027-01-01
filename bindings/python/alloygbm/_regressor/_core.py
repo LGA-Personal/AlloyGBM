@@ -290,7 +290,7 @@ def _validate_era_split_beta(value: object) -> float:
     return beta
 
 
-_BENCHMARK_MODES = ("none", "leaf")
+_BENCHMARK_MODES = ("none", "leaf", "split", "both")
 
 
 def _validate_benchmark_mode(value: object) -> str:
@@ -361,6 +361,53 @@ def _describe_benchmark_budget(value: object) -> str:
         return "schedule"
     _check_budget_value(value, "value")
     return "fixed"
+
+
+def _validate_benchmark_split_penalty(value: object) -> object:
+    """Check ``benchmark_split_penalty``: a number, ``(root, deepest)`` or a
+    per-depth list, every value finite and ``>= 0``."""
+    def check(item: object, what: str) -> float:
+        if isinstance(item, bool) or not isinstance(item, numbers.Real):
+            raise ValueError(f"benchmark_split_penalty {what} must be a number, got {item!r}")
+        item = float(item)
+        if not math.isfinite(item) or item < 0.0:
+            raise ValueError(
+                f"benchmark_split_penalty {what} must be finite and >= 0, got {item!r}"
+            )
+        return item
+
+    if isinstance(value, tuple):
+        if len(value) != 2:
+            raise ValueError(
+                "benchmark_split_penalty tuple must be (root, deepest); use a list "
+                "for one value per depth"
+            )
+        check(value[0], "root")
+        check(value[1], "deepest")
+    elif isinstance(value, (list, np.ndarray)):
+        values = list(np.asarray(value, dtype=object).ravel())
+        if not values:
+            raise ValueError("benchmark_split_penalty list must not be empty")
+        for item in values:
+            check(item, "value")
+    else:
+        check(value, "value")
+    return value
+
+
+def _resolve_benchmark_split_penalty(value: object, depth_levels: int) -> list[float]:
+    """Per-depth penalties; the last value applies to every deeper node."""
+    _validate_benchmark_split_penalty(value)
+    if isinstance(value, tuple):
+        root, deepest = float(value[0]), float(value[1])
+        if depth_levels <= 1:
+            return [root]
+        return [
+            root + (deepest - root) * d / (depth_levels - 1) for d in range(depth_levels)
+        ]
+    if isinstance(value, (list, np.ndarray)):
+        return [float(v) for v in np.asarray(value, dtype=float).ravel()]
+    return [float(value)]  # type: ignore[arg-type]
 
 
 def _resolve_benchmark_budget(value: object, n_trees: int) -> dict:
@@ -536,6 +583,7 @@ class _GBMEstimatorCore(
         categorical_encoding_folds: int = 5,
         benchmark_mode: str = "none",
         benchmark_budget: object = 0.0,
+        benchmark_split_penalty: object = 1.0,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
         max_depth = _validate_max_depth(max_depth)
@@ -950,6 +998,9 @@ class _GBMEstimatorCore(
         )
         self.benchmark_mode = _validate_benchmark_mode(benchmark_mode)
         self.benchmark_budget = _validate_benchmark_budget(benchmark_budget)
+        self.benchmark_split_penalty = _validate_benchmark_split_penalty(
+            benchmark_split_penalty
+        )
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -1056,6 +1107,7 @@ class _GBMEstimatorCore(
         categorical_encoding_folds: int = 5,
         benchmark_mode: str = "none",
         benchmark_budget: object = 0.0,
+        benchmark_split_penalty: object = 1.0,
     ) -> None:
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -1142,6 +1194,7 @@ class _GBMEstimatorCore(
         self.categorical_encoding_folds = categorical_encoding_folds
         self.benchmark_mode = benchmark_mode
         self.benchmark_budget = benchmark_budget
+        self.benchmark_split_penalty = benchmark_split_penalty
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -1246,7 +1299,8 @@ class _GBMEstimatorCore(
             f"era_split_directional_power={self.era_split_directional_power}, "
             f"categorical_encoding_folds={self.categorical_encoding_folds}, "
             f"benchmark_mode='{self.benchmark_mode}', "
-            f"benchmark_budget={self.benchmark_budget!r}"
+            f"benchmark_budget={self.benchmark_budget!r}, "
+            f"benchmark_split_penalty={self.benchmark_split_penalty!r}"
             ")"
         )
 
@@ -1339,6 +1393,7 @@ class _GBMEstimatorCore(
             "categorical_encoding_folds": self.categorical_encoding_folds,
             "benchmark_mode": self.benchmark_mode,
             "benchmark_budget": self.benchmark_budget,
+            "benchmark_split_penalty": self.benchmark_split_penalty,
         }
 
     def _validate_parameter_updates(self, **params: object) -> "_GBMEstimatorCore":
@@ -1429,6 +1484,7 @@ class _GBMEstimatorCore(
             "categorical_encoding_folds",
             "benchmark_mode",
             "benchmark_budget",
+            "benchmark_split_penalty",
         }
         unknown = sorted(set(params) - allowed)
         if unknown:
@@ -1566,6 +1622,10 @@ class _GBMEstimatorCore(
             self.benchmark_mode = _validate_benchmark_mode(params["benchmark_mode"])
         if "benchmark_budget" in params:
             self.benchmark_budget = _validate_benchmark_budget(params["benchmark_budget"])
+        if "benchmark_split_penalty" in params:
+            self.benchmark_split_penalty = _validate_benchmark_split_penalty(
+                params["benchmark_split_penalty"]
+            )
 
         if "row_subsample" in params:
             row_subsample = float(params["row_subsample"])
@@ -2621,7 +2681,7 @@ class _GBMEstimatorCore(
             if benchmark is not None:
                 raise ValueError(
                     "benchmark was passed to fit() but benchmark_mode='none'; set "
-                    "benchmark_mode='leaf' to use it"
+                    "benchmark_mode to 'leaf', 'split' or 'both' to use it"
                 )
             return {}
         if benchmark is None:
@@ -2660,6 +2720,28 @@ class _GBMEstimatorCore(
         kwargs.update(
             _resolve_benchmark_budget(self.benchmark_budget, int(self.n_estimators))
         )
+        if mode in ("split", "both"):
+            if self.era_split_mode != "none":
+                raise ValueError(
+                    f"benchmark_mode='{mode}' is not supported with era_split_mode"
+                )
+            if self.neutralization == "split_penalty" and float(self.factor_penalty) > 0.0:
+                raise ValueError(
+                    f"benchmark_mode='{mode}' is not supported with "
+                    "neutralization='split_penalty'"
+                )
+            if self.quantized_grad:
+                raise ValueError(
+                    f"benchmark_mode='{mode}' is not supported with quantized gradients"
+                )
+            depth_levels = (
+                int(self.max_depth)
+                if isinstance(self.max_depth, numbers.Integral) and int(self.max_depth) > 0
+                else 6
+            )
+            kwargs["benchmark_split_penalty"] = _resolve_benchmark_split_penalty(
+                self.benchmark_split_penalty, depth_levels
+            )
         return kwargs
 
     def _resolved_learning_rate(self, mode: str, init_model: object | None) -> float:

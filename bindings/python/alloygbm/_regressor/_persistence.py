@@ -118,6 +118,8 @@ class _PersistenceMixin:
             self.benchmark_mode = "none"
         if not hasattr(self, "benchmark_budget"):
             self.benchmark_budget = 0.0
+        if not hasattr(self, "benchmark_split_penalty"):
+            self.benchmark_split_penalty = 1.0
         if not hasattr(self, "categorical_encoding_folds"):
             # Models saved before out-of-fold encoding refit as they trained.
             self.categorical_encoding_folds = 0

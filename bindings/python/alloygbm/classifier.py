@@ -729,7 +729,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             f"era_split_directional_power={self.era_split_directional_power}, "
             f"categorical_encoding_folds={self.categorical_encoding_folds}, "
             f"benchmark_mode='{self.benchmark_mode}', "
-            f"benchmark_budget={self.benchmark_budget!r}"
+            f"benchmark_budget={self.benchmark_budget!r}, "
+            f"benchmark_split_penalty={self.benchmark_split_penalty!r}"
             ")"
         )
 
