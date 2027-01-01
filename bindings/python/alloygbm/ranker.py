@@ -231,6 +231,11 @@ class GBMRanker(_GBMEstimatorCore):
         self._validate_hyperparameters()
         if group is None:
             raise ValueError("GBMRanker requires 'group' to be provided in fit()")
+        if getattr(self, "benchmark_mode", "none") != "none":
+            raise ValueError(
+                "benchmark_mode is not supported for GBMRanker; use GBMRegressor or "
+                "binary GBMClassifier"
+            )
         if self.neutralization == "pre_target":
             raise ValueError(
                 "neutralization='pre_target' is only supported for GBMRegressor "

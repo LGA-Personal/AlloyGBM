@@ -206,6 +206,11 @@ Each value is a cap on the model's era-mean correlation with the benchmark:
 | `lambda i, n: ...` | Any schedule, called with the tree index and the number of trees. |
 | `{"target_corr": 0.3}` | Adaptive: each tree's budget is set from the model so far, so the model's correlation stays at 0.3. Negative targets are allowed. |
 
+A schedule (tuple, list or callable) needs an integer `n_estimators`; with
+`n_estimators="auto"` the round count differs between the early-stopping pass
+and the final fit, which would stretch the schedule. With `"auto"` and `eras`,
+the early-stopping holdout is the latest eras.
+
 The cap is on the model, not on each tree: boosting keeps chasing whatever
 part of the residual the benchmark explains, so a fixed allowance per tree
 adds up until the model is as exposed as a plain one.

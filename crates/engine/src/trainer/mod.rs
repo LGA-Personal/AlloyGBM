@@ -580,7 +580,7 @@ impl Trainer {
     fn resolve_benchmark_state(
         &self,
         dataset: &TrainingDataset,
-        objective_has_quantile: bool,
+        objective_requires_group: bool,
         dart_active: bool,
     ) -> EngineResult<Option<crate::benchmark::BenchmarkState>> {
         let Some(config) = self.benchmark.as_ref() else {
@@ -604,7 +604,12 @@ impl Trainer {
                     .to_string(),
             ));
         }
-        let _ = objective_has_quantile;
+        if objective_requires_group {
+            return Err(EngineError::InvalidConfig(
+                "benchmark-orthogonal boosting is not supported with ranking objectives"
+                    .to_string(),
+            ));
+        }
         let fallback = self.era_ids.as_deref().or(dataset.time_index.as_deref());
         Ok(Some(crate::benchmark::BenchmarkState::new(
             config,
@@ -2936,7 +2941,7 @@ impl Trainer {
             self.evaluate_fit_contract_on_active_dataset(active_dataset, objective)?;
         let benchmark_state = self.resolve_benchmark_state(
             active_dataset,
-            objective.quantile_alpha().is_some(),
+            objective.requires_group_id(),
             dart_params.is_some(),
         )?;
         let gradient_projector = if let Some(config) = gradient_neutralization_config(&self.params)
@@ -3597,7 +3602,7 @@ impl Trainer {
                     gradients,
                     &predictions,
                     round_index,
-                    self.params.lambda_l2,
+                    round_split_options.l2_lambda,
                     controls.max_abs_leaf_value,
                 )?;
             }

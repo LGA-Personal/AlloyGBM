@@ -304,31 +304,42 @@ impl BenchmarkState {
         out
     }
 
-    /// Era-mean weighted standard deviation of `scores`.
+    /// Era-mean weighted standard deviation of `scores` (two-pass, so a
+    /// large common offset does not cancel away the variance).
     pub(crate) fn era_mean_sd(&self, scores: &[f32]) -> f64 {
         let e_count = self.era_count;
+        let weight = |i: usize| {
+            self.row_weights
+                .as_ref()
+                .map_or(1.0_f64, |ws| f64::from(ws[i]))
+        };
         let mut w_sum = vec![0.0_f64; e_count];
         let mut s_sum = vec![0.0_f64; e_count];
+        for (i, &s) in scores.iter().enumerate() {
+            let e = self.era_of_row[i] as usize;
+            let w = weight(i);
+            w_sum[e] += w;
+            s_sum[e] += w * f64::from(s);
+        }
+        let mean: Vec<f64> = (0..e_count)
+            .map(|e| {
+                if w_sum[e] > 0.0 {
+                    s_sum[e] / w_sum[e]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
         let mut sq_sum = vec![0.0_f64; e_count];
         for (i, &s) in scores.iter().enumerate() {
             let e = self.era_of_row[i] as usize;
-            let w = self
-                .row_weights
-                .as_ref()
-                .map_or(1.0_f64, |ws| f64::from(ws[i]));
-            let s = f64::from(s);
-            w_sum[e] += w;
-            s_sum[e] += w * s;
-            sq_sum[e] += w * s * s;
+            let d = f64::from(s) - mean[e];
+            sq_sum[e] += weight(i) * d * d;
         }
-        let mut total = 0.0_f64;
-        for e in 0..e_count {
-            if w_sum[e] > 0.0 {
-                let mean = s_sum[e] / w_sum[e];
-                let var = (sq_sum[e] / w_sum[e] - mean * mean).max(0.0);
-                total += var.sqrt();
-            }
-        }
+        let total: f64 = (0..e_count)
+            .filter(|&e| w_sum[e] > 0.0)
+            .map(|e| (sq_sum[e] / w_sum[e]).sqrt())
+            .sum();
         total / e_count as f64
     }
 
@@ -341,13 +352,9 @@ impl BenchmarkState {
         ensemble: &[f32],
         tree_scores: &[f32],
     ) -> Vec<(f64, f64)> {
-        let m = self.column_count;
         match &self.budget {
             BenchmarkBudget::Schedule(schedule) => {
                 let cap = f64::from(schedule[round.min(schedule.len() - 1)]);
-                if cap == 0.0 {
-                    return vec![(0.0, 0.0); m];
-                }
                 let combined: Vec<f32> = ensemble
                     .iter()
                     .zip(tree_scores)
@@ -448,35 +455,22 @@ impl BenchmarkState {
         let e0 = exposure_of(&v0);
         let interval = self.budget_interval(round, ensemble, &tree_scores);
 
-        let mut active = vec![false; m];
-        let mut targets = vec![0.0_f64; m];
-        let mut v = v0.clone();
-        for _ in 0..=m {
-            let e = exposure_of(&v);
-            let mut changed = false;
-            for k in 0..m {
-                if active[k] {
-                    continue;
-                }
-                let (lo, hi) = interval[k];
-                let scale = 1e-9 * (lo.abs() + hi.abs() + e[k].abs()) + 1e-15;
-                if e[k] < lo - scale || e[k] > hi + scale {
-                    // A column with no reachable exposure cannot be moved.
-                    if (0..leaf_count).all(|l| c[k * leaf_count + l] == 0.0) {
-                        continue;
-                    }
-                    active[k] = true;
-                    targets[k] = e[k].clamp(lo, hi);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-            v = constrained_newton_projection(&v0, &diag, &c, leaf_count, &active, &targets)?;
-        }
-
         let max_abs = f64::from(max_abs_leaf_value);
+        let mut v = box_constrained_projection(&v0, &diag, &c, leaf_count, &interval)?;
+        // A leaf pushed past the leaf-value cap is pinned at the cap and the
+        // rest are projected again, so the cap does not silently break the
+        // budget (unless the pinned leaves alone make it unreachable).
+        if v.iter().any(|x| x.abs() > max_abs) {
+            let mut pinned_v0 = v0.clone();
+            let mut pinned_diag = diag.clone();
+            for l in 0..leaf_count {
+                if v[l].abs() > max_abs {
+                    pinned_v0[l] = v[l].clamp(-max_abs, max_abs);
+                    pinned_diag[l] = diag[l] * 1e12;
+                }
+            }
+            v = box_constrained_projection(&pinned_v0, &pinned_diag, &c, leaf_count, &interval)?;
+        }
         for value in &mut v {
             *value = value.clamp(-max_abs, max_abs);
             if !value.is_finite() {
@@ -498,8 +492,83 @@ impl BenchmarkState {
     }
 }
 
+/// Leaf values and `(column, multiplier)` for each active constraint.
+type ProjectionSolution = (Vec<f64>, Vec<(usize, f64)>);
+
+/// `argmin_v 1/2 (v - v0)' D (v - v0)` subject to `lo_k <= C_k v <= hi_k`
+/// for every column `k`, with `D` diagonal. A small active-set method: it
+/// adds violated columns at their nearest bound and drops active columns
+/// whose multiplier has the wrong sign (the bound no longer binds).
+fn box_constrained_projection(
+    v0: &[f64],
+    diag: &[f64],
+    c: &[f64],
+    leaf_count: usize,
+    interval: &[(f64, f64)],
+) -> EngineResult<Vec<f64>> {
+    let m = interval.len();
+    let exposure = |v: &[f64], k: usize| -> f64 {
+        (0..leaf_count).map(|l| c[k * leaf_count + l] * v[l]).sum()
+    };
+    let reachable: Vec<bool> = (0..m)
+        .map(|k| (0..leaf_count).any(|l| c[k * leaf_count + l] != 0.0))
+        .collect();
+    let mut active = vec![false; m];
+    let mut targets = vec![0.0_f64; m];
+    let mut v = v0.to_vec();
+    for _ in 0..(4 * m + 4) {
+        let mut changed = false;
+        // Add violated columns at the nearest bound.
+        for k in 0..m {
+            if active[k] || !reachable[k] {
+                continue;
+            }
+            let (lo, hi) = interval[k];
+            let e = exposure(&v, k);
+            let tol = 1e-9 * (lo.abs() + hi.abs() + e.abs()) + 1e-15;
+            if e < lo - tol || e > hi + tol {
+                active[k] = true;
+                targets[k] = if e < lo { lo } else { hi };
+                changed = true;
+            }
+        }
+        let (solved, lambda) =
+            constrained_newton_projection(v0, diag, c, leaf_count, &active, &targets)?;
+        v = solved;
+        // Drop active columns whose bound no longer binds. With
+        // `v = v0 - D^-1 C' lambda`, an active upper bound needs
+        // `lambda >= 0` and an active lower bound `lambda <= 0`; an
+        // equality (`lo == hi`) always stays.
+        let mut dropped = false;
+        for (k, lambda_k) in lambda {
+            let (lo, hi) = interval[k];
+            if lo == hi {
+                continue;
+            }
+            let at_upper = targets[k] == hi;
+            if (at_upper && lambda_k < 0.0) || (!at_upper && lambda_k > 0.0) {
+                active[k] = false;
+                dropped = true;
+            }
+        }
+        if dropped {
+            let (solved, _) =
+                constrained_newton_projection(v0, diag, c, leaf_count, &active, &targets)?;
+            v = solved;
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(v)
+}
+
 /// `argmin_v 1/2 (v - v0)' D (v - v0)` subject to `C_S v = t_S` for the
-/// active columns `S`, with `D` diagonal.
+/// active columns `S`, with `D` diagonal. Returns the solution and each
+/// active column's multiplier. A column whose constraint is implied by (or
+/// conflicts with) the others is left out rather than solved with a huge
+/// multiplier.
 fn constrained_newton_projection(
     v0: &[f64],
     diag: &[f64],
@@ -507,11 +576,11 @@ fn constrained_newton_projection(
     leaf_count: usize,
     active: &[bool],
     targets: &[f64],
-) -> EngineResult<Vec<f64>> {
+) -> EngineResult<ProjectionSolution> {
     let idx: Vec<usize> = (0..active.len()).filter(|&k| active[k]).collect();
     let s = idx.len();
     if s == 0 {
-        return Ok(v0.to_vec());
+        return Ok((v0.to_vec(), Vec::new()));
     }
     // G = C_S D^-1 C_S', r = C_S v0 - t_S
     let mut g = vec![0.0_f64; s * s];
@@ -524,11 +593,7 @@ fn constrained_newton_projection(
             g[a * s + b] = (0..leaf_count).map(|l| row_a[l] * row_b[l] / diag[l]).sum();
         }
     }
-    let trace: f64 = (0..s).map(|a| g[a * s + a]).sum();
-    for a in 0..s {
-        g[a * s + a] += 1e-12 * trace.max(1e-300);
-    }
-    let lambda = solve_dense(&mut g, &mut r, s)?;
+    let lambda = solve_psd_dropping(&mut g, &mut r, s);
     let mut v = v0.to_vec();
     for l in 0..leaf_count {
         let mut adj = 0.0_f64;
@@ -537,45 +602,63 @@ fn constrained_newton_projection(
         }
         v[l] -= adj / diag[l];
     }
-    Ok(v)
+    Ok((v, idx.iter().copied().zip(lambda).collect()))
 }
 
-/// Gaussian elimination with partial pivoting; `a` is `n * n` row-major.
-fn solve_dense(a: &mut [f64], b: &mut [f64], n: usize) -> EngineResult<Vec<f64>> {
-    for col in 0..n {
-        let pivot = (col..n)
-            .max_by(|&x, &y| a[x * n + col].abs().total_cmp(&a[y * n + col].abs()))
-            .unwrap_or(col);
-        if a[pivot * n + col].abs() < 1e-300 {
-            return Err(EngineError::ContractViolation(
-                "benchmark projection system is singular".to_string(),
-            ));
+/// Solve the symmetric positive semi-definite system `a x = b` (`n * n`,
+/// row-major) by Cholesky, setting `x_j = 0` for any direction that is
+/// (numerically) a combination of the earlier ones.
+fn solve_psd_dropping(a: &mut [f64], b: &mut [f64], n: usize) -> Vec<f64> {
+    let max_diag = (0..n).map(|i| a[i * n + i]).fold(0.0_f64, f64::max);
+    let tol = max_diag * 1e-10 + 1e-300;
+    let mut l = vec![0.0_f64; n * n];
+    let mut kept = vec![true; n];
+    for j in 0..n {
+        let mut d = a[j * n + j];
+        for k in 0..j {
+            d -= l[j * n + k] * l[j * n + k];
         }
-        if pivot != col {
-            for j in 0..n {
-                a.swap(col * n + j, pivot * n + j);
+        if d <= tol {
+            kept[j] = false;
+            continue;
+        }
+        let d = d.sqrt();
+        l[j * n + j] = d;
+        for i in j + 1..n {
+            let mut v = a[i * n + j];
+            for k in 0..j {
+                v -= l[i * n + k] * l[j * n + k];
             }
-            b.swap(col, pivot);
+            l[i * n + j] = v / d;
         }
-        for row in col + 1..n {
-            let f = a[row * n + col] / a[col * n + col];
-            if f != 0.0 {
-                for j in col..n {
-                    a[row * n + j] -= f * a[col * n + j];
-                }
-                b[row] -= f * b[col];
+    }
+    let mut y = vec![0.0_f64; n];
+    for i in 0..n {
+        if !kept[i] {
+            continue;
+        }
+        let mut v = b[i];
+        for k in 0..i {
+            if kept[k] {
+                v -= l[i * n + k] * y[k];
             }
         }
+        y[i] = v / l[i * n + i];
     }
     let mut x = vec![0.0_f64; n];
-    for row in (0..n).rev() {
-        let mut sum = b[row];
-        for j in row + 1..n {
-            sum -= a[row * n + j] * x[j];
+    for i in (0..n).rev() {
+        if !kept[i] {
+            continue;
         }
-        x[row] = sum / a[row * n + row];
+        let mut v = y[i];
+        for k in i + 1..n {
+            if kept[k] {
+                v -= l[k * n + i] * x[k];
+            }
+        }
+        x[i] = v / l[i * n + i];
     }
-    Ok(x)
+    x
 }
 
 /// A tree's node layout: which local ids are splits and which are leaves,
@@ -705,12 +788,9 @@ impl TreeLayout {
         stumps: &mut [TrainedStump],
         new_terminal_values: &[f32],
     ) -> EngineResult<()> {
-        for local in 0..self.stump_at.len() as u32 {
-            if !self.is_split(local) {
-                continue;
-            }
+        for stump in stumps.iter_mut() {
+            let (_, local) = decode_tree_node_id(stump.split.node_id);
             let parent_abs = self.split_absolute[local as usize];
-            let stump = &mut stumps[self.stump_at[local as usize]];
             let left = left_child_node_id(local)?;
             let right = right_child_node_id(local)?;
             if let Some(&i) = self.terminal_index.get(&left) {
@@ -783,12 +863,55 @@ mod tests {
         let v0 = [1.0, -0.5, 0.25, 2.0];
         let diag = [1.0, 2.0, 3.0, 4.0];
         let c = [0.5, -0.5, 1.0, 0.0, 0.0, 1.0, 1.0, -1.0];
-        let v =
+        let (v, _) =
             constrained_newton_projection(&v0, &diag, &c, 4, &[true, true], &[0.0, 0.1]).unwrap();
         let e0: f64 = (0..4).map(|l| c[l] * v[l]).sum();
         let e1: f64 = (0..4).map(|l| c[4 + l] * v[l]).sum();
         assert!(e0.abs() < 1e-9);
         assert!((e1 - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn box_projection_releases_a_bound_that_stops_binding() {
+        // Two nearly collinear columns: fixing the first at its upper bound
+        // brings the second inside its interval, so it must not be pinned.
+        let v0 = [2.0, -1.0, 0.5];
+        let diag = [1.0, 1.0, 1.0];
+        let c = [1.0, -1.0, 0.0, 1.0, -0.9, -0.1];
+        let interval = [(-0.5, 0.5), (-0.5, 0.6)];
+        let v = box_constrained_projection(&v0, &diag, &c, 3, &interval).unwrap();
+        for (k, &(lo, hi)) in interval.iter().enumerate() {
+            let e: f64 = (0..3).map(|l| c[k * 3 + l] * v[l]).sum();
+            assert!(e >= lo - 1e-9 && e <= hi + 1e-9, "column {k}: {e}");
+        }
+        let first: f64 = (0..3).map(|l| c[l] * v[l]).sum();
+        assert!((first - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dependent_constraints_do_not_blow_up() {
+        // The second column duplicates the first: the solver must not
+        // return a huge multiplier.
+        let v0 = [1.0, 0.0, -1.0];
+        let diag = [1.0, 2.0, 1.0];
+        let c = [1.0, 0.0, -1.0, 1.0, 0.0, -1.0];
+        let (v, _) =
+            constrained_newton_projection(&v0, &diag, &c, 3, &[true, true], &[0.0, 0.0]).unwrap();
+        assert!(v.iter().all(|x| x.is_finite() && x.abs() < 10.0));
+        let e: f64 = (0..3).map(|l| c[l] * v[l]).sum();
+        assert!(e.abs() < 1e-9);
+    }
+
+    #[test]
+    fn era_sd_survives_a_large_offset() {
+        let s = state(
+            vec![1.0, 2.0, 3.0, 4.0],
+            vec![0, 0, 0, 0],
+            BenchmarkBudget::Schedule(vec![0.0]),
+        );
+        let small = s.era_mean_sd(&[0.1, 0.2, 0.3, 0.4]);
+        let offset = s.era_mean_sd(&[1000.1, 1000.2, 1000.3, 1000.4]);
+        assert!((small - offset).abs() < 1e-3 * small, "{small} vs {offset}");
     }
 
     #[test]

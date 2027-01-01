@@ -188,6 +188,11 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         # accepting the parameter here would silently train an unsampled
         # model. Reject it instead, matching how joint MultiLabelGBMRanker
         # rejects kwargs it cannot honour.
+        if self._is_multiclass and getattr(self, "benchmark_mode", "none") != "none":
+            raise ValueError(
+                "benchmark_mode is not supported for multiclass classification; it "
+                "supports binary targets"
+            )
         if self._is_multiclass and float(getattr(self, "colsample_bynode", 1.0)) < 1.0:
             raise ValueError(
                 "colsample_bynode is not supported for multiclass classification "

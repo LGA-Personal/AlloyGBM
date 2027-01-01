@@ -2271,6 +2271,7 @@ class _GBMEstimatorCore(
             else None
         )
         mode = self._auto_rounds_mode(targets, fit_kwargs)
+        self._check_benchmark_fit_inputs(X, y, benchmark, mode)
         if mode == _auto_rounds.MODE_HOLDOUT:
             self._check_holdout_inputs(X, targets, fit_kwargs)
             validated_holdout_eras = (
@@ -2281,7 +2282,7 @@ class _GBMEstimatorCore(
                 if time_index is not None
                 else (
                     validated_holdout_eras
-                    if self.era_split_mode != "none"
+                    if self.era_split_mode != "none" or self.benchmark_mode != "none"
                     else None
                 )
             )
@@ -2604,6 +2605,28 @@ class _GBMEstimatorCore(
             "eras": effective_eras,
         }
 
+    def _check_benchmark_fit_inputs(
+        self, X: object, y: object, benchmark: object | None, mode: str
+    ) -> None:
+        """Early checks so row slicing and repeats never see a bad benchmark."""
+        if benchmark is None or _validate_benchmark_mode(self.benchmark_mode) == "none":
+            return
+        rows = len(y) if hasattr(y, "__len__") else None  # type: ignore[arg-type]
+        bench_rows = np.asarray(benchmark).shape[0] if np.ndim(benchmark) else 0
+        if rows is not None and bench_rows != rows:
+            raise ValueError(f"benchmark has {bench_rows} rows but X has {rows}")
+        kind = _describe_benchmark_budget(self.benchmark_budget)
+        if mode in (_auto_rounds.MODE_HOLDOUT, _auto_rounds.MODE_EVAL_SET) and kind in (
+            "linear",
+            "schedule",
+            "callable",
+        ):
+            raise ValueError(
+                "a benchmark_budget schedule needs an explicit integer n_estimators: "
+                "with n_estimators='auto' the round count changes between the "
+                "early-stopping pass and the final fit, which would stretch the schedule"
+            )
+
     def _benchmark_kwargs(
         self,
         benchmark: object | None,
@@ -2802,7 +2825,10 @@ class _GBMEstimatorCore(
                 "latest_periods"
                 if (
                     fit_kwargs["time_index"] is not None
-                    or (self.era_split_mode != "none" and fit_kwargs["eras"] is not None)
+                    or (
+                        (self.era_split_mode != "none" or self.benchmark_mode != "none")
+                        and fit_kwargs["eras"] is not None
+                    )
                 )
                 else "random"
             ),

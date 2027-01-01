@@ -282,3 +282,44 @@ def test_multiclass_is_rejected() -> None:
         GBMClassifier(n_estimators=5, benchmark_mode="leaf").fit(
             X, labels, eras=eras, benchmark=benchmark
         )
+
+
+def test_step_schedule_ending_at_zero_pulls_the_model_back() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    model = _model(
+        n_estimators=40, benchmark_mode="leaf", benchmark_budget=[0.5] * 20 + [0.0]
+    ).fit(X, y, eras=eras, benchmark=benchmark)
+    pred = model.predict(X)
+    assert abs(_era_mean_cov(pred, benchmark, eras)) < 1e-3 * np.std(pred)
+
+
+def test_ranker_rejects_benchmark_mode_clearly() -> None:
+    from alloygbm import GBMRanker
+
+    X, y, _, _, _ = _panel()
+    group = np.repeat(np.arange(len(y) // 20), 20)
+    with pytest.raises(ValueError, match="not supported for GBMRanker"):
+        GBMRanker(n_estimators=3, benchmark_mode="leaf").fit(X, np.round(y) % 3, group=group)
+
+
+def test_multiclass_is_rejected_before_training() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    labels = np.digitize(y, np.quantile(y, [0.33, 0.67]))
+    with pytest.raises(ValueError, match="multiclass"):
+        GBMClassifier(n_estimators=5, benchmark_mode="leaf").fit(
+            X, labels, eras=eras, benchmark=benchmark
+        )
+
+
+def test_short_benchmark_with_auto_rounds_raises_value_error() -> None:
+    X, y, benchmark, eras, _ = _panel(n_eras=40, rows_per_era=60)
+    with pytest.raises(ValueError, match="rows"):
+        GBMRegressor(benchmark_mode="leaf").fit(X, y, eras=eras, benchmark=benchmark[:-5])
+
+
+def test_schedule_with_auto_rounds_needs_explicit_n_estimators() -> None:
+    X, y, benchmark, eras, _ = _panel(n_eras=40, rows_per_era=60)
+    with pytest.raises(ValueError, match="explicit integer n_estimators"):
+        GBMRegressor(benchmark_mode="leaf", benchmark_budget=(0.0, 0.3)).fit(
+            X, y, eras=eras, benchmark=benchmark
+        )
