@@ -580,7 +580,8 @@ impl Trainer {
     fn resolve_benchmark_state(
         &self,
         dataset: &TrainingDataset,
-        objective_has_quantile: bool,
+        objective_requires_group: bool,
+        objective_is_quantile: bool,
         dart_active: bool,
     ) -> EngineResult<Option<crate::benchmark::BenchmarkState>> {
         let Some(config) = self.benchmark.as_ref() else {
@@ -604,7 +605,43 @@ impl Trainer {
                     .to_string(),
             ));
         }
-        let _ = objective_has_quantile;
+        if config.split_penalty_active() {
+            if self
+                .params
+                .era_split_config
+                .is_some_and(|c| c.mode != alloygbm_core::EraSplitMode::None)
+            {
+                return Err(EngineError::InvalidConfig(
+                    "benchmark split penalty is not supported with era splitting".to_string(),
+                ));
+            }
+            if self.params.neutralization_config.is_some_and(|c| {
+                c.kind == alloygbm_core::NeutralizationKind::SplitPenalty && c.split_penalty > 0.0
+            }) {
+                return Err(EngineError::InvalidConfig(
+                    "benchmark split penalty is not supported with split_penalty neutralization"
+                        .to_string(),
+                ));
+            }
+            if self.params.quantized_grad_bits.is_some() {
+                return Err(EngineError::InvalidConfig(
+                    "benchmark split penalty is not supported with quantized gradients".to_string(),
+                ));
+            }
+        }
+        if config.steer_gradients && objective_is_quantile {
+            return Err(EngineError::InvalidConfig(
+                "benchmark steering (benchmark_mode 'split' or 'both') is not supported with the \
+                 quantile objective"
+                    .to_string(),
+            ));
+        }
+        if objective_requires_group {
+            return Err(EngineError::InvalidConfig(
+                "benchmark-orthogonal boosting is not supported with ranking objectives"
+                    .to_string(),
+            ));
+        }
         let fallback = self.era_ids.as_deref().or(dataset.time_index.as_deref());
         Ok(Some(crate::benchmark::BenchmarkState::new(
             config,
@@ -2938,6 +2975,7 @@ impl Trainer {
             self.evaluate_fit_contract_on_active_dataset(active_dataset, objective)?;
         let benchmark_state = self.resolve_benchmark_state(
             active_dataset,
+            objective.requires_group_id(),
             objective.quantile_alpha().is_some(),
             dart_params.is_some(),
         )?;
@@ -3366,12 +3404,12 @@ impl Trainer {
             // Benchmark-orthogonal boosting: steer the split search away from
             // benchmark directions the budget does not allow.
             if let Some(state) = benchmark_state.as_ref() {
-                state.steer_gradients(
-                    round_index,
-                    &predictions,
-                    &mut gradient_buffer,
-                    self.params.learning_rate,
-                )?;
+                let round_lr = morph_state
+                    .as_ref()
+                    .map_or(self.params.learning_rate, |ms| {
+                        ms.lr_for_iter(effective_round_index)
+                    });
+                state.steer_gradients(round_index, &predictions, &mut gradient_buffer, round_lr)?;
             }
             let grn_lambda = grn_round_lambda(
                 self.params.grn_strength,
@@ -3435,10 +3473,15 @@ impl Trainer {
             let sampled_row_count = root_row_indices.len();
             let gradients = &gradient_buffer;
             let benchmark_split_round = benchmark_state.as_ref().and_then(|state| {
+                let round_lr = morph_state
+                    .as_ref()
+                    .map_or(self.params.learning_rate, |ms| {
+                        ms.lr_for_iter(effective_round_index)
+                    });
                 state.split_round(
                     round_index,
                     &predictions,
-                    self.params.learning_rate,
+                    round_lr,
                     gradients,
                     &root_row_indices,
                 )
@@ -3623,7 +3666,7 @@ impl Trainer {
                     gradients,
                     &predictions,
                     round_index,
-                    self.params.lambda_l2,
+                    round_split_options.l2_lambda,
                     controls.max_abs_leaf_value,
                 )?;
             }

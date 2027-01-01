@@ -414,3 +414,86 @@ def test_steering_alone_combines_with_era_splitting() -> None:
     )
     pred = model.predict(X)
     assert abs(_era_mean_cov(pred, benchmark, eras)) < 1e-3 * np.std(pred)
+def test_step_schedule_ending_at_zero_pulls_the_model_back() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    model = _model(
+        n_estimators=40, benchmark_mode="leaf", benchmark_budget=[0.5] * 20 + [0.0]
+    ).fit(X, y, eras=eras, benchmark=benchmark)
+    pred = model.predict(X)
+    assert abs(_era_mean_cov(pred, benchmark, eras)) < 1e-3 * np.std(pred)
+
+
+def test_ranker_rejects_benchmark_mode_clearly() -> None:
+    from alloygbm import GBMRanker
+
+    X, y, _, _, _ = _panel()
+    group = np.repeat(np.arange(len(y) // 20), 20)
+    with pytest.raises(ValueError, match="not supported for GBMRanker"):
+        GBMRanker(n_estimators=3, benchmark_mode="leaf").fit(X, np.round(y) % 3, group=group)
+
+
+def test_multiclass_is_rejected_before_training() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    labels = np.digitize(y, np.quantile(y, [0.33, 0.67]))
+    with pytest.raises(ValueError, match="multiclass"):
+        GBMClassifier(n_estimators=5, benchmark_mode="leaf").fit(
+            X, labels, eras=eras, benchmark=benchmark
+        )
+
+
+def test_short_benchmark_with_auto_rounds_raises_value_error() -> None:
+    X, y, benchmark, eras, _ = _panel(n_eras=40, rows_per_era=60)
+    with pytest.raises(ValueError, match="rows"):
+        GBMRegressor(benchmark_mode="leaf").fit(X, y, eras=eras, benchmark=benchmark[:-5])
+
+
+def test_schedule_with_auto_rounds_needs_explicit_n_estimators() -> None:
+    X, y, benchmark, eras, _ = _panel(n_eras=40, rows_per_era=60)
+    with pytest.raises(ValueError, match="explicit integer n_estimators"):
+        GBMRegressor(benchmark_mode="leaf", benchmark_budget=(0.0, 0.3)).fit(
+            X, y, eras=eras, benchmark=benchmark
+        )
+
+
+def test_split_penalty_with_leaf_mode_is_rejected() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    with pytest.raises(ValueError, match="only applies"):
+        _model(benchmark_mode="leaf", benchmark_split_penalty=2.0).fit(
+            X, y, eras=eras, benchmark=benchmark
+        )
+
+
+def test_steering_rejects_quantile_objective() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    with pytest.raises(ValueError, match="quantile"):
+        _model(benchmark_mode="split", objective="quantile").fit(
+            X, y, eras=eras, benchmark=benchmark
+        )
+
+
+def test_split_penalty_tuple_follows_the_resolved_depth() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    # max_depth="auto" resolves to the tree's real depth, so the tuple's last
+    # value lands on the deepest level.
+    kw = dict(benchmark_mode="split", max_depth="auto")
+    probe = _model(**kw)
+    depth = probe._resolved_max_depth()
+    values = [4.0 + (1.0 - 4.0) * d / (depth - 1) for d in range(depth)]
+    as_tuple = _model(benchmark_split_penalty=(4.0, 1.0), **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    as_list = _model(benchmark_split_penalty=values, **kw).fit(
+        X, y, eras=eras, benchmark=benchmark
+    )
+    assert as_tuple.artifact_bytes == as_list.artifact_bytes
+
+
+def test_split_steering_survives_confident_binary_rows() -> None:
+    X, y, benchmark, eras, _ = _panel()
+    labels = (y > np.median(y)).astype(int)
+    model = GBMClassifier(
+        n_estimators=200, learning_rate=0.3, max_depth=6, seed=1, deterministic=True,
+        benchmark_mode="both", benchmark_budget=0.2,
+    ).fit(X, labels, eras=eras, benchmark=benchmark)
+    proba = model.predict_proba(X)[:, 1]
+    assert np.all(np.isfinite(proba))
