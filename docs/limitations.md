@@ -1,7 +1,7 @@
 # Current limitations
 
 What AlloyGBM does not do yet, or does with caveats, as of the `main` branch
-(package version 1.1.1). Fixed limitations are recorded in the
+(package version 1.2.0). Fixed limitations are recorded in the
 [changelog](changelog.md), not here.
 
 ## Release and platforms

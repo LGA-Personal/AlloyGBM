@@ -4,7 +4,8 @@ AlloyGBM is a gradient-boosted decision tree library with a Rust core and a
 scikit-learn-style Python API. It covers regression, binary and multiclass
 classification, and learning-to-rank, and adds tools aimed at time-ordered and
 panel data: purged cross-validation splits, time-aware automatic round
-selection, era-aware split scoring and factor neutralization.
+selection, era-aware split scoring, factor neutralization and
+benchmark-orthogonal boosting.
 
 ```python
 from alloygbm import GBMRegressor
@@ -15,7 +16,7 @@ predictions = model.predict(X_test)
 ```
 
 :::{note}
-**Release status.** The latest release is **1.1.1**. These pages describe
+**Release status.** The latest release is **1.2.0**. These pages describe
 the `main` branch, which may include changes that are not released yet; the
 [changelog](changelog.md) lists them under *Unreleased*.
 :::

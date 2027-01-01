@@ -14,7 +14,7 @@
 pip install alloygbm
 ```
 
-The latest release on PyPI is **1.1.1**. To use changes on the `main` branch
+The latest release on PyPI is **1.2.0**. To use changes on the `main` branch
 that are not released yet, install from source.
 
 Published wheels cover Linux x86_64 (manylinux2014) and macOS arm64. Other

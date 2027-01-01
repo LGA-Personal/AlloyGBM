@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.2.0 (2026-12-31)
+
 ### Added
 
 - **Benchmark-orthogonal boosting** (`benchmark_mode="leaf"`,

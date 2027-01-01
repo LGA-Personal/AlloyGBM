@@ -17,7 +17,7 @@ from alloygbm import GBMRegressor
 
 
 def test_package_exposes_version():
-    assert alloygbm.__version__ == "1.1.1"
+    assert alloygbm.__version__ == "1.2.0"
 
 
 def test_gbmregressor_module_is_public_shim_path():
