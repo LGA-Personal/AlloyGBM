@@ -2229,6 +2229,13 @@ class _GBMEstimatorCore(
         return value stops training; an exception aborts ``fit`` and
         propagates unchanged (``optuna.TrialPruned`` included). Callbacks
         never change what a round trains. See :mod:`alloygbm.callbacks`.
+
+        ``benchmark`` is an optional 1-D ``(n_samples,)`` or 2-D
+        ``(n_samples, n_benchmarks)`` array of existing predictions used when
+        ``benchmark_mode`` is ``"leaf"``, ``"split"``, or ``"both"`` (with
+        periods taken from ``eras``, falling back to ``time_index``, or a
+        single period if both are omitted). Controlled by ``benchmark_budget``
+        and ``benchmark_split_penalty``. Not needed at prediction time.
         """
         callbacks = validate_callbacks(callbacks)
         with fit_budget(time_limit), fit_callbacks(self, callbacks):
@@ -2745,7 +2752,7 @@ class _GBMEstimatorCore(
         )
         if mode == "leaf" and any(
             value > 0.0
-            for value in _resolve_benchmark_split_penalty(self.benchmark_split_penalty, 1)
+            for value in _resolve_benchmark_split_penalty(self.benchmark_split_penalty, 2)
         ):
             raise ValueError(
                 "benchmark_split_penalty only applies with benchmark_mode='split' or "

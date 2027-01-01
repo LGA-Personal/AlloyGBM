@@ -41,8 +41,10 @@ There is no `scale_pos_weight`; use `sample_weight` for class imbalance.
 
 `fit` accepts the same keyword arguments as
 [`GBMRegressor.fit`](gbmregressor.md#fitting), including `eval_set`,
-`time_limit` and `callbacks`. Early stopping and `best_score_` use log loss on
-the validation set.
+`time_limit`, `callbacks` and `benchmark` (binary classification only, on the
+raw log-odds margin; see
+[Benchmark-orthogonal boosting](special-modes.md#benchmark-orthogonal-boosting)).
+Early stopping and `best_score_` use log loss on the validation set.
 
 Extra fitted attributes: `classes_`, `n_classes_`, and for multiclass fits
 `multiclass_strategy_`.
@@ -100,8 +102,8 @@ Related settings:
 
 ## Not supported
 
-- `colsample_bynode < 1.0`, monotone constraints, `apply` and GLM or quantile
-  objectives on multiclass fits.
+- `colsample_bynode < 1.0`, `benchmark_mode != "none"`, monotone constraints,
+  `apply` and GLM or quantile objectives on multiclass fits.
 - `neutralization="pre_target"` on any classifier (target residualization is
   not defined for labels). The other neutralization modes work.
 

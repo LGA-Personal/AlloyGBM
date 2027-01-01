@@ -414,6 +414,8 @@ def test_steering_alone_combines_with_era_splitting() -> None:
     )
     pred = model.predict(X)
     assert abs(_era_mean_cov(pred, benchmark, eras)) < 1e-3 * np.std(pred)
+
+
 def test_step_schedule_ending_at_zero_pulls_the_model_back() -> None:
     X, y, benchmark, eras, _ = _panel()
     model = _model(
@@ -455,12 +457,32 @@ def test_schedule_with_auto_rounds_needs_explicit_n_estimators() -> None:
         )
 
 
-def test_split_penalty_with_leaf_mode_is_rejected() -> None:
+@pytest.mark.parametrize("penalty", [2.0, (0.0, 2.0), [0.0, 1.0]])
+def test_split_penalty_with_leaf_mode_is_rejected(penalty) -> None:
     X, y, benchmark, eras, _ = _panel()
     with pytest.raises(ValueError, match="only applies"):
-        _model(benchmark_mode="leaf", benchmark_split_penalty=2.0).fit(
+        _model(benchmark_mode="leaf", benchmark_split_penalty=penalty).fit(
             X, y, eras=eras, benchmark=benchmark
         )
+
+
+@pytest.mark.parametrize("penalty", [0.0, 2.0])
+def test_split_mode_round_zero_honors_positive_cap(penalty: float) -> None:
+    X, y, benchmark, eras, _ = _panel(n_eras=30, rows_per_era=100)
+    kw = dict(
+        n_estimators=1,
+        max_depth=1,
+        learning_rate=0.5,
+        training_policy="manual",
+        benchmark_mode="split",
+        benchmark_split_penalty=penalty,
+    )
+    strict = _model(benchmark_budget=0.0, **kw).fit(X, y, eras=eras, benchmark=benchmark)
+    relaxed = _model(benchmark_budget=0.5, **kw).fit(X, y, eras=eras, benchmark=benchmark)
+    strict_corr = abs(_era_mean_corr(strict.predict(X), benchmark, eras))
+    relaxed_corr = abs(_era_mean_corr(relaxed.predict(X), benchmark, eras))
+    assert strict_corr < 0.05
+    assert relaxed_corr > strict_corr + 0.2
 
 
 def test_steering_rejects_quantile_objective() -> None:

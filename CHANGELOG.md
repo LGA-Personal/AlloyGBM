@@ -23,8 +23,8 @@
   budgets, schedules and target correlations, and works for binary
   classification. `"both"` adds the exact leaf projection. An optional gain
   penalty (`benchmark_split_penalty`, off by default) can vary by depth.
-  Steering skips quantile leaf refinement and the binary auto policy's extra
-  Newton steps.
+  Steering rejects the quantile objective (use `benchmark_mode="leaf"` for
+  quantile) and skips the binary auto policy's extra Newton steps.
 
 ## 1.1.1 (2026-12-31)
 

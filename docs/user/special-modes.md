@@ -245,14 +245,16 @@ from about `2.0` such splits are not taken. It can vary by depth:
 one value per depth, the last value repeating. In our tests it added little on
 top of steering and slows fitting, so it is off by default.
 
-Training-set exposure is exact; on new data the correlation is close to zero
-only as far as the benchmark's relationship with the features holds there.
-The benchmark is needed only for `fit`, not for prediction. `GBMRegressor` and
-binary `GBMClassifier` (on the raw margin) are supported; `GBMRanker`,
-multiclass, DART, linear leaves and monotone constraints are not, and
-steering (`"split"`, `"both"`) does not support the quantile objective. The
-optional gain penalty also does not combine with era splitting,
-`split_penalty` factor neutralization or quantized gradients.
+With `"leaf"` or `"both"`, training-set exposure is exact (and `sample_weight`,
+when provided, weights the within-era covariance and standardization); on new
+data the correlation is close to zero only as far as the benchmark's
+relationship with the features holds there. The benchmark is needed only for
+`fit`, not for prediction. `GBMRegressor` and binary `GBMClassifier` (on the
+raw margin) are supported; `GBMRanker`, multiclass, DART, linear leaves and
+monotone constraints are not, and steering (`"split"`, `"both"`) does not
+support the quantile objective. The optional gain penalty also does not combine
+with era splitting, `split_penalty` factor neutralization or quantized
+gradients.
 
 ## Quantized gradients
 

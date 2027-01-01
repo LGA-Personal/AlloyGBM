@@ -73,8 +73,10 @@ Ranker-specific parameters:
   relevance labels, which is rarely meaningful for ranking. Use
   `alloygbm.ndcg`.
 - **`fit`** accepts the keyword arguments of
-  [`GBMRegressor.fit`](gbmregressor.md#fitting) except `time_limit`, plus
-  `group` and `eval_group`. Callbacks work.
+  [`GBMRegressor.fit`](gbmregressor.md#fitting) except `time_limit` and
+  `benchmark`, plus `group` and `eval_group`. Callbacks work.
+  `benchmark_mode != "none"` is rejected on `GBMRanker` and
+  `MultiLabelGBMRanker`.
 - `neutralization="pre_target"` is rejected; the other neutralization modes
   work, and factor exposures are reordered with the rows.
 
