@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Batch prediction can use QuickScorer on eligible trees within a mixed
+  ensemble while preserving the original tree summation order. Compaction
+  of piecewise-linear leaf terms can change the last bits of their predictions.
+
 ## 1.2.0 (2026-12-31)
 
 ### Added

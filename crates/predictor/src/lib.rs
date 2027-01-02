@@ -12,7 +12,6 @@ mod quickscorer;
 pub mod soft;
 use quickscorer::{
     HybridQuickScorer, MIN_QUICKSCORER_ROWS, QuickScorerEnsemble, eval_dense_multiclass,
-    eval_dense_multiclass_raw,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -726,31 +725,18 @@ fn eval_hybrid_rows(
     if hqs.fallback_tree_indices.is_empty() {
         return hqs.qs.eval_rows(rows, baseline, post_transform);
     }
-    let mut preds = hqs
-        .qs
-        .eval_rows(rows, baseline, PostTransformKind::Identity);
-    let fallback = &hqs.fallback_tree_indices;
-    if should_parallel_predict_batch(rows.len(), fallback.len()) {
-        preds
-            .par_iter_mut()
-            .zip(rows.par_iter())
-            .for_each(|(p, row)| {
-                let mut raw = *p;
-                for &tree_idx in fallback {
-                    raw += predict_tree_contribution(&trees[tree_idx], row, use_float);
-                }
-                *p = post_transform.apply(raw);
-            });
-    } else {
-        for (p, row) in preds.iter_mut().zip(rows.iter()) {
-            let mut raw = *p;
-            for &tree_idx in fallback {
-                raw += predict_tree_contribution(&trees[tree_idx], row, use_float);
+    hqs.eval_mixed(
+        rows.len(),
+        |r| &rows[r],
+        baseline,
+        post_transform,
+        |mut acc, range, row| {
+            for tree in &trees[range] {
+                acc += predict_tree_contribution(tree, row, use_float);
             }
-            *p = post_transform.apply(raw);
-        }
-    }
-    preds
+            acc
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -769,34 +755,18 @@ fn eval_hybrid_dense(
             .qs
             .eval_dense(values, row_count, feature_count, baseline, post_transform);
     }
-    let mut preds = hqs.qs.eval_dense(
-        values,
+    hqs.eval_mixed(
         row_count,
-        feature_count,
+        |r| &values[r * feature_count..(r + 1) * feature_count],
         baseline,
-        PostTransformKind::Identity,
-    );
-    let fallback = &hqs.fallback_tree_indices;
-    if should_parallel_predict_batch(row_count, fallback.len()) {
-        preds.par_iter_mut().enumerate().for_each(|(r, p)| {
-            let row = &values[r * feature_count..(r + 1) * feature_count];
-            let mut raw = *p;
-            for &tree_idx in fallback {
-                raw += predict_tree_contribution(&trees[tree_idx], row, use_float);
+        post_transform,
+        |mut acc, range, row| {
+            for tree in &trees[range] {
+                acc += predict_tree_contribution(tree, row, use_float);
             }
-            *p = post_transform.apply(raw);
-        });
-    } else {
-        for (r, p) in preds.iter_mut().enumerate() {
-            let row = &values[r * feature_count..(r + 1) * feature_count];
-            let mut raw = *p;
-            for &tree_idx in fallback {
-                raw += predict_tree_contribution(&trees[tree_idx], row, use_float);
-            }
-            *p = post_transform.apply(raw);
-        }
-    }
-    preds
+            acc
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -815,41 +785,29 @@ fn eval_hybrid_dense_bytes(
             .qs
             .eval_dense_bytes(bytes, row_count, feature_count, baseline, post_transform);
     }
-    let mut preds = hqs.qs.eval_dense_bytes(
-        bytes,
-        row_count,
-        feature_count,
-        baseline,
-        PostTransformKind::Identity,
-    );
-    let fallback = &hqs.fallback_tree_indices;
-    let row_bytes = feature_count * std::mem::size_of::<f32>();
-    let run_chunk = |row_start: usize, out_chunk: &mut [f32]| {
-        let mut row_buf = vec![0.0_f32; feature_count];
-        for (local_idx, p) in out_chunk.iter_mut().enumerate() {
-            let byte_start = (row_start + local_idx) * row_bytes;
-            for (fi, item) in row_buf.iter_mut().enumerate() {
-                let bi = byte_start + fi * 4;
-                *item =
-                    f32::from_ne_bytes([bytes[bi], bytes[bi + 1], bytes[bi + 2], bytes[bi + 3]]);
-            }
-            let mut raw = *p;
-            for &tree_idx in fallback {
-                raw += predict_tree_contribution(&trees[tree_idx], &row_buf, use_float);
-            }
-            *p = post_transform.apply(raw);
-        }
-    };
-    if should_parallel_predict_batch(row_count, fallback.len()) {
-        let chunk_size = 4096.max(row_count / (rayon::current_num_threads().max(1) * 4));
-        preds
-            .par_chunks_mut(chunk_size)
-            .enumerate()
-            .for_each(|(ci, out_chunk)| run_chunk(ci * chunk_size, out_chunk));
-    } else {
-        run_chunk(0, &mut preds);
+    // Decode bounded batches for the tree walker as well as QuickScorer.
+    let chunk_rows = (65_536 / feature_count).max(1);
+    let mut output = Vec::with_capacity(row_count);
+    let mut values = Vec::with_capacity(chunk_rows * feature_count);
+    for chunk in bytes.chunks(chunk_rows * feature_count * size_of::<f32>()) {
+        values.clear();
+        values.extend(
+            chunk
+                .chunks_exact(size_of::<f32>())
+                .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])),
+        );
+        output.extend(eval_hybrid_dense(
+            hqs,
+            trees,
+            &values,
+            values.len() / feature_count,
+            feature_count,
+            baseline,
+            use_float,
+            post_transform,
+        ));
     }
-    preds
+    output
 }
 
 fn eval_hybrid_dense_multiclass(
@@ -861,33 +819,30 @@ fn eval_hybrid_dense_multiclass(
     feature_count: usize,
     use_float: bool,
 ) -> Vec<f32> {
-    let qs_refs: Vec<&QuickScorerEnsemble> = class_qs.iter().map(|h| &h.qs).collect();
-    let total_fallback: usize = class_qs.iter().map(|h| h.fallback_tree_indices.len()).sum();
-    if total_fallback == 0 {
+    if class_qs.iter().all(|h| h.fallback_tree_indices.is_empty()) {
+        let qs_refs: Vec<&QuickScorerEnsemble> = class_qs.iter().map(|h| &h.qs).collect();
         return eval_dense_multiclass(&qs_refs, baselines, values, row_count, feature_count);
     }
+
     let k = class_qs.len();
-    let mut output =
-        eval_dense_multiclass_raw(&qs_refs, baselines, values, row_count, feature_count);
-    let apply_row = |r: usize, logits: &mut [f32]| {
-        let row = &values[r * feature_count..(r + 1) * feature_count];
-        for (c, hqs) in class_qs.iter().enumerate() {
-            for &tree_idx in &hqs.fallback_tree_indices {
-                logits[c] += predict_tree_contribution(&class_trees[c][tree_idx], row, use_float);
-            }
+    let mut output = vec![0.0; row_count * k];
+    for (class, hqs) in class_qs.iter().enumerate() {
+        let logits = eval_hybrid_dense(
+            hqs,
+            &class_trees[class],
+            values,
+            row_count,
+            feature_count,
+            baselines[class],
+            use_float,
+            PostTransformKind::Identity,
+        );
+        for (row, logit) in output.chunks_exact_mut(k).zip(logits) {
+            row[class] = logit;
         }
-        softmax_in_place(logits);
-    };
-    if should_parallel_predict_batch(row_count, total_fallback) {
-        output
-            .par_chunks_mut(k)
-            .enumerate()
-            .for_each(|(r, logits)| apply_row(r, logits));
-    } else {
-        output
-            .chunks_mut(k)
-            .enumerate()
-            .for_each(|(r, logits)| apply_row(r, logits));
+    }
+    for row in output.chunks_exact_mut(k) {
+        softmax_in_place(row);
     }
     output
 }
@@ -4584,8 +4539,8 @@ mod tests {
             let mut cat2 = make_categorical_tree(2, vec![0b0000_0010]);
             cat2.tree_weight = 1.25;
             collapse_tree_branch_contributions(&mut cat2);
-            trees.push(cat1);
-            trees.push(deep);
+            trees.insert(3, cat1);
+            trees.insert(12, deep);
             trees.push(cat2);
             trees
         };
@@ -4630,7 +4585,7 @@ mod tests {
                 .get_or_init_quickscorer()
                 .expect("mixed model must build HybridQuickScorer");
             assert_eq!(hqs.qs.num_trees(), 20);
-            assert_eq!(hqs.fallback_tree_indices, vec![20, 21, 22]);
+            assert_eq!(hqs.fallback_tree_indices, vec![3, 12, 22]);
 
             let expected: Vec<f32> = row_vecs
                 .iter()
@@ -4640,26 +4595,9 @@ mod tests {
             let actual_dense = p.predict_batch_dense(&data, row_count, fc).unwrap();
             let actual_bytes = p.predict_batch_dense_bytes(&bytes, row_count, fc).unwrap();
 
-            for i in 0..row_count {
-                assert!(
-                    (actual_rows[i] - expected[i]).abs() < 1e-5,
-                    "obj={objective} rows[{i}]: {} vs {}",
-                    actual_rows[i],
-                    expected[i]
-                );
-                assert!(
-                    (actual_dense[i] - expected[i]).abs() < 1e-5,
-                    "obj={objective} dense[{i}]: {} vs {}",
-                    actual_dense[i],
-                    expected[i]
-                );
-                assert!(
-                    (actual_bytes[i] - expected[i]).abs() < 1e-5,
-                    "obj={objective} bytes[{i}]: {} vs {}",
-                    actual_bytes[i],
-                    expected[i]
-                );
-            }
+            assert_eq!(actual_rows, expected, "row batch: {objective}");
+            assert_eq!(actual_dense, expected, "dense batch: {objective}");
+            assert_eq!(actual_bytes, expected, "byte batch: {objective}");
         }
 
         // Multiclass hybrid parity
@@ -4683,7 +4621,7 @@ mod tests {
             .expect("mixed multiclass model must build hybrid QuickScorers");
         for hqs in class_qs {
             assert_eq!(hqs.qs.num_trees(), 20);
-            assert_eq!(hqs.fallback_tree_indices, vec![20, 21, 22]);
+            assert_eq!(hqs.fallback_tree_indices, vec![3, 12, 22]);
         }
 
         let expected_mc = mc.predict_batch_multiclass(&row_vecs).unwrap();
@@ -4691,12 +4629,7 @@ mod tests {
             .predict_batch_dense_multiclass(&data, row_count, fc)
             .unwrap();
         assert_eq!(actual_mc.len(), expected_mc.len());
-        for (i, (&a, &e)) in actual_mc.iter().zip(expected_mc.iter()).enumerate() {
-            assert!(
-                (a - e).abs() < 1e-5,
-                "multiclass hybrid idx {i}: actual={a} expected={e}"
-            );
-        }
+        assert_eq!(actual_mc, expected_mc);
     }
 
     #[test]
