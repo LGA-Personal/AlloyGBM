@@ -167,3 +167,38 @@ def test_warnings_for_max_depth_cap_and_auto_rounds_fallback() -> None:
         warnings.simplefilter("always")
         GBMRegressor(n_estimators="auto", boosting_mode="dart", seed=1).fit(X, y)
     assert any("fell back to 100" in str(w.message) for w in caught)
+
+
+@pytest.mark.parametrize("rng_factory", [np.random.RandomState, np.random.default_rng])
+@pytest.mark.parametrize("classes", [2, 3])
+def test_classifier_resolves_rng_alias_once_per_fit(rng_factory, classes):
+    X, y = _reg_data()
+    labels = np.arange(len(y)) % classes
+    rng = rng_factory(7)
+    reference_rng = rng_factory(7)
+    draw = "randint" if isinstance(rng, np.random.RandomState) else "integers"
+    seed = int(getattr(reference_rng, draw)(0, 2**31 - 1))
+    params = dict(n_estimators=5, row_subsample=0.75, training_policy="manual")
+    model = GBMClassifier(random_state=rng, **params).fit(X, labels)
+    reference = GBMClassifier(seed=seed, **params).fit(X, labels)
+    np.testing.assert_array_equal(model.predict_proba(X), reference.predict_proba(X))
+    assert model.seed == 0
+    assert getattr(rng, draw)(0, 2**31 - 1) == getattr(reference_rng, draw)(0, 2**31 - 1)
+
+
+@pytest.mark.parametrize("estimator", [GBMRegressor, GBMClassifier, GBMRanker])
+def test_numeric_categories_predict_on_sparse_input(estimator):
+    X, y = _reg_data()
+    X[:, 0] = np.arange(len(y)) % 3
+    labels, fit_kwargs = y, {"categorical_feature_values": X[:, 0].astype(int).astype(str)}
+    if estimator is GBMClassifier:
+        labels = X[:, 0].astype(int)
+    if estimator is GBMRanker:
+        labels = (y > 0).astype(int)
+        fit_kwargs["group"] = np.repeat(np.arange(12), 10)
+    model = estimator(
+        n_estimators=5,
+        categorical_feature_indices=[0],
+        max_cat_threshold=8,
+    ).fit(sparse.csr_matrix(X), labels, **fit_kwargs)
+    np.testing.assert_array_equal(model.predict(sparse.csc_matrix(X)), model.predict(X))

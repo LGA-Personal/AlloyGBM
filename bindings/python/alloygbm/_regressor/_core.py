@@ -2250,6 +2250,9 @@ class _GBMEstimatorCore(
     @contextlib.contextmanager
     def _applied_alias_overrides(self):
         """Temporarily map LightGBM/XGBoost/sklearn migration aliases onto canonical attributes during fit."""
+        if getattr(self, "_alias_overrides_active", False):
+            yield
+            return
         alias_specs = (
             ("num_leaves", "max_leaves", None),
             ("subsample", "row_subsample", 1.0),
@@ -2270,10 +2273,14 @@ class _GBMEstimatorCore(
                         resolved: object = int(alias_val.randint(0, 2**31 - 1))
                     elif isinstance(alias_val, np.random.Generator):
                         resolved = int(alias_val.integers(0, 2**31 - 1))
-                    elif isinstance(alias_val, (bool, np.bool_)):
-                        raise ValueError("random_state must be an integer, RandomState, or None")
-                    else:
+                    elif isinstance(alias_val, (int, np.integer)) and not isinstance(
+                        alias_val, (bool, np.bool_)
+                    ):
                         resolved = int(alias_val)
+                    else:
+                        raise ValueError(
+                            "random_state must be an integer, RandomState, Generator, or None"
+                        )
                 else:
                     resolved = alias_val
                 current = getattr(self, canonical_name)
@@ -2284,8 +2291,10 @@ class _GBMEstimatorCore(
                     )
                 saved[canonical_name] = current
                 setattr(self, canonical_name, resolved)
+            self._alias_overrides_active = True
             yield
         finally:
+            self.__dict__.pop("_alias_overrides_active", None)
             for canonical_name, original in saved.items():
                 setattr(self, canonical_name, original)
 

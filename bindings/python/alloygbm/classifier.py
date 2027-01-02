@@ -519,7 +519,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
     def _apply_native_cat_mappings_for_predict(self, X: object) -> object:
         state = getattr(self, "_ovr_target_encoding_", None)
         if state:
-            X = _multiclass_encoding.expand(X, state)
+            X = _multiclass_encoding.expand(self._coerce_sparse_matrix(X), state)
         return super()._apply_native_cat_mappings_for_predict(X)
 
     def _check_prediction_feature_count(self, feature_count: int) -> None:
@@ -559,6 +559,15 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             for v in values
         ]
         return (expected, folded) if include_expected_value else folded
+
+    @property
+    def feature_importances_(self) -> np.ndarray:
+        """Normalized split-gain importances for the original input columns."""
+        gains = super().feature_importances_
+        state = getattr(self, "_ovr_target_encoding_", None)
+        if state:
+            return _multiclass_encoding.fold_attributions(gains, state, (0,))
+        return gains
 
     def feature_importances(self, X: object, *, method: str = "shap"):
         state = getattr(self, "_ovr_target_encoding_", None)

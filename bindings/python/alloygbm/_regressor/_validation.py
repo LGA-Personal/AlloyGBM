@@ -159,11 +159,12 @@ class _ValidationMixin:
     def _coerce_sparse_matrix(X: object) -> object:
         if hasattr(X, "toarray") and hasattr(X, "nnz"):
             try:
-                import numpy as np
                 from scipy import sparse as _sp
 
                 if _sp.issparse(X):
-                    return np.asarray(X.toarray(), dtype=np.float32)
+                    if X.dtype.kind not in "buif":
+                        raise ValueError("sparse features must contain real numeric values")
+                    return X.astype("float32", copy=False).toarray()
             except ImportError:
                 pass
         return X
@@ -694,7 +695,7 @@ class _ValidationMixin:
         categories and NaN become NaN, which follows the split's default
         direction.
         """
-        X = self._apply_target_encoding_bins_for_predict(X)
+        X = self._apply_target_encoding_bins_for_predict(self._coerce_sparse_matrix(X))
         mappings = getattr(self, "_native_cat_mappings_", None)
         if not mappings:
             return X
