@@ -16,7 +16,9 @@ use alloygbm_core::{
 };
 use std::collections::HashMap;
 
-use crate::colsample::{ColsampleBynode, colsample_bynode_keeps_feature};
+use crate::colsample::{
+    ColsampleBynode, colsample_bylevel_keeps_feature, colsample_bynode_keeps_feature,
+};
 use crate::error::{EngineError, EngineResult};
 use crate::morph_state::MorphTreeContext;
 use crate::round::apply_partition_leaf_updates;
@@ -625,18 +627,39 @@ pub(crate) fn build_tree_symmetric<B: BackendOps>(
         let level_node_id = encode_tree_node_id(round_index, level_local_id)?;
         let all_features = active_nodes[0].histograms.feature_indices();
         let allowed_slots: Vec<usize> = if let Some(cs) = colsample_bynode {
-            let filtered: Vec<usize> = all_features
+            let mut level_slots: Vec<usize> = all_features
                 .iter()
                 .enumerate()
-                .filter_map(|(slot, &fi)| {
-                    colsample_bynode_keeps_feature(cs.seed, level_node_id as u64, fi, cs.rate)
-                        .then_some(slot)
+                .filter_map(|(slot, &feature)| {
+                    colsample_bylevel_keeps_feature(
+                        cs.seed,
+                        cs.round_index,
+                        depth,
+                        feature,
+                        cs.bylevel_rate,
+                    )
+                    .then_some(slot)
                 })
                 .collect();
-            if filtered.is_empty() {
-                (0..all_features.len()).collect()
+            if level_slots.is_empty() {
+                level_slots.extend(0..all_features.len());
+            }
+            let node_slots: Vec<usize> = level_slots
+                .iter()
+                .copied()
+                .filter(|&slot| {
+                    colsample_bynode_keeps_feature(
+                        cs.seed,
+                        level_node_id as u64,
+                        all_features[slot],
+                        cs.rate,
+                    )
+                })
+                .collect();
+            if node_slots.is_empty() {
+                level_slots
             } else {
-                filtered
+                node_slots
             }
         } else {
             (0..all_features.len()).collect()
