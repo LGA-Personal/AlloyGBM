@@ -2356,11 +2356,11 @@ impl CpuBackend {
                     let rank = if rank.is_nan() { f32::INFINITY } else { rank };
                     (true, upper, rank)
                 }
-                None => {
-                    let upper = 1e-5_f32 * scale;
-                    let upper = if upper.is_nan() { f32::INFINITY } else { upper };
-                    (false, upper, f32::NEG_INFINITY)
-                }
+                // No unpenalized candidate means no penalized one either (the
+                // bound scan shares the penalized scan's gating and gain, and
+                // the penalty is never negative), but the feature is still
+                // scanned rather than pruned on that reasoning alone.
+                None => (false, f32::INFINITY, f32::NEG_INFINITY),
             };
             if has_unpenalized && (seed_pos.is_none() || rank_score > seed_rank) {
                 seed_pos = Some(pos);
@@ -2373,7 +2373,9 @@ impl CpuBackend {
             });
         }
 
-        let seed_pos = seed_pos?;
+        // With no unpenalized candidate anywhere, seed from the first allowed
+        // feature: every feature then has an infinite bound and is scanned.
+        let seed_pos = seed_pos.or_else(|| bounds.iter().position(|b| b.allowed))?;
         let seed_candidate = find_penalized(features[seed_pos], 0.0);
         let seed_score = seed_candidate.as_ref().map(|c| {
             let weighted = apply_feature_weight(c, feature_weights);
@@ -2527,11 +2529,29 @@ impl CpuBackend {
         };
 
         if factor_context.is_some() {
+            // The bound for each feature comes from the same scalar scan the
+            // penalized search runs, minus the penalty, so a feature's bound is
+            // never below its penalized gain (the penalty is never negative).
+            let bound_for = |fh: HistogramFeatureView<'_>| -> Option<SplitCandidate> {
+                let fi = fh.feature_index() as usize;
+                if categorical_features.iter().any(|c| c.feature_index == fi) {
+                    find_best_for(fh, None, 0.0)
+                } else {
+                    Self::best_split_for_feature_inner_with_floor(
+                        fh,
+                        histograms.node_id,
+                        options,
+                        GainStrategy::Standard,
+                        None,
+                        0.0,
+                    )
+                }
+            };
             return Self::select_best_with_factor_pruning(
                 histograms,
                 feature_weights,
                 noise,
-                |fh| find_best_for(fh, None, 0.0),
+                bound_for,
                 |fh, floor| find_best_for(fh, factor_context, floor),
             );
         }

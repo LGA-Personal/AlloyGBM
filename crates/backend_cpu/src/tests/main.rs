@@ -5447,3 +5447,298 @@ fn benchmark_zero_budget_split_penalty_and_leaf_projection() {
         .expect("fit succeeds");
     assert!(!model.stumps.is_empty());
 }
+
+/// Shared fixture for the pruning checks below: six features (one aligned with
+/// the exposure, a weak one, the strongest clean one, a categorical one, a
+/// duplicate of the strongest, and one given zero weight in some cases).
+fn pruning_fixture() -> (BinnedMatrix, FactorExposureMatrix, Vec<GradientPair>) {
+    let row_count = 48;
+    let feature_count = 6;
+    let mut bins = Vec::with_capacity(row_count * feature_count);
+    let mut gradients = Vec::with_capacity(row_count);
+    let mut exposure_vals = Vec::with_capacity(row_count);
+    for r in 0..row_count {
+        let f2 = (r % 4) as u8;
+        let f1 = (r % 2) as u8;
+        let f3 = ((r / 3) % 4) as u8;
+        let f4 = if r < row_count / 2 { 0 } else { 3 };
+        let f5 = ((r / 5) % 4) as u8;
+        // The exposure-aligned feature comes first so it seeds the search and
+        // every other feature is checked against a running best.
+        bins.extend_from_slice(&[f4, f1, f2, f3, f2, f5]);
+        let g = if f4 == 0 { -2.0 } else { 2.0 }
+            + (f32::from(f2) - 1.5) * 0.8
+            + (f32::from(f3) - 1.5) * 0.3
+            + ((r % 7) as f32 - 3.0) * 0.05;
+        gradients.push(GradientPair {
+            grad: g,
+            hess: 0.5 + (r % 3) as f32 * 0.25,
+        });
+        exposure_vals.push(if f4 == 0 { 3.0 } else { -3.0 } + (r % 5) as f32 * 0.1);
+    }
+    let matrix = BinnedMatrix::new(row_count, feature_count, 3, bins).expect("matrix");
+    let exposures = FactorExposureMatrix::new(row_count, 1, exposure_vals).expect("exposures");
+    (matrix, exposures, gradients)
+}
+
+fn assert_same_split(
+    expected: Option<SplitCandidate>,
+    actual: Option<SplitCandidate>,
+    label: &str,
+) {
+    match (expected, actual) {
+        (None, None) => {}
+        (Some(e), Some(a)) => {
+            assert_eq!(
+                (
+                    e.feature_index,
+                    e.threshold_bin,
+                    e.default_left,
+                    e.is_categorical
+                ),
+                (
+                    a.feature_index,
+                    a.threshold_bin,
+                    a.default_left,
+                    a.is_categorical
+                ),
+                "split mismatch for {label}"
+            );
+            assert_eq!(
+                e.categorical_bitset, a.categorical_bitset,
+                "bitset mismatch for {label}"
+            );
+            assert_eq!(
+                e.gain.to_bits(),
+                a.gain.to_bits(),
+                "gain bits mismatch for {label}"
+            );
+        }
+        (e, a) => panic!("presence mismatch for {label}: {e:?} vs {a:?}"),
+    }
+}
+
+fn reduce_like_unpruned(
+    candidates: impl Iterator<Item = SplitCandidate>,
+    weights: &[f32],
+) -> Option<SplitCandidate> {
+    candidates
+        .filter(|c| feature_weight_allows_split(c, weights))
+        .reduce(|a, b| {
+            if gain_materially_exceeds(
+                apply_feature_weight(&b, weights),
+                apply_feature_weight(&a, weights),
+            ) {
+                b
+            } else {
+                a
+            }
+        })
+}
+
+/// Pruned search with the benchmark split penalty (interval terms) picks the
+/// same split, bit for bit, as scanning every feature with the penalty.
+#[test]
+fn benchmark_terms_pruning_matches_unpruned_bit_for_bit() {
+    use alloygbm_engine::{BenchmarkSplitTerms, SplitNoise};
+    let backend = CpuBackend;
+    let (matrix, exposures, gradients) = pruning_fixture();
+    let row_indices: Vec<u32> = (0..matrix.row_count as u32).collect();
+    let node = NodeSlice::new(7, row_indices).expect("node");
+    let histograms = backend
+        .build_histograms(
+            &matrix,
+            &gradients,
+            &node,
+            &[FeatureTile::new(0, matrix.feature_count as u32).expect("tile")],
+        )
+        .expect("histograms");
+    let categorical = [CategoricalFeatureInfo {
+        feature_index: 3,
+        num_categories: 4,
+    }];
+    let options = SplitSelectionOptions {
+        l2_lambda: 0.5,
+        min_rows_per_leaf: 2,
+        ..SplitSelectionOptions::default()
+    };
+    let weight_cases: &[&[f32]] = &[
+        &[],
+        &[1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
+        &[0.5, 2.0, 1.0, 1.5, 1.2, 0.7],
+    ];
+    let noise_cases = [None, SplitNoise::new(0.5, 42)];
+    let intervals: [(f32, f32); 4] = [(0.0, 0.0), (-0.5, 0.5), (1.0, 4.0), (-6.0, -2.0)];
+    for (low, high) in intervals {
+        let low_v = [low];
+        let high_v = [high];
+        for penalty in [0.5_f32, 20.0, 1000.0] {
+            let ctx = FactorSplitContext {
+                binned_matrix: &matrix,
+                exposures: &exposures,
+                row_indices: &node.row_indices,
+                factor_penalty: penalty,
+                benchmark: Some(BenchmarkSplitTerms {
+                    low: &low_v,
+                    high: &high_v,
+                }),
+                validated: true,
+            };
+            let find_one = |fh: HistogramFeatureView<'_>| {
+                let fi = fh.feature_index() as usize;
+                if let Some(ci) = categorical.iter().find(|c| c.feature_index == fi) {
+                    CpuBackend::best_split_for_categorical_feature(
+                        fh,
+                        histograms.node_id,
+                        options,
+                        ci.num_categories,
+                        Some(&ctx),
+                    )
+                } else {
+                    CpuBackend::best_split_for_feature(fh, histograms.node_id, options, Some(&ctx))
+                }
+            };
+            for weights in weight_cases {
+                for noise in noise_cases {
+                    let expected = match noise {
+                        None => reduce_like_unpruned(
+                            histograms.features().filter_map(find_one),
+                            weights,
+                        ),
+                        Some(n) => {
+                            let mut best: Option<(f32, SplitCandidate)> = None;
+                            for cand in histograms
+                                .features()
+                                .filter_map(find_one)
+                                .filter(|c| feature_weight_allows_split(c, weights))
+                            {
+                                let noisy = apply_feature_weight(&cand, weights)
+                                    * n.gain_multiplier(histograms.node_id, cand.feature_index);
+                                if best.as_ref().is_none_or(|(g, _)| noisy > *g) {
+                                    best = Some((noisy, cand));
+                                }
+                            }
+                            best.map(|(_, c)| c)
+                        }
+                    };
+                    let actual = backend
+                        .best_split_with_noise(
+                            &histograms,
+                            options,
+                            weights,
+                            &categorical,
+                            Some(&ctx),
+                            noise,
+                        )
+                        .expect("pruned split search");
+                    assert_same_split(
+                        expected,
+                        actual,
+                        &format!(
+                            "interval=({low},{high}) penalty={penalty} weights={weights:?} noise={noise:?}"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Morph split search with a factor context prunes with bounds from the
+/// scalar Morph scan; it must pick the same split as scanning every feature.
+#[test]
+fn morph_factor_pruning_matches_unpruned_bit_for_bit() {
+    let backend = CpuBackend;
+    let (matrix, exposures, gradients) = pruning_fixture();
+    let row_indices: Vec<u32> = (0..matrix.row_count as u32).collect();
+    let node = NodeSlice::new(9, row_indices).expect("node");
+    let histograms = backend
+        .build_histograms(
+            &matrix,
+            &gradients,
+            &node,
+            &[FeatureTile::new(0, matrix.feature_count as u32).expect("tile")],
+        )
+        .expect("histograms");
+    let categorical = [CategoricalFeatureInfo {
+        feature_index: 3,
+        num_categories: 4,
+    }];
+    let options = SplitSelectionOptions {
+        l2_lambda: 0.5,
+        min_rows_per_leaf: 2,
+        ..SplitSelectionOptions::default()
+    };
+    let weight_cases: &[&[f32]] = &[
+        &[],
+        &[1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
+        &[0.5, 2.0, 1.0, 1.5, 1.2, 0.7],
+    ];
+    for (iteration, balance_penalty) in [(0_u32, false), (30, true), (80, false)] {
+        let cfg = MorphConfig {
+            morph_warmup_iters: 0,
+            balance_penalty,
+            ..MorphConfig::default()
+        };
+        let morph = MorphContext {
+            iteration,
+            total_iterations: 100,
+            grad_mean: 0.1,
+            grad_std: 1.3,
+            config: cfg,
+            precomputed: MorphPrecomputed::for_iteration(iteration, 100, &cfg),
+        };
+        for penalty in [0.0_f32, 0.05, 0.5, 10.0, 1000.0] {
+            let ctx = FactorSplitContext {
+                binned_matrix: &matrix,
+                exposures: &exposures,
+                row_indices: &node.row_indices,
+                factor_penalty: penalty,
+                benchmark: None,
+                validated: true,
+            };
+            let find_one = |fh: HistogramFeatureView<'_>| {
+                let fi = fh.feature_index() as usize;
+                if let Some(ci) = categorical.iter().find(|c| c.feature_index == fi) {
+                    CpuBackend::best_split_morph_categorical_feature_with_floor(
+                        fh,
+                        histograms.node_id,
+                        &options,
+                        ci.num_categories,
+                        &morph,
+                        Some(&ctx),
+                        0.0,
+                    )
+                } else {
+                    CpuBackend::best_split_morph_numeric_feature_with_floor(
+                        fh,
+                        histograms.node_id,
+                        &options,
+                        &morph,
+                        Some(&ctx),
+                        0.0,
+                    )
+                }
+            };
+            for weights in weight_cases {
+                let expected =
+                    reduce_like_unpruned(histograms.features().filter_map(find_one), weights);
+                let actual = backend
+                    .best_split_morph_with_factor_context(
+                        &histograms,
+                        options,
+                        weights,
+                        &categorical,
+                        &morph,
+                        Some(&ctx),
+                    )
+                    .expect("pruned morph split search");
+                assert_same_split(
+                    expected,
+                    actual,
+                    &format!("iteration={iteration} penalty={penalty} weights={weights:?}"),
+                );
+            }
+        }
+    }
+}

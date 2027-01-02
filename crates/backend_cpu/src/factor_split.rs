@@ -383,33 +383,7 @@ pub(crate) fn factor_split_penalty(
 }
 
 pub(crate) fn validate_factor_split_context(context: &FactorSplitContext<'_>) -> EngineResult<()> {
-    if context.validated {
-        debug_assert!(context.factor_penalty.is_finite() && context.factor_penalty >= 0.0);
-        debug_assert!(context.exposures.factor_count > 0);
-        debug_assert_eq!(
-            context.exposures.values.len(),
-            context
-                .exposures
-                .row_count
-                .saturating_mul(context.exposures.factor_count)
-        );
-        debug_assert_eq!(context.exposures.row_count, context.binned_matrix.row_count);
-        debug_assert!(
-            context.benchmark.is_some()
-                || context
-                    .exposures
-                    .values
-                    .iter()
-                    .all(|value| value.is_finite())
-        );
-        debug_assert!(
-            context
-                .row_indices
-                .iter()
-                .all(|&row_index| (row_index as usize) < context.exposures.row_count)
-        );
-        return Ok(());
-    }
+    // Constant-time checks always run, in release builds too.
     if !context.factor_penalty.is_finite() || context.factor_penalty < 0.0 {
         return Err(EngineError::ContractViolation(
             "factor split penalty must be finite and >= 0".to_string(),
@@ -436,6 +410,31 @@ pub(crate) fn validate_factor_split_context(context: &FactorSplitContext<'_>) ->
             expected_len
         )));
     }
+    if context.exposures.row_count != context.binned_matrix.row_count {
+        return Err(EngineError::ContractViolation(format!(
+            "factor_exposures row_count {} does not match binned matrix row_count {}",
+            context.exposures.row_count, context.binned_matrix.row_count
+        )));
+    }
+    // The per-row scans (finite exposures, row bounds) are skipped only when
+    // the trainer already ran them once at fit start.
+    if context.validated {
+        debug_assert!(
+            context.benchmark.is_some()
+                || context
+                    .exposures
+                    .values
+                    .iter()
+                    .all(|value| value.is_finite())
+        );
+        debug_assert!(
+            context
+                .row_indices
+                .iter()
+                .all(|&row_index| (row_index as usize) < context.exposures.row_count)
+        );
+        return Ok(());
+    }
     if context.benchmark.is_none()
         && context
             .exposures
@@ -446,12 +445,6 @@ pub(crate) fn validate_factor_split_context(context: &FactorSplitContext<'_>) ->
         return Err(EngineError::ContractViolation(
             "factor_exposures must contain only finite values".to_string(),
         ));
-    }
-    if context.exposures.row_count != context.binned_matrix.row_count {
-        return Err(EngineError::ContractViolation(format!(
-            "factor_exposures row_count {} does not match binned matrix row_count {}",
-            context.exposures.row_count, context.binned_matrix.row_count
-        )));
     }
     for &row_index in context.row_indices {
         let row_index = row_index as usize;

@@ -9,11 +9,11 @@ use alloygbm_engine::{
     QuantizedGradients, SplitNoise, SplitSelectionOptions, SplitShortlist,
 };
 
-use crate::CpuBackend;
 use crate::factor_split::validate_factor_split_context;
 use crate::split_helpers::{
     apply_feature_weight, feature_weight_allows_split, gain_materially_exceeds,
 };
+use crate::{CpuBackend, GainStrategy};
 use crate::{NodeStatsAccumulator, SplitDirection, pl, pl_histogram};
 
 pub(crate) fn morph_uses_standard_gain_only(morph: &MorphContext) -> bool {
@@ -371,11 +371,29 @@ impl BackendOps for CpuBackend {
         };
 
         if factor_context.is_some() {
+            // Bounds come from the scalar Morph scan the penalized search runs
+            // (not the SIMD Morph scanner), so they are never below a feature's
+            // penalized gain.
+            let bound_for = |fh: HistogramFeatureView<'_>| -> Option<SplitCandidate> {
+                let fi = fh.feature_index() as usize;
+                if categorical_features.iter().any(|c| c.feature_index == fi) {
+                    find_best_for(fh, None, 0.0)
+                } else {
+                    Self::best_split_for_feature_inner_with_floor(
+                        fh,
+                        histograms.node_id,
+                        options,
+                        GainStrategy::Morph(morph),
+                        None,
+                        0.0,
+                    )
+                }
+            };
             return Ok(Self::select_best_with_factor_pruning(
                 histograms,
                 feature_weights,
                 None,
-                |fh| find_best_for(fh, None, 0.0),
+                bound_for,
                 |fh, floor| find_best_for(fh, factor_context, floor),
             ));
         }

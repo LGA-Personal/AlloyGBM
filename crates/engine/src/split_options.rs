@@ -120,8 +120,10 @@ pub struct FactorSplitContext<'a> {
     /// benchmark coefficients and the penalty is on the split's *added*
     /// exposure outside `[low, high]` instead of its whole exposure.
     pub benchmark: Option<BenchmarkSplitTerms<'a>>,
-    /// `true` when the caller has already validated finiteness, dimensions,
-    /// and row bounds at fit start; backends may skip the per-node O(n*k) scan.
+    /// `true` only when the trainer itself checked at fit start that every
+    /// exposure is finite and every row index is in bounds; backends then
+    /// skip those per-node O(n*k) scans (constant-time checks still run).
+    /// Leave `false` for any context built elsewhere.
     pub validated: bool,
 }
 
