@@ -131,6 +131,17 @@ class _PersistenceMixin:
             self._fit_neutralization_per_era = None
         if not hasattr(self, "mvs_reg"):
             self.mvs_reg = None
+        for _alias_attr in (
+            "num_leaves",
+            "subsample",
+            "colsample_bytree",
+            "reg_alpha",
+            "reg_lambda",
+            "random_state",
+            "max_bins",
+        ):
+            if not hasattr(self, _alias_attr):
+                setattr(self, _alias_attr, None)
         if not hasattr(self, "feature_bundling"):
             self.feature_bundling = "off"
         if not hasattr(self, "tail_bin_fraction"):

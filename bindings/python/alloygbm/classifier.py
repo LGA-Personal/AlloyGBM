@@ -57,10 +57,31 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
     _num_classes_for_training: int | None
     """Passed to Rust bridge for multiclass_softmax. None for binary."""
 
-    def __init__(self, *args: object, **kwargs: object) -> None:
+    def __init__(
+        self,
+        *args: object,
+        class_weight: str | dict | None = None,
+        **kwargs: object,
+    ) -> None:
         super().__init__(*args, **kwargs)
+        self.class_weight = class_weight
 
-    __init__.__signature__ = _inspect.signature(GBMRegressor.__init__)  # type: ignore[attr-defined]
+    _base_sig = _inspect.signature(GBMRegressor.__init__)
+    _base_params = list(_base_sig.parameters.values())
+    _clf_params = [_base_params[0]]  # self
+    _clf_params.append(
+        _inspect.Parameter(
+            "class_weight",
+            _inspect.Parameter.KEYWORD_ONLY,
+            default=None,
+            annotation="str | dict | None",
+        )
+    )
+    _clf_params.extend(
+        p for p in _base_params[1:] if p.kind != _inspect.Parameter.VAR_KEYWORD
+    )
+    __init__.__signature__ = _inspect.Signature(_clf_params)  # type: ignore[attr-defined]
+    del _base_sig, _base_params, _clf_params
 
     @staticmethod
     def _validate_classifier_objective(objective: object) -> None:
@@ -148,113 +169,166 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         """
         fit_started = time.monotonic()
         time_limit = validate_time_limit(time_limit)
-        self._validate_hyperparameters()
-        if self.neutralization == "pre_target":
-            raise ValueError(
-                "neutralization='pre_target' is only supported for GBMRegressor "
-                "squared-error training"
-            )
-
-        # Encode targets
-        float_targets, sorted_classes, n_classes, label_map = (
-            self._encode_classification_targets(y)
-        )
-
-        # Store label encoding state
-        if n_classes == 2 and sorted_classes == [0, 1]:
-            # Native binary path — no encoding needed
-            self._label_encoder = None
-            self._label_decoder = None
-            self._num_classes_for_training = None
-        else:
-            self._label_encoder = label_map
-            self._label_decoder = {v: k for k, v in label_map.items()}
-            self._num_classes_for_training = n_classes
-        self.multiclass_strategy_ = None
-        if self._is_multiclass:
-            shape = np.shape(X)
-            features = int(shape[1]) if len(shape) > 1 else 1
-            self.multiclass_strategy_ = self._resolve_multiclass_strategy(
-                len(float_targets), features, n_classes
-            )
-
-        # Reject custom callable objectives with multiclass labels — training produces
-        # a single-output model that is incompatible with multiclass prediction routing.
-        if self._is_multiclass and callable(getattr(self, 'objective', None)):
-            raise ValueError(
-                "GBMClassifier does not support custom callable objectives with "
-                f"multiclass labels (detected {self._num_classes_for_training} classes). "
-                "Custom objectives produce single-output models incompatible with "
-                "multiclass prediction. Use binary classification or a built-in objective."
-            )
-
-        # `colsample_bynode` is enforced only on the single-output tree
-        # builders; the multiclass round loop passes no colsample context, so
-        # accepting the parameter here would silently train an unsampled
-        # model. Reject it instead, matching how joint MultiLabelGBMRanker
-        # rejects kwargs it cannot honour.
-        if self._is_multiclass and getattr(self, "benchmark_mode", "none") != "none":
-            raise ValueError(
-                "benchmark_mode is not supported for multiclass classification; it "
-                "supports binary targets"
-            )
-        if self._is_multiclass and float(getattr(self, "colsample_bynode", 1.0)) < 1.0:
-            raise ValueError(
-                "colsample_bynode is not supported for multiclass classification "
-                f"(detected {self._num_classes_for_training} classes); it would be "
-                "silently ignored. Use col_subsample for per-tree feature sampling, "
-                "or set colsample_bynode=1.0."
-            )
-
-        # v0.10.1: multiclass GOSS (per-row score `s_i = sum_k |g_{i,k}|`,
-        # LightGBM convention) and multiclass DART (per-class dropout
-        # bookkeeping across the K-stumps-per-round pool) are now both
-        # supported. No Python-layer rejection here; the engine handles
-        # the dispatch.
-
-        # Validate eval_set targets if provided
+        X = self._coerce_sparse_matrix(X)
         if eval_set is not None:
-            _eval_X, eval_y = eval_set
-            eval_float_targets, _, eval_n, _ = self._encode_classification_targets(
-                eval_y, label_map=label_map
+            _ex, _ey = eval_set
+            eval_set = (self._coerce_sparse_matrix(_ex), _ey)
+        with self._applied_alias_overrides():
+            self._validate_hyperparameters()
+            if self.neutralization == "pre_target":
+                raise ValueError(
+                    "neutralization='pre_target' is only supported for GBMRegressor "
+                    "squared-error training"
+                )
+
+            # Encode targets
+            float_targets, sorted_classes, n_classes, label_map = (
+                self._encode_classification_targets(y)
             )
-            eval_set = (_eval_X, eval_float_targets)
+            sample_weight = self._apply_class_weight(
+                float_targets, sorted_classes, label_map, sample_weight
+            )
 
-        # Label preprocessing has already changed prediction routing. An expired
-        # budget here must invalidate a prior model, just as the base fit does.
-        try:
-            remaining = remaining_seconds(time_limit, fit_started)
-        except TimeoutError:
-            self._reset_fitted_state()
-            raise
+            # Store label encoding state
+            if n_classes == 2 and sorted_classes == [0, 1]:
+                # Native binary path — no encoding needed
+                self._label_encoder = None
+                self._label_decoder = None
+                self._num_classes_for_training = None
+            else:
+                self._label_encoder = label_map
+                self._label_decoder = {v: k for k, v in label_map.items()}
+                self._num_classes_for_training = n_classes
+            self.multiclass_strategy_ = None
+            if self._is_multiclass:
+                shape = np.shape(X)
+                features = int(shape[1]) if len(shape) > 1 else 1
+                self.multiclass_strategy_ = self._resolve_multiclass_strategy(
+                    len(float_targets), features, n_classes
+                )
 
-        # Delegate to GBMRegressor.fit which calls self._objective_name().
-        # Multiclass target encoding happens per native fit pass in
-        # ``_fit_once``, so an automatic-rounds holdout is encoded from its
-        # training rows only, and the time budget covers the encoding.
-        super().fit(
-            X,
-            float_targets,
-            sample_weight=sample_weight,
-            eval_set=eval_set,
-            eval_sample_weight=eval_sample_weight,
-            group=group,
-            eval_group=eval_group,
-            eval_time_index=eval_time_index,
-            categorical_feature_values=categorical_feature_values,
-            categorical_feature_values_list=categorical_feature_values_list,
-            time_index=time_index,
-            eras=eras,
-            init_model=init_model,
-            eval_metric=eval_metric,
-            factor_exposures=factor_exposures,
-            time_limit=remaining,
-            callbacks=callbacks,
-            benchmark=benchmark,
-        )
-        self.classes_ = np.asarray(sorted_classes)
-        self.n_classes_ = n_classes
-        return self
+            # Reject custom callable objectives with multiclass labels — training produces
+            # a single-output model that is incompatible with multiclass prediction routing.
+            if self._is_multiclass and callable(getattr(self, 'objective', None)):
+                raise ValueError(
+                    "GBMClassifier does not support custom callable objectives with "
+                    f"multiclass labels (detected {self._num_classes_for_training} classes). "
+                    "Custom objectives produce single-output models incompatible with "
+                    "multiclass prediction. Use binary classification or a built-in objective."
+                )
+
+            # `colsample_bynode` is enforced only on the single-output tree
+            # builders; the multiclass round loop passes no colsample context, so
+            # accepting the parameter here would silently train an unsampled
+            # model. Reject it instead, matching how joint MultiLabelGBMRanker
+            # rejects kwargs it cannot honour.
+            if self._is_multiclass and getattr(self, "benchmark_mode", "none") != "none":
+                raise ValueError(
+                    "benchmark_mode is not supported for multiclass classification; it "
+                    "supports binary targets"
+                )
+            if self._is_multiclass and float(getattr(self, "colsample_bynode", 1.0)) < 1.0:
+                raise ValueError(
+                    "colsample_bynode is not supported for multiclass classification "
+                    f"(detected {self._num_classes_for_training} classes); it would be "
+                    "silently ignored. Use col_subsample for per-tree feature sampling, "
+                    "or set colsample_bynode=1.0."
+                )
+
+            # v0.10.1: multiclass GOSS (per-row score `s_i = sum_k |g_{i,k}|`,
+            # LightGBM convention) and multiclass DART (per-class dropout
+            # bookkeeping across the K-stumps-per-round pool) are now both
+            # supported. No Python-layer rejection here; the engine handles
+            # the dispatch.
+
+            # Validate eval_set targets if provided
+            if eval_set is not None:
+                _eval_X, eval_y = eval_set
+                eval_float_targets, _, eval_n, _ = self._encode_classification_targets(
+                    eval_y, label_map=label_map
+                )
+                eval_set = (_eval_X, eval_float_targets)
+
+            # Label preprocessing has already changed prediction routing. An expired
+            # budget here must invalidate a prior model, just as the base fit does.
+            try:
+                remaining = remaining_seconds(time_limit, fit_started)
+            except TimeoutError:
+                self._reset_fitted_state()
+                raise
+
+            # Delegate to GBMRegressor.fit which calls self._objective_name().
+            # Multiclass target encoding happens per native fit pass in
+            # ``_fit_once``, so an automatic-rounds holdout is encoded from its
+            # training rows only, and the time budget covers the encoding.
+            super().fit(
+                X,
+                float_targets,
+                sample_weight=sample_weight,
+                eval_set=eval_set,
+                eval_sample_weight=eval_sample_weight,
+                group=group,
+                eval_group=eval_group,
+                eval_time_index=eval_time_index,
+                categorical_feature_values=categorical_feature_values,
+                categorical_feature_values_list=categorical_feature_values_list,
+                time_index=time_index,
+                eras=eras,
+                init_model=init_model,
+                eval_metric=eval_metric,
+                factor_exposures=factor_exposures,
+                time_limit=remaining,
+                callbacks=callbacks,
+                benchmark=benchmark,
+            )
+            self.classes_ = np.asarray(sorted_classes)
+            self.n_classes_ = n_classes
+            return self
+
+    def _apply_class_weight(
+        self,
+        float_targets: list[float],
+        sorted_classes: list[object],
+        label_map: dict[object, int],
+        sample_weight: object | None,
+    ) -> object | None:
+        cw = getattr(self, "class_weight", None)
+        if cw is None:
+            return sample_weight
+        encoded = np.asarray(float_targets, dtype=np.int64)
+        n_samples = len(encoded)
+        n_classes = len(sorted_classes)
+        if isinstance(cw, str):
+            if cw != "balanced":
+                raise ValueError(
+                    f"class_weight must be None, 'balanced', or a dict, got {cw!r}"
+                )
+            counts = np.bincount(encoded, minlength=n_classes).astype(np.float64)
+            class_weights = np.where(
+                counts > 0.0, n_samples / (n_classes * np.maximum(counts, 1.0)), 0.0
+            )
+            row_cw = class_weights[encoded]
+        elif isinstance(cw, dict):
+            class_weights = np.ones(n_classes, dtype=np.float64)
+            for label, weight in cw.items():
+                if isinstance(weight, (bool, np.bool_)) or not isinstance(
+                    weight, (int, float, np.integer, np.floating)
+                ):
+                    raise ValueError(f"class_weight for {label!r} must be a finite float >= 0")
+                w = float(weight)
+                if not np.isfinite(w) or w < 0.0:
+                    raise ValueError(f"class_weight for {label!r} must be a finite float >= 0")
+                if label in label_map:
+                    class_weights[label_map[label]] = w
+            row_cw = class_weights[encoded]
+        else:
+            raise ValueError(
+                f"class_weight must be None, 'balanced', or a dict, got {cw!r}"
+            )
+        if sample_weight is None:
+            return row_cw.astype(np.float32)
+        base_sw = np.asarray(self._validate_sample_weight(sample_weight, n_samples), dtype=np.float64)
+        return (base_sw * row_cw).astype(np.float32)
 
     # -- multiclass target encoding --------------------------------------------
 
@@ -445,7 +519,7 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
     def _apply_native_cat_mappings_for_predict(self, X: object) -> object:
         state = getattr(self, "_ovr_target_encoding_", None)
         if state:
-            X = _multiclass_encoding.expand(X, state)
+            X = _multiclass_encoding.expand(self._coerce_sparse_matrix(X), state)
         return super()._apply_native_cat_mappings_for_predict(X)
 
     def _check_prediction_feature_count(self, feature_count: int) -> None:
@@ -485,6 +559,15 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             for v in values
         ]
         return (expected, folded) if include_expected_value else folded
+
+    @property
+    def feature_importances_(self) -> np.ndarray:
+        """Normalized split-gain importances for the original input columns."""
+        gains = super().feature_importances_
+        state = getattr(self, "_ovr_target_encoding_", None)
+        if state:
+            return _multiclass_encoding.fold_attributions(gains, state, (0,))
+        return gains
 
     def feature_importances(self, X: object, *, method: str = "shap"):
         state = getattr(self, "_ovr_target_encoding_", None)
@@ -528,48 +611,82 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
 
     # -- predict (class labels) -----------------------------------------------
 
-    def predict(self, X: object) -> np.ndarray:
+    def predict(self, X: object, *, num_iteration: int | None = None) -> np.ndarray:
         """Predict class labels for samples in X.
 
         For binary: thresholds predicted probabilities at 0.5.
         For multi-class: returns argmax of predicted probabilities.
         """
         if self._is_multiclass:
-            proba = self.predict_proba(X)
+            proba = self.predict_proba(X, num_iteration=num_iteration)
             indices = np.argmax(proba, axis=1)
             decoder = self._label_decoder
             if decoder is not None:
                 return np.asarray([decoder[int(i)] for i in indices])
             return np.asarray(indices, dtype=np.int64)
         else:
-            p1 = super().predict(X)
+            p1 = super().predict(X, num_iteration=num_iteration)
             raw = [1 if p >= 0.5 else 0 for p in p1]
             if self._label_decoder is not None:
                 return np.asarray([self._label_decoder[v] for v in raw])
             return np.asarray(raw, dtype=np.int64)
 
+    # -- decision_function ----------------------------------------------------
+
+    def decision_function(
+        self, X: object, *, num_iteration: int | None = None
+    ) -> np.ndarray:
+        """Return raw log-odds margins before sigmoid/softmax.
+
+        For binary classification returns shape ``(n_samples,)``; for
+        multi-class classification returns shape ``(n_samples, n_classes)``.
+        """
+        if self._is_multiclass:
+            return self._predict_proba_multiclass(
+                X, num_iteration=num_iteration, raw=True
+            )
+        return np.asarray(
+            self._predict_raw(X, num_iteration=num_iteration), dtype=np.float64
+        )
+
     # -- predict_proba --------------------------------------------------------
 
-    def predict_proba(self, X: object) -> np.ndarray:
+    def predict_proba(
+        self, X: object, *, num_iteration: int | None = None
+    ) -> np.ndarray:
         """Predict class probabilities for samples in X.
 
         Returns an ndarray of shape ``(n_samples, n_classes)`` with columns
         ordered by ``self.classes_``.
         """
         if self._is_multiclass:
-            proba = self._predict_proba_multiclass(X)
+            proba = self._predict_proba_multiclass(X, num_iteration=num_iteration)
             # The native softmax runs in f32; renormalize in f64 so rows sum
             # to exactly 1.0 without perturbing the class ranking.
             return proba / proba.sum(axis=1, keepdims=True)
         # Binary path
-        p1 = np.asarray(super().predict(X), dtype=np.float64)
+        p1 = np.asarray(super().predict(X, num_iteration=num_iteration), dtype=np.float64)
         return np.column_stack([1.0 - p1, p1])
 
-    def _predict_proba_multiclass(self, X: object) -> np.ndarray:
+    def _predict_proba_multiclass(
+        self,
+        X: object,
+        *,
+        num_iteration: int | None = None,
+        raw: bool = False,
+    ) -> np.ndarray:
         """Multi-class prediction using native multi-class predictor."""
         self._require_fitted()
         if self._artifact_bytes is None:
             raise RuntimeError("GBMClassifier native artifact is not available")
+        if num_iteration is not None:
+            if isinstance(num_iteration, (bool, np.bool_)) or not isinstance(
+                num_iteration, (int, np.integer)
+            ):
+                raise ValueError("num_iteration must be a non-negative integer or None")
+            num_iteration = int(num_iteration)
+            if num_iteration < 0:
+                raise ValueError("num_iteration must be >= 0")
 
         # Apply native categorical mappings (string -> float ID) before prediction
         X = self._apply_native_cat_mappings_for_predict(X)
@@ -587,6 +704,36 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
 
         k = self.n_classes_
         handle = self._native_predictor_handle
+
+        if num_iteration is not None or raw:
+            candidate = self._native_matrix_fast_path_candidate(X)
+            if candidate is not None:
+                arr = np.ascontiguousarray(candidate, dtype=np.float32)
+                self._check_prediction_feature_count(arr.shape[1])
+                predict_fn = getattr(handle, "predict_numpy_multiclass_with_options", None)
+                if callable(predict_fn):
+                    flat = predict_fn(arr, num_iteration, raw)
+                    return np.asarray(flat, dtype=np.float64).reshape(-1, k)
+            dense_payload = self._native_matrix_flat_payload(X)
+            if dense_payload is not None:
+                flat_values, row_count, feature_count = dense_payload
+                self._check_prediction_feature_count(feature_count)
+                predict_fn = getattr(handle, "predict_dense_multiclass_with_options", None)
+                if callable(predict_fn):
+                    flat = predict_fn(
+                        flat_values, row_count, feature_count, num_iteration, raw
+                    )
+                    return np.asarray(flat, dtype=np.float64).reshape(-1, k)
+            rows = self._validate_rows(X)
+            arr = np.ascontiguousarray(rows, dtype=np.float32)
+            self._check_prediction_feature_count(arr.shape[1])
+            predict_fn = getattr(handle, "predict_numpy_multiclass_with_options", None)
+            if callable(predict_fn):
+                flat = predict_fn(arr, num_iteration, raw)
+                return np.asarray(flat, dtype=np.float64).reshape(-1, k)
+            raise RuntimeError(
+                "Native predictor does not support multi-class prediction with options"
+            )
 
         # Try numpy fast path first
         try:
@@ -624,13 +771,15 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
 
     # -- predict_log_proba ----------------------------------------------------
 
-    def predict_log_proba(self, X: object) -> np.ndarray:
+    def predict_log_proba(
+        self, X: object, *, num_iteration: int | None = None
+    ) -> np.ndarray:
         """Predict log-probabilities for samples in X.
 
         Returns an ndarray of shape ``(n_samples, n_classes)`` with columns
         ``[log(P(y=class_0)), ..., log(P(y=class_K-1))]``.
         """
-        proba = self.predict_proba(X)
+        proba = self.predict_proba(X, num_iteration=num_iteration)
         # Deliberately consistent with ``np.log(self.predict_proba(X))`` —
         # including ``-inf`` where a probability underflows to exactly 0 —
         # per the sklearn contract checked by ``check_classifiers_train``.
@@ -744,8 +893,16 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             ")"
         )
 
+    def get_params(self, deep: bool = True) -> dict[str, object]:
+        params = super().get_params(deep=deep)
+        params["class_weight"] = self.class_weight
+        return params
+
     def set_params(self, **params: object) -> "GBMClassifier":
-        super().set_params(**params)
+        if "class_weight" in params:
+            self.class_weight = params.pop("class_weight")
+        if params:
+            super().set_params(**params)
         return self
 
     def __sklearn_tags__(self):
@@ -762,6 +919,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             tags.non_deterministic = not self.deterministic
         if hasattr(tags, "input_tags") and hasattr(tags.input_tags, "allow_nan"):
             tags.input_tags.allow_nan = True
+        if hasattr(tags, "input_tags") and hasattr(tags.input_tags, "sparse"):
+            tags.input_tags.sparse = True
         return tags
 
     def _more_tags(self):
@@ -787,6 +946,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         label_decoder = state.pop("_classifier_label_decoder", None)
         num_classes_for_training = state.pop("_classifier_num_classes_for_training", None)
         super().__setstate__(state)
+        if not hasattr(self, "class_weight"):
+            self.class_weight = None
         if classes is not None:
             self.classes_ = np.asarray(classes)
         if n_classes is not None:
