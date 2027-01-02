@@ -3406,11 +3406,13 @@ class _GBMEstimatorCore(
         ):
             if scores is None:
                 continue
-            score_array = np.asarray(scores, dtype=np.float32)
+            import numpy as offset_np
+
+            score_array = offset_np.asarray(scores, dtype=offset_np.float32)
             expected = (rows,) if score_classes is None else (rows, score_classes)
             if score_array.shape != expected:
                 raise ValueError(f"{name} must have shape {expected}")
-            if not np.all(np.isfinite(score_array)):
+            if not offset_np.all(offset_np.isfinite(score_array)):
                 raise ValueError(f"{name} must contain only finite values")
             era_split_kwargs[name] = score_array.ravel().tolist()
 
