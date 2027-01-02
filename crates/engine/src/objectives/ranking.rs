@@ -36,7 +36,18 @@ fn validation_boundaries_for_len(
     }
 }
 
-fn validate_sample_weights(sample_weights: Option<&[f32]>, row_count: usize) -> EngineResult<()> {
+fn validate_ranking_inputs(
+    predictions: &[f32],
+    targets: &[f32],
+    sample_weights: Option<&[f32]>,
+) -> EngineResult<()> {
+    let row_count = targets.len();
+    if predictions.len() != row_count {
+        return Err(EngineError::ContractViolation(format!(
+            "predictions length {} does not match targets length {row_count}",
+            predictions.len()
+        )));
+    }
     if let Some(weights) = sample_weights {
         if weights.len() != row_count {
             return Err(EngineError::ContractViolation(format!(
@@ -55,7 +66,7 @@ fn validate_sample_weights(sample_weights: Option<&[f32]>, row_count: usize) -> 
 
 #[inline]
 fn pair_weight(sample_weights: Option<&[f32]>, a: usize, b: usize) -> f32 {
-    sample_weights.map_or(1.0, |ws| 0.5 * (ws[a] + ws[b]))
+    sample_weights.map_or(1.0, |ws| 0.5 * ws[a] + 0.5 * ws[b])
 }
 
 fn group_mean_weight(sample_weights: Option<&[f32]>, start: usize, end: usize) -> f64 {
@@ -78,7 +89,7 @@ fn weighted_ndcg_loss(
     sample_weights: Option<&[f32]>,
     boundaries: &[usize],
 ) -> EngineResult<f32> {
-    validate_sample_weights(sample_weights, targets.len())?;
+    validate_ranking_inputs(predictions, targets, sample_weights)?;
     let num_groups = boundaries.len() - 1;
     if num_groups == 0 {
         return Ok(0.0);
@@ -286,7 +297,7 @@ impl QueryRMSEObjective {
         sample_weights: Option<&[f32]>,
         boundaries: &[usize],
     ) -> EngineResult<f32> {
-        validate_sample_weights(sample_weights, targets.len())?;
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let num_groups = boundaries.len() - 1;
         if num_groups == 0 {
             return SquaredErrorObjective.loss(predictions, targets, sample_weights);
@@ -406,7 +417,7 @@ impl PairwiseRankingObjective {
         targets: &[f32],
         sample_weights: Option<&[f32]>,
     ) -> EngineResult<(Vec<f32>, Vec<f32>)> {
-        validate_sample_weights(sample_weights, targets.len())?;
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let n = predictions.len();
         let mut grads = vec![0.0_f32; n];
         let mut hesses = vec![0.0_f32; n];
@@ -460,7 +471,7 @@ impl PairwiseRankingObjective {
         sample_weights: Option<&[f32]>,
         boundaries: &[usize],
     ) -> EngineResult<f32> {
-        validate_sample_weights(sample_weights, targets.len())?;
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let num_groups = boundaries.len() - 1;
         let mut total_loss = 0.0_f64;
         let mut total_weight = 0.0_f64;
@@ -637,7 +648,7 @@ impl LambdaMARTObjective {
         targets: &[f32],
         sample_weights: Option<&[f32]>,
     ) -> EngineResult<(Vec<f32>, Vec<f32>)> {
-        validate_sample_weights(sample_weights, targets.len())?;
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let n = predictions.len();
         let mut grads = vec![0.0_f32; n];
         let mut hesses = vec![0.0_f32; n];
@@ -837,7 +848,7 @@ impl XeNDCGObjective {
         sample_weights: Option<&[f32]>,
         boundaries: &[usize],
     ) -> EngineResult<f32> {
-        validate_sample_weights(sample_weights, targets.len())?;
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let num_groups = boundaries.len() - 1;
         if num_groups == 0 {
             return Ok(0.0);
@@ -891,7 +902,7 @@ impl ObjectiveOps for XeNDCGObjective {
         targets: &[f32],
         sample_weights: Option<&[f32]>,
     ) -> EngineResult<Vec<GradientPair>> {
-        validate_sample_weights(sample_weights, targets.len())?;
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let n = predictions.len();
         let mut grads = vec![0.0_f32; n];
         let mut hesses = vec![0.0_f32; n];
@@ -1052,7 +1063,7 @@ impl ObjectiveOps for SmoothedNdcgObjective {
         targets: &[f32],
         sample_weights: Option<&[f32]>,
     ) -> EngineResult<Vec<GradientPair>> {
-        validate_sample_weights(sample_weights, targets.len())?;
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let n = predictions.len();
         let mut grads = vec![0.0_f32; n];
         let mut hesses = vec![0.0_f32; n];
@@ -1358,7 +1369,7 @@ impl YetiRankObjective {
         targets: &[f32],
         sample_weights: Option<&[f32]>,
     ) -> EngineResult<(Vec<f32>, Vec<f32>)> {
-        validate_sample_weights(sample_weights, targets.len())?;
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let n = predictions.len();
         let mut grads = vec![0.0_f32; n];
         let mut hesses = vec![0.0_f32; n];

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Ranking validation uses its own query boundaries even when the training
+  and validation sets contain the same number of rows. Ranking objectives now
+  support sample weights. Pairwise objectives average the two document weights
+  for each pair, and listwise metrics weight queries by their mean row weight.
+
 ## 1.2.0 (2026-12-31)
 
 ### Added
