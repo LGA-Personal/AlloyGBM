@@ -152,6 +152,12 @@ training won't terminate after a handful of warmup rounds.
 
 ## Tuning Notes
 
+MorphBoost fits can differ from AlloyGBM 1.2.0 because the balance penalty
+now grows as splits become more imbalanced and the gradient EMA starts from
+the first valid round. Setting `balance_penalty=False` disables the penalty
+but still uses the new EMA initialization. Compare ablations against the
+same dataset, split, and seed on 1.2.0 when measuring the combined effect.
+
 - Start from the defaults. They are not aggressive.
 - If you suspect the info term is dominating, lower `info_score_weight`
   below its default of `0.1`, or set it to `0.0` to keep only the gradient

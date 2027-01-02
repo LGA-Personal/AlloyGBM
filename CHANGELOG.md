@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Correct MorphBoost's imbalance penalty and initialize its gradient EMA from
+  the first valid round. Newly fitted MorphBoost models can differ from 1.2.0,
+  including when `balance_penalty=False`, which still uses the corrected EMA.
+
 ## 1.2.0 (2026-12-31)
 
 ### Added
