@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add `tree_growth="symmetric"` for sharing a split feature and threshold
+  across eligible nodes at each depth. The sum of their gains is compared
+  with `min_split_gain`. A numeric split that saw no missing values routes
+  unseen missing values to its own larger child.
+
 ## 1.2.0 (2026-12-31)
 
 ### Added

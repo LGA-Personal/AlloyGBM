@@ -191,3 +191,21 @@ def test_symmetric_rejects_unsupported_combinations():
             benchmark_mode="split",
             benchmark_split_penalty=1.0,
         ).fit(X, y, benchmark=X[:, :1])
+
+
+def test_unseen_missing_routes_to_larger_child_at_each_symmetric_node():
+    X = np.array([[0, 0]] * 80 + [[0, 1]] * 20 + [[1, 0]] * 20 + [[1, 1]] * 80)
+    y = 10 * X[:, 0] + 2 * X[:, 1]
+    model = GBMRegressor(
+        n_estimators=1,
+        max_depth=2,
+        min_data_in_leaf=5,
+        tree_growth="symmetric",
+        training_policy="manual",
+    ).fit(X, y)
+    probe = np.array([[0, 0], [0, 1], [0, np.nan], [1, 0], [1, 1], [1, np.nan]])
+    left_low, left_high, left_missing, right_low, right_high, right_missing = model.predict(probe)
+    assert left_low != left_high
+    assert right_low != right_high
+    assert left_missing == left_low
+    assert right_missing == right_high

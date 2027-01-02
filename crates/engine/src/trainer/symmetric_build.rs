@@ -1,7 +1,7 @@
 //! Symmetric (oblivious) tree construction for single-output and multiclass boosting.
 //!
 //! At each depth `d`, every active node that can still be split shares a single
-//! `(feature_index, threshold_bin, default_left)` decision (or a shared bitset
+//! `(feature_index, threshold_bin)` decision (or a shared bitset
 //! for native categorical features). Nodes for which the shared split violates
 //! `min_rows_per_leaf`, `min_child_hessian`, or `min_abs_leaf_value` remain
 //! terminal leaves while the remaining valid nodes split together.
@@ -103,9 +103,6 @@ struct LevelSplitWinner {
     categorical_bitset: Option<Vec<u8>>,
     raw_level_gain: f32,
     weighted_score: f32,
-    any_missing: bool,
-    total_left_rows: u64,
-    total_right_rows: u64,
 }
 
 struct SurvivingNodeSplit {
@@ -363,20 +360,16 @@ fn best_symmetric_numeric_split(
         for &default_left in directions {
             let mut raw_level_gain = 0.0_f32;
             let mut valid_count = 0usize;
-            let mut total_left_rows = 0_u64;
-            let mut total_right_rows = 0_u64;
 
             for (i, summary) in summaries.iter().enumerate() {
                 if summary.total.hess <= 0.0 {
                     continue;
                 }
-                if let Some((left, right, gain)) =
+                if let Some((_, _, gain)) =
                     node_split_stats_and_gain(summary, prefixes[i], default_left, options, morph)
                 {
                     raw_level_gain += gain;
                     valid_count += 1;
-                    total_left_rows += u64::from(left.count);
-                    total_right_rows += u64::from(right.count);
                 }
             }
             if valid_count == 0 || !raw_level_gain.is_finite() {
@@ -398,9 +391,6 @@ fn best_symmetric_numeric_split(
                     categorical_bitset: None,
                     raw_level_gain,
                     weighted_score,
-                    any_missing,
-                    total_left_rows,
-                    total_right_rows,
                 });
             }
         }
@@ -448,7 +438,7 @@ fn best_symmetric_categorical_split(
     let directions: &[bool] = if any_missing { &[false, true] } else { &[true] };
 
     let mut prefixes = vec![AccumStats::default(); summaries.len()];
-    let mut best_meta: Option<(usize, bool, f32, f32, u64, u64)> = None;
+    let mut best_meta: Option<(usize, bool, f32, f32)> = None;
 
     for (prefix_end, &(cat_bin, _)) in active_cats[..active_cats.len() - 1].iter().enumerate() {
         let cat_idx = usize::from(cat_bin);
@@ -460,20 +450,16 @@ fn best_symmetric_categorical_split(
         for &default_left in directions {
             let mut raw_level_gain = 0.0_f32;
             let mut valid_count = 0usize;
-            let mut total_left_rows = 0_u64;
-            let mut total_right_rows = 0_u64;
 
             for (i, summary) in summaries.iter().enumerate() {
                 if summary.total.hess <= 0.0 {
                     continue;
                 }
-                if let Some((left, right, gain)) =
+                if let Some((_, _, gain)) =
                     node_split_stats_and_gain(summary, prefixes[i], default_left, options, morph)
                 {
                     raw_level_gain += gain;
                     valid_count += 1;
-                    total_left_rows += u64::from(left.count);
-                    total_right_rows += u64::from(right.count);
                 }
             }
             if valid_count == 0 || !raw_level_gain.is_finite() {
@@ -486,26 +472,12 @@ fn best_symmetric_categorical_split(
             let replace =
                 best_meta.is_none_or(|cur| gain_materially_exceeds(weighted_score, cur.3));
             if replace {
-                best_meta = Some((
-                    prefix_end,
-                    default_left,
-                    raw_level_gain,
-                    weighted_score,
-                    total_left_rows,
-                    total_right_rows,
-                ));
+                best_meta = Some((prefix_end, default_left, raw_level_gain, weighted_score));
             }
         }
     }
 
-    let (
-        prefix_end,
-        default_left,
-        raw_level_gain,
-        weighted_score,
-        total_left_rows,
-        total_right_rows,
-    ) = best_meta?;
+    let (prefix_end, default_left, raw_level_gain, weighted_score) = best_meta?;
     let mut bitset = vec![0_u8; num_categories.div_ceil(8)];
     for &(cat_bin, _) in &active_cats[..=prefix_end] {
         let byte_idx = usize::from(cat_bin / 8);
@@ -522,9 +494,6 @@ fn best_symmetric_categorical_split(
         categorical_bitset: Some(bitset),
         raw_level_gain,
         weighted_score,
-        any_missing,
-        total_left_rows,
-        total_right_rows,
     })
 }
 
@@ -573,7 +542,11 @@ fn eval_winner_on_node(
         feature_index: winner.feature_index,
         threshold_bin: winner.threshold_bin,
         gain,
-        default_left: winner.default_left,
+        default_left: if !winner.is_categorical && summary.missing.count == 0 {
+            left.count >= right.count
+        } else {
+            winner.default_left
+        },
         is_categorical: winner.is_categorical,
         categorical_bitset: winner.categorical_bitset.clone(),
         left_stats: left.to_node_stats(),
@@ -584,7 +557,7 @@ fn eval_winner_on_node(
 /// Build a single symmetric (oblivious) tree.
 ///
 /// At every depth `d`, all active nodes that survive split constraints share a
-/// single `(feature_index, threshold_bin, default_left)` decision (or shared
+/// single `(feature_index, threshold_bin)` decision (or shared
 /// categorical bitset).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_tree_symmetric<B: BackendOps>(
@@ -720,7 +693,7 @@ pub(crate) fn build_tree_symmetric<B: BackendOps>(
             }
         }
 
-        let Some((winner_slot, mut winner)) = best_winner else {
+        let Some((winner_slot, winner)) = best_winner else {
             if candidate_round_stumps.is_empty() {
                 round_rejection_reason = IterationStopReason::NoSplitCandidate;
             }
@@ -731,9 +704,6 @@ pub(crate) fn build_tree_symmetric<B: BackendOps>(
                 round_rejection_reason = IterationStopReason::GainBelowThreshold;
             }
             break;
-        }
-        if !winner.is_categorical && !winner.any_missing {
-            winner.default_left = winner.total_left_rows >= winner.total_right_rows;
         }
 
         // Evaluate the shared split on each eligible node and collect valid survivors
