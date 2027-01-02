@@ -4,17 +4,20 @@
 
 ### Changed
 
-- **Faster benchmark-orthogonal boosting, same models.** With
-  `benchmark_mode="leaf"` or `"both"`, the leaf projection now writes the
-  round's predictions in the same pass that finds each row's leaf, instead of
-  walking the tree a second time, and the ensemble's benchmark exposure is
-  computed once per tree instead of up to three times. The split-penalty scan
-  (`benchmark_split_penalty`, and `neutralization="split_penalty"`) skips the
-  penalty for candidates that cannot beat the best split so far. Fitted models
-  are byte-identical. On 100k rows x 100 trees, `"leaf"` went from about 2.3x
-  to 1.4x the time of a plain fit and `"both"` from 2.4x to 1.8x; on 1M rows,
-  `"leaf"` went from 21.1s to 15.2s. Fits with `benchmark_mode="none"` are
-  unaffected.
+- **Faster benchmark-orthogonal boosting and split-penalty search, same models.**
+  With `benchmark_mode="leaf"` or `"both"`, the leaf projection writes the
+  round's predictions during its single leaf-routing pass using a compact
+  DFS node table and `bin_at`, skips the redundant `tree_scores` allocation
+  and builder-side candidate updates on full-replay rounds, short-circuits
+  `era_mean_sd_of` / `regularized_response` when the budget cap is `0.0`,
+  computes ensemble benchmark exposure once per tree, and parallelizes the
+  per-row gradient steering update and response pass on large datasets.
+  The split-penalty scan (`benchmark_split_penalty` and
+  `neutralization="split_penalty"`) skips redundant per-node validation for
+  pre-validated trainer contexts and uses exact cross-feature upper-bound
+  pruning (including per-threshold floors) to skip penalty evaluations for
+  features and thresholds that cannot beat the current best split. Fitted
+  models are byte-identical. Fits with `benchmark_mode="none"` are unaffected.
 
 ## 1.2.0 (2026-12-31)
 

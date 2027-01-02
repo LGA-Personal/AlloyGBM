@@ -343,27 +343,44 @@ impl BackendOps for CpuBackend {
                 None,
             ));
         }
-        let find_best = |fh: HistogramFeatureView<'_>| -> Option<SplitCandidate> {
+        let find_best_for = |fh: HistogramFeatureView<'_>,
+                             ctx: Option<&FactorSplitContext<'_>>,
+                             floor: f32|
+         -> Option<SplitCandidate> {
             let fi = fh.feature_index() as usize;
             if let Some(cat_info) = categorical_features.iter().find(|c| c.feature_index == fi) {
-                Self::best_split_morph_categorical_feature(
+                Self::best_split_morph_categorical_feature_with_floor(
                     fh,
                     histograms.node_id,
                     &options,
                     cat_info.num_categories,
                     morph,
-                    factor_context,
+                    ctx,
+                    floor,
                 )
             } else {
-                Self::best_split_morph_numeric_feature(
+                Self::best_split_morph_numeric_feature_with_floor(
                     fh,
                     histograms.node_id,
                     &options,
                     morph,
-                    factor_context,
+                    ctx,
+                    floor,
                 )
             }
         };
+
+        if factor_context.is_some() {
+            return Ok(Self::select_best_with_factor_pruning(
+                histograms,
+                feature_weights,
+                None,
+                |fh| find_best_for(fh, None, 0.0),
+                |fh, floor| find_best_for(fh, factor_context, floor),
+            ));
+        }
+
+        let find_best = |fh: HistogramFeatureView<'_>| find_best_for(fh, None, 0.0);
 
         // Sequential across features: see the note in
         // `best_split_with_options_internal`.

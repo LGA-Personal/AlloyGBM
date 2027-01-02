@@ -1946,7 +1946,7 @@ impl Trainer {
                         round_split_options,
                         &self.params,
                         &controls,
-                                candidate_predictions,
+                                Some(candidate_predictions),
                         &self.params.feature_weights,
                                 &self.categorical_features,
                                 morph_tree_ctx,
@@ -1970,7 +1970,7 @@ impl Trainer {
                                 round_split_options,
                                 &self.params,
                                 &controls,
-                                candidate_predictions,
+                                Some(candidate_predictions),
                                 &self.params.feature_weights,
                                 &self.categorical_features,
                                 morph_tree_ctx,
@@ -3570,6 +3570,11 @@ impl Trainer {
                     )?;
                     let backend =
                         &QuantizedHistogramBackend::new(backend, gradients, quantized.as_ref());
+                    let builder_candidate = if requires_full_replay {
+                        None
+                    } else {
+                        Some(&mut candidate_predictions[..])
+                    };
                     Ok(if self.params.tree_growth == TreeGrowth::Leaf {
                         build_tree_leaf_wise(
                             backend,
@@ -3581,7 +3586,7 @@ impl Trainer {
                             round_split_options,
                             &self.params,
                             &controls,
-                            &mut candidate_predictions,
+                            builder_candidate,
                             &self.params.feature_weights,
                             &execution.categorical_features,
                             morph_tree_ctx,
@@ -3602,7 +3607,7 @@ impl Trainer {
                             round_split_options,
                             &self.params,
                             &controls,
-                            &mut candidate_predictions,
+                            builder_candidate,
                             &self.params.feature_weights,
                             &execution.categorical_features,
                             morph_tree_ctx,

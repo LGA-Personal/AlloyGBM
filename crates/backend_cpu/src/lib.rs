@@ -1541,6 +1541,24 @@ impl CpuBackend {
         strategy: GainStrategy<'_>,
         factor_context: Option<&FactorSplitContext<'_>>,
     ) -> Option<SplitCandidate> {
+        Self::best_split_for_feature_inner_with_floor(
+            feature_histogram,
+            node_id,
+            options,
+            strategy,
+            factor_context,
+            0.0,
+        )
+    }
+
+    fn best_split_for_feature_inner_with_floor(
+        feature_histogram: HistogramFeatureView<'_>,
+        node_id: u32,
+        options: SplitSelectionOptions,
+        strategy: GainStrategy<'_>,
+        factor_context: Option<&FactorSplitContext<'_>>,
+        min_gain_floor: f32,
+    ) -> Option<SplitCandidate> {
         if let Some(ctx) = factor_context {
             return with_factor_split_scratch(ctx.exposures.factor_count, |scratch| {
                 Self::best_split_for_feature_inner_with_scratch(
@@ -1550,6 +1568,7 @@ impl CpuBackend {
                     strategy,
                     factor_context,
                     Some(scratch),
+                    min_gain_floor,
                 )
             });
         }
@@ -1560,6 +1579,7 @@ impl CpuBackend {
             strategy,
             factor_context,
             None,
+            min_gain_floor,
         )
     }
 
@@ -1570,6 +1590,7 @@ impl CpuBackend {
         strategy: GainStrategy<'_>,
         factor_context: Option<&FactorSplitContext<'_>>,
         mut factor_scratch: Option<&mut FactorSplitScratch>,
+        min_gain_floor: f32,
     ) -> Option<SplitCandidate> {
         const EPSILON: f32 = 1e-6;
 
@@ -1779,10 +1800,9 @@ impl CpuBackend {
                 };
 
                 // The factor penalty is never negative, so a candidate whose
-                // gain before it does not beat the best cannot beat it
-                // after: skip computing the penalty. Same result, fewer
-                // penalty evaluations.
-                if factor_context.is_some() && gain <= best_gain {
+                // gain before it does not beat the best (or the cross-feature
+                // floor) cannot win after: skip computing the penalty.
+                if factor_context.is_some() && gain <= best_gain.max(min_gain_floor) {
                     continue;
                 }
                 if let (Some(ctx), Some(scratch)) = (factor_context, factor_scratch.as_deref_mut())
@@ -1867,6 +1887,7 @@ impl CpuBackend {
     ///
     /// Thin wrapper around `best_split_for_categorical_feature_inner` with
     /// `GainStrategy::Morph`.
+    #[cfg(test)]
     pub(crate) fn best_split_morph_categorical_feature(
         feature_histogram: HistogramFeatureView<'_>,
         node_id: u32,
@@ -1909,6 +1930,26 @@ impl CpuBackend {
         strategy: GainStrategy<'_>,
         factor_context: Option<&FactorSplitContext<'_>>,
     ) -> Option<SplitCandidate> {
+        Self::best_split_for_categorical_feature_inner_with_floor(
+            feature_histogram,
+            node_id,
+            options,
+            num_categories,
+            strategy,
+            factor_context,
+            0.0,
+        )
+    }
+
+    fn best_split_for_categorical_feature_inner_with_floor(
+        feature_histogram: HistogramFeatureView<'_>,
+        node_id: u32,
+        options: SplitSelectionOptions,
+        num_categories: usize,
+        strategy: GainStrategy<'_>,
+        factor_context: Option<&FactorSplitContext<'_>>,
+        min_gain_floor: f32,
+    ) -> Option<SplitCandidate> {
         if let Some(ctx) = factor_context {
             return with_factor_split_scratch(ctx.exposures.factor_count, |scratch| {
                 Self::best_split_for_categorical_feature_inner_with_scratch(
@@ -1919,6 +1960,7 @@ impl CpuBackend {
                     strategy,
                     factor_context,
                     Some(scratch),
+                    min_gain_floor,
                 )
             });
         }
@@ -1930,9 +1972,11 @@ impl CpuBackend {
             strategy,
             factor_context,
             None,
+            min_gain_floor,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn best_split_for_categorical_feature_inner_with_scratch(
         feature_histogram: HistogramFeatureView<'_>,
         node_id: u32,
@@ -1941,6 +1985,7 @@ impl CpuBackend {
         strategy: GainStrategy<'_>,
         factor_context: Option<&FactorSplitContext<'_>>,
         mut factor_scratch: Option<&mut FactorSplitScratch>,
+        min_gain_floor: f32,
     ) -> Option<SplitCandidate> {
         const EPSILON: f32 = 1e-6;
 
@@ -2193,10 +2238,9 @@ impl CpuBackend {
                 };
 
                 // The factor penalty is never negative, so a candidate whose
-                // gain before it does not beat the best cannot beat it
-                // after: skip computing the penalty. Same result, fewer
-                // penalty evaluations.
-                if factor_context.is_some() && gain <= best_gain {
+                // gain before it does not beat the best (or the cross-feature
+                // floor) cannot win after: skip computing the penalty.
+                if factor_context.is_some() && gain <= best_gain.max(min_gain_floor) {
                     continue;
                 }
                 if let (Some(ctx), Some(scratch)) = (factor_context, factor_scratch.as_deref_mut())
@@ -2258,6 +2302,193 @@ impl CpuBackend {
         best_candidate
     }
 
+    pub(crate) fn select_best_with_factor_pruning(
+        histograms: &HistogramBundle,
+        feature_weights: &[f32],
+        noise: Option<SplitNoise>,
+        find_unpenalized: impl Fn(HistogramFeatureView<'_>) -> Option<SplitCandidate>,
+        find_penalized: impl Fn(HistogramFeatureView<'_>, f32) -> Option<SplitCandidate>,
+    ) -> Option<SplitCandidate> {
+        let features: Vec<HistogramFeatureView<'_>> = histograms.features().collect();
+        if features.is_empty() {
+            return None;
+        }
+
+        // Upper-bound metadata per feature in original 0..F order.
+        struct FeatureBound {
+            allowed: bool,
+            scale: f32,
+            upper_score: f32,
+        }
+
+        let mut bounds = Vec::with_capacity(features.len());
+        let mut seed_pos: Option<usize> = None;
+        let mut seed_rank = f32::NEG_INFINITY;
+
+        for (pos, &fh) in features.iter().enumerate() {
+            let fi = fh.feature_index() as usize;
+            let weight = feature_weights.get(fi).copied().unwrap_or(1.0);
+            if weight.is_nan() || weight <= 0.0 {
+                bounds.push(FeatureBound {
+                    allowed: false,
+                    scale: 0.0,
+                    upper_score: f32::NEG_INFINITY,
+                });
+                continue;
+            }
+            let noise_mult = noise.map_or(1.0_f32, |n| {
+                n.gain_multiplier(histograms.node_id, fh.feature_index())
+            });
+            let scale = weight * noise_mult;
+            let unpenalized = find_unpenalized(fh);
+            let (has_unpenalized, upper_score, rank_score) = match unpenalized {
+                Some(cand) => {
+                    // Margin covers gain_materially_exceeds (1e-6) and any
+                    // SIMD-vs-scalar rounding differences in the unpenalized scan.
+                    let g_hi = if cand.gain.is_finite() {
+                        cand.gain + 1e-5_f32 * cand.gain.abs().max(1.0)
+                    } else {
+                        f32::INFINITY
+                    };
+                    let upper = g_hi * scale;
+                    let upper = if upper.is_nan() { f32::INFINITY } else { upper };
+                    let rank = cand.gain * scale;
+                    let rank = if rank.is_nan() { f32::INFINITY } else { rank };
+                    (true, upper, rank)
+                }
+                None => {
+                    let upper = 1e-5_f32 * scale;
+                    let upper = if upper.is_nan() { f32::INFINITY } else { upper };
+                    (false, upper, f32::NEG_INFINITY)
+                }
+            };
+            if has_unpenalized && (seed_pos.is_none() || rank_score > seed_rank) {
+                seed_pos = Some(pos);
+                seed_rank = rank_score;
+            }
+            bounds.push(FeatureBound {
+                allowed: true,
+                scale,
+                upper_score,
+            });
+        }
+
+        let seed_pos = seed_pos?;
+        let seed_candidate = find_penalized(features[seed_pos], 0.0);
+        let seed_score = seed_candidate.as_ref().map(|c| {
+            let weighted = apply_feature_weight(c, feature_weights);
+            match noise {
+                Some(n) => weighted * n.gain_multiplier(histograms.node_id, c.feature_index),
+                None => weighted,
+            }
+        });
+
+        let raw_floor_for = |floor_score: f32, scale: f32| -> f32 {
+            if floor_score > 0.0 && scale.is_finite() && scale > 0.0 {
+                let raw = floor_score / scale;
+                if raw.is_finite() {
+                    (raw - 2e-6_f32 * raw.max(1.0)).max(0.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        };
+
+        if let Some(noise) = noise {
+            let mut best: Option<(f32, SplitCandidate)> = None;
+            for (pos, &fh) in features.iter().enumerate() {
+                let bound = &bounds[pos];
+                if !bound.allowed {
+                    continue;
+                }
+                let candidate = if pos == seed_pos {
+                    seed_candidate.clone()
+                } else {
+                    let mut min_gain_floor = 0.0_f32;
+                    if pos < seed_pos {
+                        if let Some(sn) = seed_score
+                            && sn > 0.0
+                        {
+                            // Strict `>` on noise comparison means an earlier
+                            // feature wins an exact tie with seed_pos.
+                            if bound.upper_score < sn {
+                                continue;
+                            }
+                            min_gain_floor = raw_floor_for(sn, bound.scale);
+                        }
+                    } else if let Some((bn, _)) = best.as_ref()
+                        && *bn > 0.0
+                    {
+                        if bound.upper_score <= *bn {
+                            continue;
+                        }
+                        min_gain_floor = raw_floor_for(*bn, bound.scale);
+                    }
+                    find_penalized(fh, min_gain_floor)
+                };
+                if let Some(candidate) = candidate
+                    && feature_weight_allows_split(&candidate, feature_weights)
+                {
+                    let noisy = apply_feature_weight(&candidate, feature_weights)
+                        * noise.gain_multiplier(histograms.node_id, candidate.feature_index);
+                    if best.as_ref().is_none_or(|(gain, _)| noisy > *gain) {
+                        best = Some((noisy, candidate));
+                    }
+                }
+            }
+            return best.map(|(_, candidate)| candidate);
+        }
+
+        let mut best: Option<(f32, SplitCandidate)> = None;
+        for (pos, &fh) in features.iter().enumerate() {
+            let bound = &bounds[pos];
+            if !bound.allowed {
+                continue;
+            }
+            let candidate = if pos == seed_pos {
+                seed_candidate.clone()
+            } else {
+                let mut min_gain_floor = 0.0_f32;
+                if pos < seed_pos {
+                    if let Some(sw) = seed_score
+                        && sw > 0.0
+                    {
+                        // Leave 2x tie tolerance margin so an earlier feature
+                        // cannot be pruned when it might tie seed or disrupt
+                        // a tolerance chain before seed_pos.
+                        let safe_sw = (sw - 2e-6_f32 * sw.max(1.0)).max(0.0);
+                        if bound.upper_score < safe_sw {
+                            continue;
+                        }
+                        min_gain_floor = raw_floor_for(safe_sw, bound.scale);
+                    }
+                } else if let Some((bw, _)) = best.as_ref()
+                    && *bw > 0.0
+                {
+                    if !gain_materially_exceeds(bound.upper_score, *bw) {
+                        continue;
+                    }
+                    min_gain_floor = raw_floor_for(*bw, bound.scale);
+                }
+                find_penalized(fh, min_gain_floor)
+            };
+            if let Some(candidate) = candidate
+                && feature_weight_allows_split(&candidate, feature_weights)
+            {
+                let weighted = apply_feature_weight(&candidate, feature_weights);
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_w, _)| gain_materially_exceeds(weighted, *best_w))
+                {
+                    best = Some((weighted, candidate));
+                }
+            }
+        }
+        best.map(|(_, candidate)| candidate)
+    }
+
     pub(crate) fn best_split_with_options_internal(
         histograms: &HistogramBundle,
         options: SplitSelectionOptions,
@@ -2266,20 +2497,46 @@ impl CpuBackend {
         factor_context: Option<&FactorSplitContext<'_>>,
         noise: Option<SplitNoise>,
     ) -> Option<SplitCandidate> {
-        let find_best = |fh: HistogramFeatureView<'_>| -> Option<SplitCandidate> {
+        let find_best_for = |fh: HistogramFeatureView<'_>,
+                             ctx: Option<&FactorSplitContext<'_>>,
+                             floor: f32|
+         -> Option<SplitCandidate> {
             let fi = fh.feature_index() as usize;
             if let Some(cat_info) = categorical_features.iter().find(|c| c.feature_index == fi) {
-                Self::best_split_for_categorical_feature(
+                Self::best_split_for_categorical_feature_inner_with_floor(
                     fh,
                     histograms.node_id,
                     options,
                     cat_info.num_categories,
-                    factor_context,
+                    GainStrategy::Standard,
+                    ctx,
+                    floor,
+                )
+            } else if ctx.is_some() {
+                Self::best_split_for_feature_inner_with_floor(
+                    fh,
+                    histograms.node_id,
+                    options,
+                    GainStrategy::Standard,
+                    ctx,
+                    floor,
                 )
             } else {
-                Self::best_split_for_feature(fh, histograms.node_id, options, factor_context)
+                Self::best_split_for_feature(fh, histograms.node_id, options, None)
             }
         };
+
+        if factor_context.is_some() {
+            return Self::select_best_with_factor_pruning(
+                histograms,
+                feature_weights,
+                noise,
+                |fh| find_best_for(fh, None, 0.0),
+                |fh, floor| find_best_for(fh, factor_context, floor),
+            );
+        }
+
+        let find_best = |fh: HistogramFeatureView<'_>| find_best_for(fh, None, 0.0);
 
         // Deliberately sequential across features.
         //
@@ -2331,17 +2588,56 @@ impl CpuBackend {
         }
     }
 
+    pub(crate) fn best_split_morph_categorical_feature_with_floor(
+        feature_histogram: HistogramFeatureView<'_>,
+        node_id: u32,
+        options: &SplitSelectionOptions,
+        num_categories: usize,
+        morph: &MorphContext,
+        factor_context: Option<&FactorSplitContext<'_>>,
+        min_gain_floor: f32,
+    ) -> Option<SplitCandidate> {
+        Self::best_split_for_categorical_feature_inner_with_floor(
+            feature_histogram,
+            node_id,
+            *options,
+            num_categories,
+            GainStrategy::Morph(morph),
+            factor_context,
+            min_gain_floor,
+        )
+    }
+
     /// Morph-mode best split for a single numeric feature.
     ///
     /// Ordinary numeric Morph uses the exhaustive SIMD scanner. DRO and
     /// factor-penalized modes retain the scalar oracle because their candidate
     /// formulas require additional per-bin state.
+    #[cfg(test)]
     pub(crate) fn best_split_morph_numeric_feature(
         feature_histogram: HistogramFeatureView<'_>,
         node_id: u32,
         options: &SplitSelectionOptions,
         morph: &MorphContext,
         factor_context: Option<&FactorSplitContext<'_>>,
+    ) -> Option<SplitCandidate> {
+        Self::best_split_morph_numeric_feature_with_floor(
+            feature_histogram,
+            node_id,
+            options,
+            morph,
+            factor_context,
+            0.0,
+        )
+    }
+
+    pub(crate) fn best_split_morph_numeric_feature_with_floor(
+        feature_histogram: HistogramFeatureView<'_>,
+        node_id: u32,
+        options: &SplitSelectionOptions,
+        morph: &MorphContext,
+        factor_context: Option<&FactorSplitContext<'_>>,
+        min_gain_floor: f32,
     ) -> Option<SplitCandidate> {
         if options.dro_config.is_none() && factor_context.is_none() {
             return morph_scan::best_split_morph_numeric_simd(
@@ -2351,12 +2647,13 @@ impl CpuBackend {
                 morph,
             );
         }
-        Self::best_split_for_feature_inner(
+        Self::best_split_for_feature_inner_with_floor(
             feature_histogram,
             node_id,
             *options,
             GainStrategy::Morph(morph),
             factor_context,
+            min_gain_floor,
         )
     }
 
