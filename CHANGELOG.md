@@ -2,9 +2,26 @@
 
 ## Unreleased
 
+### Changed
+
 - Batch prediction can use QuickScorer on eligible trees within a mixed
   ensemble while preserving the original tree summation order. Compaction
   of piecewise-linear leaf terms can change the last bits of their predictions.
+
+- **Faster benchmark-orthogonal boosting and split-penalty search, same models.**
+  With `benchmark_mode="leaf"` or `"both"`, the leaf projection writes the
+  round's predictions during its single leaf-routing pass using a compact
+  DFS node table and `bin_at`, skips the redundant `tree_scores` allocation
+  and builder-side candidate updates on full-replay rounds, short-circuits
+  `era_mean_sd_of` / `regularized_response` when the budget cap is `0.0`,
+  computes ensemble benchmark exposure once per tree, and parallelizes the
+  per-row gradient steering update and response pass on large datasets.
+  The split-penalty scan (`benchmark_split_penalty` and
+  `neutralization="split_penalty"`) skips redundant per-node validation for
+  pre-validated trainer contexts and uses exact cross-feature upper-bound
+  pruning (including per-threshold floors) to skip penalty evaluations for
+  features and thresholds that cannot beat the current best split. Fitted
+  models are byte-identical. Fits with `benchmark_mode="none"` are unaffected.
 
 ## 1.2.0 (2026-12-31)
 
