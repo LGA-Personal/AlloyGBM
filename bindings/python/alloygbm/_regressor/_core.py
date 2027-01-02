@@ -4852,6 +4852,11 @@ class _GBMEstimatorCore(
                 if candidate is not None:
                     arr = _np.ascontiguousarray(candidate, dtype=_np.float32)
                     self._check_prediction_feature_count(arr.shape[1])
+                    predict_numpy_array = getattr(
+                        self._native_predictor_handle, "predict_numpy_array", None
+                    )
+                    if callable(predict_numpy_array):
+                        return self._prediction_array(predict_numpy_array(arr))
                     predict_numpy = getattr(
                         self._native_predictor_handle, "predict_numpy", None
                     )

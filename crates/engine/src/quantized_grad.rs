@@ -615,6 +615,88 @@ impl<B: BackendOps> BackendOps for QuantizedHistogramBackend<'_, B> {
         )
     }
 
+    fn shortlist_standard_splits_with_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        max_numeric_features: usize,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<SplitShortlist> {
+        self.inner.shortlist_standard_splits_with_mask(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            max_numeric_features,
+            allowed_features,
+        )
+    }
+
+    fn best_split_with_noise_and_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        factor_context: Option<&FactorSplitContext<'_>>,
+        noise: Option<SplitNoise>,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        self.inner.best_split_with_noise_and_mask(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            factor_context,
+            noise,
+            allowed_features,
+        )
+    }
+
+    fn best_split_era_with_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        era_context: &crate::split_options::EraSplitContext<'_>,
+        noise: Option<SplitNoise>,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        self.inner.best_split_era_with_mask(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            era_context,
+            noise,
+            allowed_features,
+        )
+    }
+
+    fn best_split_morph_with_factor_context_and_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        morph: &MorphContext,
+        factor_context: Option<&FactorSplitContext<'_>>,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        self.inner.best_split_morph_with_factor_context_and_mask(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            morph,
+            factor_context,
+            allowed_features,
+        )
+    }
+
     fn apply_split(
         &self,
         binned_matrix: &BinnedMatrix,

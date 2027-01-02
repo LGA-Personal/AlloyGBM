@@ -5198,6 +5198,92 @@ fn era_splitting_end_to_end_level_leaf_multiclass_and_determinism() {
     assert_eq!(mc_summary.rounds_completed, 4);
 }
 
+#[test]
+fn mask_in_scan_matches_filtered_bundle_bit_identically() {
+    let f0 = FeatureHistogram {
+        feature_index: 0,
+        bins: vec![
+            HistogramBin {
+                grad_sum: 8.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 32.0,
+                count: 5,
+            },
+            HistogramBin {
+                grad_sum: -8.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 32.0,
+                count: 5,
+            },
+        ],
+    };
+    let f1 = FeatureHistogram {
+        feature_index: 1,
+        bins: vec![
+            HistogramBin {
+                grad_sum: 3.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 4.5,
+                count: 5,
+            },
+            HistogramBin {
+                grad_sum: -3.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 4.5,
+                count: 5,
+            },
+        ],
+    };
+    let f2 = FeatureHistogram {
+        feature_index: 2,
+        bins: vec![
+            HistogramBin {
+                grad_sum: 5.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 12.5,
+                count: 5,
+            },
+            HistogramBin {
+                grad_sum: -5.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 12.5,
+                count: 5,
+            },
+        ],
+    };
+    let full = HistogramBundle::from_feature_histograms(7, vec![f0, f1.clone(), f2], true).unwrap();
+    let filtered = HistogramBundle::from_feature_histograms(7, vec![f1], true).unwrap();
+    let mask = [false, true, false];
+    let options = make_options(0.0, 0.1, 0.0, 0.0, 2);
+
+    let std_masked = CpuBackend
+        .best_split_with_noise_and_mask(&full, options, &[], &[], None, None, Some(&mask))
+        .unwrap();
+    let std_filtered = CpuBackend
+        .best_split_with_noise(&filtered, options, &[], &[], None, None)
+        .unwrap();
+    assert_eq!(std_masked, std_filtered);
+    assert_eq!(std_masked.as_ref().unwrap().feature_index, 1);
+
+    let morph = morph_test_context(40, true);
+    let morph_masked = CpuBackend
+        .best_split_morph_with_factor_context_and_mask(
+            &full,
+            options,
+            &[],
+            &[],
+            &morph,
+            None,
+            Some(&mask),
+        )
+        .unwrap();
+    let morph_filtered = CpuBackend
+        .best_split_morph_with_factor_context(&filtered, options, &[], &[], &morph, None)
+        .unwrap();
+    assert_eq!(morph_masked, morph_filtered);
+    assert_eq!(morph_masked.as_ref().unwrap().feature_index, 1);
+}
+
 /// Leaf projection writes the round's candidate predictions itself instead
 /// of replaying the tree; in debug builds the trainer checks that against
 /// the replay bit for bit, so this fit exercises that check on every round.

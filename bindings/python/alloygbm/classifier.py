@@ -741,6 +741,11 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             if candidate is not None:
                 arr = np.ascontiguousarray(candidate, dtype=np.float32)
                 self._check_prediction_feature_count(arr.shape[1])
+                predict_array_fn = getattr(
+                    handle, "predict_multiclass_numpy_array", None
+                )
+                if callable(predict_array_fn):
+                    return predict_array_fn(arr).astype(np.float64, copy=False)
                 predict_fn = getattr(handle, "predict_numpy_multiclass", None)
                 if callable(predict_fn):
                     flat = predict_fn(arr)
