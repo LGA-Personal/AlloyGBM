@@ -26,6 +26,8 @@ use super::types::{JointLeafCandidate, JointLeafNode, JointMorphContext, JointRo
 
 const JOINT_SPLIT_PARALLEL_WORK: usize = 16_384;
 
+type JointNodeSplit = (usize, usize, f32, Option<u64>);
+
 #[allow(clippy::too_many_arguments)]
 fn find_best_joint_node_split(
     params: &TrainParams,
@@ -42,7 +44,7 @@ fn find_best_joint_node_split(
     robust_split: bool,
     morph_ctx: Option<&JointMorphContext>,
     split_penalty_ctx: Option<(f32, &FactorExposureMatrix)>,
-) -> Option<(usize, usize, f32, Option<u64>)> {
+) -> Option<JointNodeSplit> {
     let feature_count = binned_matrix.feature_count;
     let lambda_l2 = params.lambda_l2;
     let dro_config = effective_dro_config(params);
@@ -64,7 +66,7 @@ fn find_best_joint_node_split(
         return None;
     }
 
-    let scan_feature = |feature: usize| -> Option<(usize, usize, f32, Option<u64>)> {
+    let scan_feature = |feature: usize| -> Option<JointNodeSplit> {
         if let Some(num_cats) = cat_num_categories[feature] {
             let cat_factor_penalty = split_penalty_ctx.map(|(factor_penalty, exposures)| {
                 crate::shared_histogram::MultiOutputCategoricalFactorPenaltyContext {
@@ -156,7 +158,7 @@ fn find_best_joint_node_split(
         .len()
         .saturating_mul(active_bins)
         .saturating_mul(node_hist.n_outputs);
-    let results: Vec<Option<(usize, usize, f32, Option<u64>)>> =
+    let results: Vec<Option<JointNodeSplit>> =
         if work >= JOINT_SPLIT_PARALLEL_WORK && rayon::current_num_threads() > 1 {
             candidate_features
                 .par_iter()
@@ -170,7 +172,7 @@ fn find_best_joint_node_split(
         };
 
     // Deterministic reduction in ascending feature_index order.
-    let mut best: Option<(usize, usize, f32, Option<u64>)> = None;
+    let mut best: Option<JointNodeSplit> = None;
     for candidate in results.into_iter().flatten() {
         if candidate.2 > 0.0 && best.map(|(_, _, g, _)| candidate.2 > g).unwrap_or(true) {
             best = Some(candidate);
