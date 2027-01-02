@@ -4,6 +4,10 @@
 
 ### Changed
 
+- Correct MorphBoost's imbalance penalty and initialize its gradient EMA from
+  the first valid round. Newly fitted MorphBoost models can differ from 1.2.0,
+  including when `balance_penalty=False`, which still uses the corrected EMA.
+
 - **Faster benchmark-orthogonal boosting and split-penalty search, same models.**
   With `benchmark_mode="leaf"` or `"both"`, the leaf projection writes the
   round's predictions during its single leaf-routing pass using a compact

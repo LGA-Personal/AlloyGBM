@@ -1012,7 +1012,7 @@ fn morph_gain_per_output(
             let min_side = c_l.min(c_r);
             let ratio = min_side as f32 / total as f32;
             if ratio < 0.1 {
-                gain += -0.5 * (1.0 - (-10.0 * ratio).exp());
+                gain += -0.5 * (1.0 - (-10.0 * (0.1 - ratio)).exp());
             }
         }
     }
@@ -1836,6 +1836,71 @@ mod tests {
             (base - scaled).abs() < 1e-6,
             "joint MorphBoost gain must be independent of gradient units: base={base}, scaled={scaled}"
         );
+    }
+
+    #[test]
+    fn multi_output_morph_balance_penalty_is_monotonic_and_continuous() {
+        use alloygbm_core::{MorphConfig, MorphPrecomputed};
+        let cfg_off = MorphConfig {
+            morph_warmup_iters: 0,
+            balance_penalty: false,
+            ..MorphConfig::default()
+        };
+        let cfg_on = MorphConfig {
+            morph_warmup_iters: 0,
+            balance_penalty: true,
+            ..MorphConfig::default()
+        };
+        let pre_off = MorphPrecomputed::for_iteration(30, 100, &cfg_off);
+        let pre_on = MorphPrecomputed::for_iteration(30, 100, &cfg_on);
+
+        let penalty_for_left_hess = |left_h: f32| -> f32 {
+            let mut h = MultiOutputHistogram::new(1, 2, 1);
+            let gi0 = h.idx(0, 0, 0, HistComponent::Grad);
+            let hi0 = h.idx(0, 0, 0, HistComponent::Hess);
+            let gi1 = h.idx(0, 1, 0, HistComponent::Grad);
+            let hi1 = h.idx(0, 1, 0, HistComponent::Hess);
+            h.data_mut()[gi0] = 1.0;
+            h.data_mut()[hi0] = left_h;
+            h.data_mut()[gi1] = -1.0;
+            h.data_mut()[hi1] = 100.0 - left_h;
+            let on = compute_multi_output_split_gain_morph(
+                &h,
+                0,
+                0,
+                1.0,
+                1e-6,
+                &cfg_on,
+                &pre_on,
+                30,
+                100,
+                &[0.0],
+                &[1.0],
+            );
+            let off = compute_multi_output_split_gain_morph(
+                &h,
+                0,
+                0,
+                1.0,
+                1e-6,
+                &cfg_off,
+                &pre_off,
+                30,
+                100,
+                &[0.0],
+                &[1.0],
+            );
+            on - off
+        };
+        let p01 = penalty_for_left_hess(1.0);
+        let p05 = penalty_for_left_hess(5.0);
+        let p09 = penalty_for_left_hess(9.0);
+        let p10 = penalty_for_left_hess(10.0);
+        assert!(
+            p01 < p05 && p05 < p09 && p09 < p10,
+            "expected monotonic balance penalty: p01={p01}, p05={p05}, p09={p09}, p10={p10}"
+        );
+        assert_eq!(p10, 0.0);
     }
 
     #[test]

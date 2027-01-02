@@ -849,7 +849,12 @@ pub fn decode_optional_morph_metadata_section(bytes: &[u8]) -> CoreResult<MorphM
                         .to_string(),
                 ));
             }
-            stats.push(GradientEmaStats { mean, std, alpha });
+            stats.push(GradientEmaStats {
+                mean,
+                std,
+                alpha,
+                initialized: true,
+            });
         }
         stats
     } else {
