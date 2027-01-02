@@ -23,8 +23,9 @@ pub(crate) fn parse_tree_growth(value: &str) -> Result<TreeGrowth, EngineError> 
     match value {
         "level" => Ok(TreeGrowth::Level),
         "leaf" => Ok(TreeGrowth::Leaf),
+        "symmetric" => Ok(TreeGrowth::Symmetric),
         other => Err(EngineError::InvalidConfig(format!(
-            "tree_growth must be 'level' or 'leaf', received '{other}'"
+            "tree_growth must be 'level', 'leaf', or 'symmetric', received '{other}'"
         ))),
     }
 }

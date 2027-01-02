@@ -282,6 +282,42 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         ));
     }
 
+    if params.tree_growth == TreeGrowth::Symmetric {
+        if params.monotone_constraints.iter().any(|&c| c != 0) {
+            return Err(CoreError::InvalidConfig(
+                "tree_growth='symmetric' is not supported with active monotone_constraints"
+                    .to_string(),
+            ));
+        }
+        if !params.interaction_constraints.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "tree_growth='symmetric' is not supported with interaction_constraints".to_string(),
+            ));
+        }
+        if params.leaf_model == LeafModelKind::Linear {
+            return Err(CoreError::InvalidConfig(
+                "tree_growth='symmetric' is not supported with leaf_model='linear'".to_string(),
+            ));
+        }
+        if params
+            .era_split_config
+            .is_some_and(|c| c.mode != EraSplitMode::None)
+        {
+            return Err(CoreError::InvalidConfig(
+                "tree_growth='symmetric' is not supported with era_split_mode".to_string(),
+            ));
+        }
+        if params
+            .neutralization_config
+            .is_some_and(|c| c.kind == NeutralizationKind::SplitPenalty)
+        {
+            return Err(CoreError::InvalidConfig(
+                "tree_growth='symmetric' is not supported with neutralization='split_penalty'"
+                    .to_string(),
+            ));
+        }
+    }
+
     if let Some(config) = params.neutralization_config {
         if config.kind == NeutralizationKind::None {
             return Err(CoreError::InvalidConfig(

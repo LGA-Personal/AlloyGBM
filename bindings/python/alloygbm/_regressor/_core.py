@@ -718,7 +718,7 @@ class _GBMEstimatorCore(
                 raise ValueError(
                     "max_leaves must be >= 2 when set"
                 )
-        _VALID_TREE_GROWTH = {"level", "leaf"}
+        _VALID_TREE_GROWTH = {"level", "leaf", "symmetric"}
         if tree_growth not in _VALID_TREE_GROWTH:
             raise ValueError(
                 "tree_growth must be one of: " + ", ".join(sorted(_VALID_TREE_GROWTH))
@@ -1883,8 +1883,8 @@ class _GBMEstimatorCore(
 
         if "tree_growth" in params:
             tg = str(params["tree_growth"])
-            if tg not in {"level", "leaf"}:
-                raise ValueError("tree_growth must be 'level' or 'leaf'")
+            if tg not in {"level", "leaf", "symmetric"}:
+                raise ValueError("tree_growth must be 'level', 'leaf', or 'symmetric'")
             self.tree_growth = tg
 
         if "warm_start" in params:
@@ -2109,6 +2109,29 @@ class _GBMEstimatorCore(
         # Cross-field validation: leaf growth requires max_leaves
         if self.tree_growth == "leaf" and self.max_leaves is None:
             raise ValueError("max_leaves must be set when tree_growth='leaf'")
+        if self.tree_growth == "symmetric":
+            if self.monotone_constraints and any(
+                int(c) != 0 for c in self.monotone_constraints
+            ):
+                raise ValueError(
+                    "tree_growth='symmetric' is not supported with active monotone_constraints"
+                )
+            if self.interaction_constraints:
+                raise ValueError(
+                    "tree_growth='symmetric' is not supported with interaction_constraints"
+                )
+            if self.leaf_model == "linear":
+                raise ValueError(
+                    "tree_growth='symmetric' is not supported with leaf_model='linear'"
+                )
+            if self.era_split_mode != "none":
+                raise ValueError(
+                    "tree_growth='symmetric' is not supported with era_split_mode"
+                )
+            if self.neutralization == "split_penalty":
+                raise ValueError(
+                    "tree_growth='symmetric' is not supported with neutralization='split_penalty'"
+                )
 
         # Cross-field validation: lr_warmup_frac is only meaningful with
         # lr_schedule="warmup_cosine". Reject any non-default value with a
@@ -2785,6 +2808,11 @@ class _GBMEstimatorCore(
                     raise ValueError(
                         "benchmark_split_penalty > 0 is not supported with quantized "
                         "gradients"
+                    )
+                if self.tree_growth == "symmetric":
+                    raise ValueError(
+                        "benchmark_split_penalty > 0 is not supported with "
+                        "tree_growth='symmetric'"
                     )
                 kwargs["benchmark_split_penalty"] = penalty
         return kwargs

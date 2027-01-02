@@ -273,7 +273,7 @@ pub(crate) fn encode_bins_from_encoded_values(
 /// the choice so all call sites in `build_tree_level_wise` /
 /// `build_tree_leaf_wise` stay consistent.
 /// The split-score noise `controls` ask for, if any.
-fn split_noise(controls: &IterationControls) -> Option<SplitNoise> {
+pub(crate) fn split_noise(controls: &IterationControls) -> Option<SplitNoise> {
     SplitNoise::new(controls.split_noise_strength, controls.split_noise_seed)
 }
 
@@ -2081,7 +2081,7 @@ pub(crate) fn validate_iteration_controls(controls: IterationControls) -> Engine
 /// positive gain. Re-scoring the chosen split on the float child sums keeps
 /// those nodes leaves, as the float trainer would: trees stay the size they
 /// would be without quantization. Always true when quantization is off.
-fn quantized_split_keeps_float_gain(
+pub(crate) fn quantized_split_keeps_float_gain(
     params: &TrainParams,
     options: &SplitSelectionOptions,
     controls: &IterationControls,
