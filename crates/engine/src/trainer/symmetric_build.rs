@@ -570,7 +570,7 @@ pub(crate) fn build_tree_symmetric<B: BackendOps>(
     split_options: SplitSelectionOptions,
     params: &TrainParams,
     controls: &IterationControls,
-    candidate_predictions: &mut [f32],
+    mut candidate_predictions: Option<&mut [f32]>,
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'_>>,
@@ -840,12 +840,14 @@ pub(crate) fn build_tree_symmetric<B: BackendOps>(
         let build_children = depth + 1 < params.tree_depth_limit();
         let mut next_nodes = Vec::new();
         for mut survivor in survivors {
-            apply_partition_leaf_updates(
-                candidate_predictions,
-                &survivor.partition,
-                survivor.left_leaf_value,
-                survivor.right_leaf_value,
-            )?;
+            if let Some(predictions) = candidate_predictions.as_deref_mut() {
+                apply_partition_leaf_updates(
+                    predictions,
+                    &survivor.partition,
+                    survivor.left_leaf_value,
+                    survivor.right_leaf_value,
+                )?;
+            }
             if build_children {
                 let left_local_node_id = left_child_node_id(survivor.local_node_id)?;
                 let right_local_node_id = right_child_node_id(survivor.local_node_id)?;
