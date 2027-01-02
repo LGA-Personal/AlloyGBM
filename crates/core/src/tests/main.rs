@@ -1382,16 +1382,19 @@ fn morph_metadata_round_trip_with_ema_state() {
                 mean: 0.012,
                 std: 0.85,
                 alpha: 0.05,
+                initialized: true,
             },
             GradientEmaStats {
                 mean: -0.003,
                 std: 1.12,
                 alpha: 0.05,
+                initialized: true,
             },
             GradientEmaStats {
                 mean: 0.007,
                 std: 0.93,
                 alpha: 0.05,
+                initialized: true,
             },
         ],
     };
@@ -1576,6 +1579,46 @@ fn gradient_ema_simd_matches_scalar_for_large_input() {
     assert!(new_path.mean.is_finite());
     assert!(new_path.std.is_finite());
     assert!(new_path.std >= 0.0);
+}
+
+#[test]
+fn gradient_ema_first_update_is_unbiased_and_subsequent_updates_blend() {
+    let mut stats = GradientEmaStats {
+        alpha: 0.25,
+        ..Default::default()
+    };
+    assert!(!stats.initialized);
+
+    // Invalid inputs must not flip `initialized`.
+    stats.update(&[]);
+    stats.update(&[f32::NAN, 1.0]);
+    assert!(!stats.initialized);
+
+    // First valid update seeds mean/std directly (no bias toward default 0.0 / 1.0).
+    let round0 = [10.0_f32, 14.0]; // mean = 12.0, std = 2.0
+    stats.update(&round0);
+    assert!(stats.initialized);
+    assert!((stats.mean - 12.0).abs() < 1e-6);
+    assert!((stats.std - 2.0).abs() < 1e-6);
+
+    // Subsequent valid update uses EMA blending.
+    let round1 = [0.0_f32, 8.0]; // mean = 4.0, std = 4.0
+    stats.update(&round1);
+    assert!((stats.mean - (0.75 * 12.0 + 0.25 * 4.0)).abs() < 1e-6);
+    assert!((stats.std - (0.75 * 2.0 + 0.25 * 4.0)).abs() < 1e-6);
+
+    // Legacy two-pass path matches.
+    let mut legacy = GradientEmaStats {
+        alpha: 0.25,
+        ..Default::default()
+    };
+    legacy.update_two_pass_legacy(&round0);
+    assert!(legacy.initialized);
+    assert!((legacy.mean - 12.0).abs() < 1e-6);
+    assert!((legacy.std - 2.0).abs() < 1e-6);
+    legacy.update_two_pass_legacy(&round1);
+    assert!((legacy.mean - stats.mean).abs() < 1e-6);
+    assert!((legacy.std - stats.std).abs() < 1e-6);
 }
 
 #[test]

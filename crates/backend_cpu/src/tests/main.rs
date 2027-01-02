@@ -3114,6 +3114,41 @@ fn morph_simd_preserves_balance_boundary_behavior() {
 }
 
 #[test]
+fn morph_simd_matches_scalar_on_unbalanced_splits() {
+    let ratios = [1_u32, 5, 9, 10, 11];
+    for &left_count in &ratios {
+        let right_count = 100 - left_count;
+        let feature = FeatureHistogram {
+            feature_index: 2,
+            bins: vec![
+                HistogramBin {
+                    grad_sum: 2.5,
+                    hess_sum: 1.0,
+                    grad_sq_sum: 3.0,
+                    count: left_count,
+                },
+                HistogramBin {
+                    grad_sum: -2.0,
+                    hess_sum: 2.0,
+                    grad_sq_sum: 2.0,
+                    count: right_count,
+                },
+                HistogramBin {
+                    grad_sum: -0.5,
+                    hess_sum: 0.5,
+                    grad_sq_sum: 0.25,
+                    count: 2,
+                },
+            ],
+        };
+        let morph = morph_test_context(60, true);
+        // Test both with missing bin present (index 2) and absent (index 3).
+        morph_simd_and_scalar_candidates(&feature, make_options(0.0, 0.1, 0.0, 0.0, 2), &morph);
+        morph_simd_and_scalar_candidates(&feature, make_options(0.0, 0.1, 0.0, 0.0, 3), &morph);
+    }
+}
+
+#[test]
 #[ignore = "release-mode MorphBoost profiling"]
 fn benchmark_morph_categorical_scan() {
     use std::hint::black_box;

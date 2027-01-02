@@ -205,9 +205,10 @@ pub(crate) fn best_split_morph_numeric_simd(
                         let left_is_smaller = left_count.cmp_lt(right_count);
                         let min_count = left_is_smaller.blend(left_count, right_count);
                         let ratio = min_count / parent_count_v;
-                        let penalized = ratio.cmp_lt(f32x8::splat(0.1));
-                        let adjustment =
-                            f32x8::splat(-0.5) * (one - (f32x8::splat(-10.0) * ratio).exp());
+                        let balance_threshold = f32x8::splat(0.1);
+                        let penalized = ratio.cmp_lt(balance_threshold);
+                        let adjustment = f32x8::splat(-0.5)
+                            * (one - (f32x8::splat(-10.0) * (balance_threshold - ratio)).exp());
                         gain += penalized.blend(adjustment, zero);
                     }
 
