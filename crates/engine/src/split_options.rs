@@ -120,6 +120,11 @@ pub struct FactorSplitContext<'a> {
     /// benchmark coefficients and the penalty is on the split's *added*
     /// exposure outside `[low, high]` instead of its whole exposure.
     pub benchmark: Option<BenchmarkSplitTerms<'a>>,
+    /// `true` only when the trainer itself checked at fit start that every
+    /// exposure is finite and every row index is in bounds; backends then
+    /// skip those per-node O(n*k) scans (constant-time checks still run).
+    /// Leave `false` for any context built elsewhere.
+    pub validated: bool,
 }
 
 /// Per-column exposure interval a split may add without penalty, in units
