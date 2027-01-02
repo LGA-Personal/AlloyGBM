@@ -25,7 +25,8 @@ fn tree_round(node_id: u32) -> u32 {
 }
 
 /// Verifies the core oblivious-tree invariant: within every tree and depth,
-/// every emitted stump shares the exact same split decision.
+/// every emitted stump shares its feature and threshold or partition.
+/// Unseen numeric missing values can use a node-specific default direction.
 fn assert_symmetric_levels(stumps: &[TrainedStump]) {
     assert!(!stumps.is_empty(), "expected at least one stump");
     let mut by_level: BTreeMap<(u32, usize), &TrainedStump> = BTreeMap::new();
@@ -45,11 +46,13 @@ fn assert_symmetric_levels(stumps: &[TrainedStump]) {
                 "threshold mismatch at tree {} depth {}",
                 key.0, key.1
             );
-            assert_eq!(
-                stump.split.default_left, first.split.default_left,
-                "default_left mismatch at tree {} depth {}",
-                key.0, key.1
-            );
+            if stump.split.is_categorical {
+                assert_eq!(
+                    stump.split.default_left, first.split.default_left,
+                    "categorical default direction mismatch at tree {} depth {}",
+                    key.0, key.1
+                );
+            }
             assert_eq!(
                 stump.split.is_categorical, first.split.is_categorical,
                 "categorical flag mismatch at tree {} depth {}",
