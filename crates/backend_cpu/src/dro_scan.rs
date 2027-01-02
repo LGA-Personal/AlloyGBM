@@ -37,6 +37,7 @@ fn dro_effective_gradient_f64x4(
     })
 }
 
+#[cfg(test)]
 #[inline]
 fn reduce_dro_gain_lanes(
     missing_left_gains: [f32; 4],
@@ -154,157 +155,203 @@ pub(crate) fn best_split_dro_numeric_simd(
                 cumulative_count[index] = count;
             }
 
+            let has_missing = missing_count != 0
+                || missing_grad != 0.0
+                || missing_hess != 0.0
+                || missing_grad_sq != 0.0;
             let mut best_gain = 0.0_f32;
             let mut best_threshold = usize::MAX;
             let mut best_default_left = false;
+            let mut batch_thresholds = [0usize; 4];
+            let mut batch_len = 0usize;
+            let mut batch_left_valid = 0u8;
+            let mut batch_right_valid = 0u8;
 
-            let mut block_start = 0usize;
-            while block_start < scan_limit {
-                let block_end = (block_start + 8).min(scan_limit);
-                let group_count = (block_end - block_start).div_ceil(4);
-                let mut left_grad_blocks = [[0.0_f32; 4]; 2];
-                let mut left_hess_blocks = [[0.0_f32; 4]; 2];
-                let mut left_grad_sq_blocks = [[0.0_f32; 4]; 2];
-                let mut left_count_blocks = [[0_u32; 4]; 2];
-                for group in 0..group_count {
-                    let chunk_start = block_start + group * 4;
-                    let chunk_len = (block_end - chunk_start).min(4);
-                    for lane in 0..chunk_len {
-                        let index = chunk_start + lane;
-                        left_grad_blocks[group][lane] = cumulative_grad[index];
-                        left_hess_blocks[group][lane] = cumulative_hess[index];
-                        left_grad_sq_blocks[group][lane] = cumulative_grad_sq[index];
-                        left_count_blocks[group][lane] = cumulative_count[index];
-                    }
+            let mut flush_batch = |thresholds: &[usize; 4],
+                                   len: usize,
+                                   left_mask: u8,
+                                   right_mask: u8| {
+                let mut left_grad_values = [0.0_f32; 4];
+                let mut left_hess_values = [0.0_f32; 4];
+                let mut left_grad_sq_values = [0.0_f32; 4];
+                let mut left_count_values = [0_u32; 4];
+                for lane in 0..len {
+                    let index = thresholds[lane];
+                    left_grad_values[lane] = cumulative_grad[index];
+                    left_hess_values[lane] = cumulative_hess[index];
+                    left_grad_sq_values[lane] = cumulative_grad_sq[index];
+                    left_count_values[lane] = cumulative_count[index];
                 }
+                let right_grad_values =
+                    std::array::from_fn(|lane| non_missing_grad - left_grad_values[lane]);
+                let right_hess_values =
+                    std::array::from_fn(|lane| non_missing_hess - left_hess_values[lane]);
+                let right_grad_sq_values =
+                    std::array::from_fn(|lane| non_missing_grad_sq - left_grad_sq_values[lane]);
+                let right_count_values = std::array::from_fn(|lane| {
+                    non_missing_count.saturating_sub(left_count_values[lane])
+                });
 
-                for group in 0..group_count {
-                    let chunk_start = block_start + group * 4;
-                    let chunk_len = (block_end - chunk_start).min(4);
-                    let left_grad_values = left_grad_blocks[group];
-                    let left_hess_values = left_hess_blocks[group];
-                    let left_grad_sq_values = left_grad_sq_blocks[group];
-                    let left_count_values = left_count_blocks[group];
-                    let right_grad_values =
-                        std::array::from_fn(|lane| non_missing_grad - left_grad_values[lane]);
-                    let right_hess_values =
-                        std::array::from_fn(|lane| non_missing_hess - left_hess_values[lane]);
-                    let right_grad_sq_values =
-                        std::array::from_fn(|lane| non_missing_grad_sq - left_grad_sq_values[lane]);
-                    let right_count_values = std::array::from_fn(|lane| {
-                        non_missing_count.saturating_sub(left_count_values[lane])
-                    });
-
-                    let evaluate_direction = |default_left: bool| {
-                        let (
-                            effective_left_grad_values,
-                            effective_left_hess_values,
-                            effective_left_grad_sq_values,
-                            effective_left_count_values,
-                            effective_right_grad_values,
-                            effective_right_hess_values,
-                            effective_right_grad_sq_values,
-                            effective_right_count_values,
-                        ) = if default_left {
-                            (
-                                std::array::from_fn(|lane| left_grad_values[lane] + missing_grad),
-                                std::array::from_fn(|lane| left_hess_values[lane] + missing_hess),
-                                std::array::from_fn(|lane| {
-                                    left_grad_sq_values[lane] + missing_grad_sq
-                                }),
-                                std::array::from_fn(|lane| left_count_values[lane] + missing_count),
-                                right_grad_values,
-                                right_hess_values,
-                                right_grad_sq_values,
-                                right_count_values,
-                            )
-                        } else {
-                            (
-                                left_grad_values,
-                                left_hess_values,
-                                left_grad_sq_values,
-                                left_count_values,
-                                std::array::from_fn(|lane| right_grad_values[lane] + missing_grad),
-                                std::array::from_fn(|lane| right_hess_values[lane] + missing_hess),
-                                std::array::from_fn(|lane| {
-                                    right_grad_sq_values[lane] + missing_grad_sq
-                                }),
-                                std::array::from_fn(|lane| {
-                                    right_count_values[lane] + missing_count
-                                }),
-                            )
-                        };
-
-                        let effective_left = dro_effective_gradient_f64x4(
-                            effective_left_grad_values,
-                            effective_left_grad_sq_values,
-                            effective_left_count_values,
-                            radius_v,
-                            l1_threshold,
-                        );
-                        let effective_right = dro_effective_gradient_f64x4(
-                            effective_right_grad_values,
-                            effective_right_grad_sq_values,
-                            effective_right_count_values,
-                            radius_v,
-                            l1_threshold,
-                        );
-                        let effective_left_v = f32x4::from(effective_left);
-                        let effective_right_v = f32x4::from(effective_right);
-                        let left_hess_v = f32x4::from(effective_left_hess_values);
-                        let right_hess_v = f32x4::from(effective_right_hess_values);
-
-                        let left_denom = left_hess_v + lambda_v + epsilon_v;
-                        let right_denom = right_hess_v + lambda_v + epsilon_v;
-                        let left_gain_term =
-                            (half_v * effective_left_v * effective_left_v / left_denom) * two_v;
-                        let right_gain_term =
-                            (half_v * effective_right_v * effective_right_v / right_denom) * two_v;
-                        let gain_v = left_gain_term + right_gain_term - parent_gain_term_v;
-
-                        let valid_mask =
-                            left_hess_v.cmp_gt(min_hessian_v) & right_hess_v.cmp_gt(min_hessian_v);
-                        let valid_mask = if options.min_leaf_magnitude > 0.0 {
-                            let leaf_magnitude_ok = (effective_left_v.abs() / left_denom)
-                                .cmp_ge(min_leaf_magnitude_v)
-                                | (effective_right_v.abs() / right_denom)
-                                    .cmp_ge(min_leaf_magnitude_v);
-                            valid_mask & leaf_magnitude_ok
-                        } else {
-                            valid_mask
-                        };
-                        let mut gains = valid_mask.blend(gain_v, negative_infinity_v).to_array();
-                        for gain in gains.iter_mut().skip(chunk_len) {
-                            *gain = f32::NEG_INFINITY;
-                        }
-                        for (lane, gain) in gains.iter_mut().take(chunk_len).enumerate() {
-                            let threshold_bin = chunk_start + lane;
-                            if (effective_left_count_values[lane] as usize)
-                                < options.min_rows_per_leaf
-                                || (effective_right_count_values[lane] as usize)
-                                    < options.min_rows_per_leaf
-                                || (threshold_bin + 1 >= edge_limit
-                                    && non_missing_count == cumulative_count[threshold_bin])
-                            {
-                                *gain = f32::NEG_INFINITY;
-                            }
-                        }
-                        gains
+                let evaluate_direction = |default_left: bool| {
+                    let (
+                        effective_left_grad_values,
+                        effective_left_hess_values,
+                        effective_left_grad_sq_values,
+                        effective_left_count_values,
+                        effective_right_grad_values,
+                        effective_right_hess_values,
+                        effective_right_grad_sq_values,
+                        effective_right_count_values,
+                    ) = if default_left {
+                        (
+                            std::array::from_fn(|lane| left_grad_values[lane] + missing_grad),
+                            std::array::from_fn(|lane| left_hess_values[lane] + missing_hess),
+                            std::array::from_fn(|lane| left_grad_sq_values[lane] + missing_grad_sq),
+                            std::array::from_fn(|lane| left_count_values[lane] + missing_count),
+                            right_grad_values,
+                            right_hess_values,
+                            right_grad_sq_values,
+                            right_count_values,
+                        )
+                    } else {
+                        (
+                            left_grad_values,
+                            left_hess_values,
+                            left_grad_sq_values,
+                            left_count_values,
+                            std::array::from_fn(|lane| right_grad_values[lane] + missing_grad),
+                            std::array::from_fn(|lane| right_hess_values[lane] + missing_hess),
+                            std::array::from_fn(|lane| {
+                                right_grad_sq_values[lane] + missing_grad_sq
+                            }),
+                            std::array::from_fn(|lane| right_count_values[lane] + missing_count),
+                        )
                     };
 
-                    let missing_left_gains = evaluate_direction(true);
-                    let missing_right_gains = evaluate_direction(false);
-                    reduce_dro_gain_lanes(
-                        missing_left_gains,
-                        missing_right_gains,
-                        chunk_start,
-                        chunk_len,
-                        &mut best_gain,
-                        &mut best_threshold,
-                        &mut best_default_left,
+                    let effective_left = dro_effective_gradient_f64x4(
+                        effective_left_grad_values,
+                        effective_left_grad_sq_values,
+                        effective_left_count_values,
+                        radius_v,
+                        l1_threshold,
                     );
+                    let effective_right = dro_effective_gradient_f64x4(
+                        effective_right_grad_values,
+                        effective_right_grad_sq_values,
+                        effective_right_count_values,
+                        radius_v,
+                        l1_threshold,
+                    );
+                    let effective_left_v = f32x4::from(effective_left);
+                    let effective_right_v = f32x4::from(effective_right);
+                    let left_hess_v = f32x4::from(effective_left_hess_values);
+                    let right_hess_v = f32x4::from(effective_right_hess_values);
+
+                    let left_denom = left_hess_v + lambda_v + epsilon_v;
+                    let right_denom = right_hess_v + lambda_v + epsilon_v;
+                    let left_gain_term =
+                        (half_v * effective_left_v * effective_left_v / left_denom) * two_v;
+                    let right_gain_term =
+                        (half_v * effective_right_v * effective_right_v / right_denom) * two_v;
+                    let gain_v = left_gain_term + right_gain_term - parent_gain_term_v;
+
+                    let valid_mask =
+                        left_hess_v.cmp_gt(min_hessian_v) & right_hess_v.cmp_gt(min_hessian_v);
+                    let valid_mask = if options.min_leaf_magnitude > 0.0 {
+                        let leaf_magnitude_ok = (effective_left_v.abs() / left_denom)
+                            .cmp_ge(min_leaf_magnitude_v)
+                            | (effective_right_v.abs() / right_denom).cmp_ge(min_leaf_magnitude_v);
+                        valid_mask & leaf_magnitude_ok
+                    } else {
+                        valid_mask
+                    };
+                    valid_mask.blend(gain_v, negative_infinity_v).to_array()
+                };
+
+                let missing_left_gains = if left_mask != 0 {
+                    evaluate_direction(true)
+                } else {
+                    [f32::NEG_INFINITY; 4]
+                };
+                let missing_right_gains = if right_mask != 0 {
+                    evaluate_direction(false)
+                } else {
+                    [f32::NEG_INFINITY; 4]
+                };
+                for lane in 0..len {
+                    let threshold_bin = thresholds[lane];
+                    let bit = 1u8 << lane;
+                    for (default_left, enabled, gain) in [
+                        (true, (left_mask & bit) != 0, missing_left_gains[lane]),
+                        (false, (right_mask & bit) != 0, missing_right_gains[lane]),
+                    ] {
+                        if enabled && gain.is_finite() && gain_materially_exceeds(gain, best_gain) {
+                            best_gain = gain;
+                            best_threshold = threshold_bin;
+                            best_default_left = default_left;
+                        }
+                    }
                 }
-                block_start = block_end;
+            };
+
+            for index in 0..scan_limit {
+                if index > 0
+                    && counts[index] == 0
+                    && grad_sums[index] == 0.0
+                    && hess_sums[index] == 0.0
+                    && grad_sq_sums[index] == 0.0
+                {
+                    continue;
+                }
+                let left_count = cumulative_count[index];
+                if index + 1 >= edge_limit && non_missing_count == left_count {
+                    continue;
+                }
+                let left_hess = cumulative_hess[index];
+                let right_hess = non_missing_hess - left_hess;
+                let right_count = non_missing_count.saturating_sub(left_count);
+                let left_ok = (left_count as usize).saturating_add(missing_count as usize)
+                    >= options.min_rows_per_leaf
+                    && (right_count as usize) >= options.min_rows_per_leaf
+                    && (left_hess + missing_hess) > options.min_child_hessian
+                    && right_hess > options.min_child_hessian;
+                let right_ok = has_missing
+                    && (left_count as usize) >= options.min_rows_per_leaf
+                    && (right_count as usize).saturating_add(missing_count as usize)
+                        >= options.min_rows_per_leaf
+                    && left_hess > options.min_child_hessian
+                    && (right_hess + missing_hess) > options.min_child_hessian;
+                if !left_ok && !right_ok {
+                    continue;
+                }
+                let bit = 1u8 << batch_len;
+                batch_thresholds[batch_len] = index;
+                if left_ok {
+                    batch_left_valid |= bit;
+                }
+                if right_ok {
+                    batch_right_valid |= bit;
+                }
+                batch_len += 1;
+                if batch_len == 4 {
+                    flush_batch(
+                        &batch_thresholds,
+                        batch_len,
+                        batch_left_valid,
+                        batch_right_valid,
+                    );
+                    batch_len = 0;
+                    batch_left_valid = 0;
+                    batch_right_valid = 0;
+                }
+            }
+            if batch_len > 0 {
+                flush_batch(
+                    &batch_thresholds,
+                    batch_len,
+                    batch_left_valid,
+                    batch_right_valid,
+                );
             }
 
             if best_threshold == usize::MAX {

@@ -18,7 +18,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::benchmark::BenchmarkSplitRound;
-use crate::colsample::{ColsampleBynode, filter_histograms_for_node};
+use crate::colsample::{ColsampleBynode, allowed_features_for_node};
 use crate::error::{EngineError, EngineResult};
 use crate::morph_state::MorphTreeContext;
 use crate::round::apply_partition_leaf_updates;
@@ -154,6 +154,7 @@ struct LevelProposalContext<'a, B> {
     constraint_index: Option<&'a InteractionConstraintIndex>,
     colsample_bynode: Option<ColsampleBynode>,
     histogram_execution: HistogramExecution,
+    stumps_so_far: usize,
 }
 
 /// Type alias for a split linear leaf pair (delta, delta, absolute, absolute).
@@ -287,27 +288,30 @@ pub(crate) fn find_best_split_dispatch<B: BackendOps>(
     morph: Option<&MorphTreeContext<'_>>,
     factor_context: Option<&crate::split_options::FactorSplitContext<'_>>,
     noise: Option<SplitNoise>,
+    allowed_features: Option<&[bool]>,
 ) -> EngineResult<Option<SplitCandidate>> {
     if let Some(m) = morph {
         let ctx = m
             .state
             .morph_context(m.iteration, m.total_iterations, m.class_idx);
-        backend.best_split_morph_with_factor_context(
+        backend.best_split_morph_with_factor_context_and_mask(
             histograms,
             options,
             feature_weights,
             categorical_features,
             &ctx,
             factor_context,
+            allowed_features,
         )
     } else {
-        backend.best_split_with_noise(
+        backend.best_split_with_noise_and_mask(
             histograms,
             options,
             feature_weights,
             categorical_features,
             factor_context,
             noise,
+            allowed_features,
         )
     }
 }
@@ -353,6 +357,7 @@ fn select_node_split<B: BackendOps>(
     parent_linear_leaf: Option<&LinearLeaf>,
     max_abs_leaf_value: f32,
     noise: Option<SplitNoise>,
+    allowed_features: Option<&[bool]>,
 ) -> EngineResult<Option<SelectedNodeSplit>> {
     let mut selected = select_node_split_unrouted(
         backend,
@@ -375,6 +380,7 @@ fn select_node_split<B: BackendOps>(
         parent_linear_leaf,
         max_abs_leaf_value,
         noise,
+        allowed_features,
     )?;
     if let Some(selected) = selected.as_mut() {
         route_missing_unseen_in_node(&mut selected.split, histograms, options.missing_bin_index);
@@ -441,6 +447,7 @@ fn select_node_split_unrouted<B: BackendOps>(
     parent_linear_leaf: Option<&LinearLeaf>,
     max_abs_leaf_value: f32,
     noise: Option<SplitNoise>,
+    allowed_features: Option<&[bool]>,
 ) -> EngineResult<Option<SelectedNodeSplit>> {
     if let Some(era) = era_context {
         let ctx = EraSplitContext {
@@ -454,13 +461,14 @@ fn select_node_split_unrouted<B: BackendOps>(
             monotone_constraints: &params.monotone_constraints,
         };
         return backend
-            .best_split_era(
+            .best_split_era_with_mask(
                 histograms,
                 options,
                 feature_weights,
                 categorical_features,
                 &ctx,
                 noise,
+                allowed_features,
             )
             .map(|split| {
                 split.map(|split| SelectedNodeSplit {
@@ -484,6 +492,7 @@ fn select_node_split_unrouted<B: BackendOps>(
             morph,
             factor_context,
             noise,
+            allowed_features,
         )
         .map(|split| {
             split.map(|split| SelectedNodeSplit {
@@ -493,12 +502,13 @@ fn select_node_split_unrouted<B: BackendOps>(
         });
     }
 
-    let shortlist = backend.shortlist_standard_splits(
+    let shortlist = backend.shortlist_standard_splits_with_mask(
         histograms,
         options,
         feature_weights,
         categorical_features,
         params.pl_split_candidates,
+        allowed_features,
     )?;
     let standard = match shortlist.best_overall {
         Some(split) => split,
@@ -639,14 +649,14 @@ fn propose_level_node<B: BackendOps>(
         ));
     }
 
-    let filtered_histograms_storage = filter_histograms_for_node(
+    let allowed_features = allowed_features_for_node(
         &histograms,
+        context.binned_matrix.feature_count,
         context.constraint_index,
         node_active_groups,
         context.colsample_bynode,
         node_id as u64,
     );
-    let histograms_for_split = filtered_histograms_storage.as_ref().unwrap_or(&histograms);
     let Some(SelectedNodeSplit {
         mut split,
         prepared_linear_leaf_pair,
@@ -655,7 +665,7 @@ fn propose_level_node<B: BackendOps>(
         context.binned_matrix,
         context.gradients,
         &node,
-        histograms_for_split,
+        &histograms,
         &path_features,
         context.split_options,
         context.params,
@@ -671,6 +681,7 @@ fn propose_level_node<B: BackendOps>(
         parent_linear_leaf.as_ref(),
         context.controls.max_abs_leaf_value,
         split_noise(context.controls),
+        allowed_features.as_deref(),
     )?
     else {
         return Ok(LevelNodeOutcome::no_split(local_node_id));
@@ -922,7 +933,15 @@ fn propose_level_node<B: BackendOps>(
     split.left_stats = left_stats;
     split.right_stats = right_stats;
 
-    let (partition, children) = if context.depth + 1 < context.params.tree_depth_limit() {
+    let min_split_rows = context.controls.min_rows_per_leaf.saturating_mul(2);
+    let can_split_next_level = context.depth + 1 < context.params.tree_depth_limit()
+        && context
+            .controls
+            .max_leaves
+            .is_none_or(|max_leaves| context.stumps_so_far + 3 <= max_leaves)
+        && (partition.left_row_indices.len() >= min_split_rows
+            || partition.right_row_indices.len() >= min_split_rows);
+    let (partition, children) = if can_split_next_level {
         let left_local_node_id = left_child_node_id(local_node_id)?;
         let right_local_node_id = right_child_node_id(local_node_id)?;
         let left_node_id = encode_tree_node_id(context.round_index, left_local_node_id)?;
@@ -1135,6 +1154,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
             constraint_index: constraint_index.as_ref(),
             colsample_bynode,
             histogram_execution,
+            stumps_so_far: candidate_round_stumps.len(),
         };
         let work_items = active_nodes
             .into_iter()
@@ -1379,20 +1399,20 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         benchmark_split,
         0,
     );
-    let root_filtered_storage = filter_histograms_for_node(
+    let root_allowed_features = allowed_features_for_node(
         &root_histograms,
+        binned_matrix.feature_count,
         constraint_index.as_ref(),
         node_active_groups.get(&0).copied(),
         colsample_bynode,
         root_node_id as u64,
     );
-    let root_histograms_for_split = root_filtered_storage.as_ref().unwrap_or(&root_histograms);
     let root_selection = select_node_split(
         backend,
         binned_matrix,
         gradients,
         &root_node,
-        root_histograms_for_split,
+        &root_histograms,
         &[],
         split_options,
         params,
@@ -1408,6 +1428,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         None,
         controls.max_abs_leaf_value,
         split_noise(controls),
+        root_allowed_features.as_deref(),
     )?;
 
     let Some(SelectedNodeSplit {
@@ -1738,9 +1759,14 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         });
         leaves_used += 1;
 
-        // Enqueue children if within depth budget.
+        // Enqueue children if within depth, leaf, and min-row budgets.
         let child_depth = depth + 1;
-        if child_depth < max_depth {
+        let min_split_rows = controls.min_rows_per_leaf.saturating_mul(2);
+        if child_depth < max_depth
+            && leaves_used < max_leaves
+            && (partition.left_row_indices.len() >= min_split_rows
+                || partition.right_row_indices.len() >= min_split_rows)
+        {
             let left_local = left_child_node_id(local_node_id)?;
             let right_local = right_child_node_id(local_node_id)?;
             let left_node_id = encode_tree_node_id(round_index, left_local)?;
@@ -1850,41 +1876,42 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 benchmark_split,
                 smaller_local,
             );
-            let smaller_filtered_storage = filter_histograms_for_node(
+            let smaller_allowed_features = allowed_features_for_node(
                 &smaller_histograms,
+                binned_matrix.feature_count,
                 constraint_index.as_ref(),
                 child_active_groups,
                 colsample_bynode,
                 smaller_node_id as u64,
             );
-            let smaller_histograms_for_split = smaller_filtered_storage
-                .as_ref()
-                .unwrap_or(&smaller_histograms);
-            if let Some(SelectedNodeSplit {
-                split: child_split,
-                prepared_linear_leaf_pair: child_prepared_linear_leaf_pair,
-            }) = select_node_split(
-                backend,
-                binned_matrix,
-                gradients,
-                &smaller_node,
-                smaller_histograms_for_split,
-                &child_path_features,
-                split_options,
-                params,
-                feature_weights,
-                categorical_features,
-                morph.as_ref(),
-                era,
-                controls.min_split_gain,
-                smaller_factor_context.as_ref(),
-                raw_feature_values,
-                &feature_scaler,
-                smaller_parent_val,
-                smaller_parent_ll.as_ref(),
-                controls.max_abs_leaf_value,
-                split_noise(controls),
-            )? && child_split.gain.is_finite()
+            if smaller_node.row_indices.len() >= min_split_rows
+                && let Some(SelectedNodeSplit {
+                    split: child_split,
+                    prepared_linear_leaf_pair: child_prepared_linear_leaf_pair,
+                }) = select_node_split(
+                    backend,
+                    binned_matrix,
+                    gradients,
+                    &smaller_node,
+                    &smaller_histograms,
+                    &child_path_features,
+                    split_options,
+                    params,
+                    feature_weights,
+                    categorical_features,
+                    morph.as_ref(),
+                    era,
+                    controls.min_split_gain,
+                    smaller_factor_context.as_ref(),
+                    raw_feature_values,
+                    &feature_scaler,
+                    smaller_parent_val,
+                    smaller_parent_ll.as_ref(),
+                    controls.max_abs_leaf_value,
+                    split_noise(controls),
+                    smaller_allowed_features.as_deref(),
+                )?
+                && child_split.gain.is_finite()
                 && child_split.gain > controls.min_split_gain
             {
                 queue.push(PendingSplit {
@@ -1910,41 +1937,42 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 benchmark_split,
                 larger_local,
             );
-            let larger_filtered_storage = filter_histograms_for_node(
+            let larger_allowed_features = allowed_features_for_node(
                 &larger_histograms,
+                binned_matrix.feature_count,
                 constraint_index.as_ref(),
                 child_active_groups,
                 colsample_bynode,
                 larger_node_id as u64,
             );
-            let larger_histograms_for_split = larger_filtered_storage
-                .as_ref()
-                .unwrap_or(&larger_histograms);
-            if let Some(SelectedNodeSplit {
-                split: child_split,
-                prepared_linear_leaf_pair: child_prepared_linear_leaf_pair,
-            }) = select_node_split(
-                backend,
-                binned_matrix,
-                gradients,
-                &larger_node,
-                larger_histograms_for_split,
-                &child_path_features,
-                split_options,
-                params,
-                feature_weights,
-                categorical_features,
-                morph.as_ref(),
-                era,
-                controls.min_split_gain,
-                larger_factor_context.as_ref(),
-                raw_feature_values,
-                &feature_scaler,
-                larger_parent_val,
-                larger_parent_ll.as_ref(),
-                controls.max_abs_leaf_value,
-                split_noise(controls),
-            )? && child_split.gain.is_finite()
+            if larger_node.row_indices.len() >= min_split_rows
+                && let Some(SelectedNodeSplit {
+                    split: child_split,
+                    prepared_linear_leaf_pair: child_prepared_linear_leaf_pair,
+                }) = select_node_split(
+                    backend,
+                    binned_matrix,
+                    gradients,
+                    &larger_node,
+                    &larger_histograms,
+                    &child_path_features,
+                    split_options,
+                    params,
+                    feature_weights,
+                    categorical_features,
+                    morph.as_ref(),
+                    era,
+                    controls.min_split_gain,
+                    larger_factor_context.as_ref(),
+                    raw_feature_values,
+                    &feature_scaler,
+                    larger_parent_val,
+                    larger_parent_ll.as_ref(),
+                    controls.max_abs_leaf_value,
+                    split_noise(controls),
+                    larger_allowed_features.as_deref(),
+                )?
+                && child_split.gain.is_finite()
                 && child_split.gain > controls.min_split_gain
             {
                 queue.push(PendingSplit {
@@ -2283,6 +2311,7 @@ mod linear_leaf_path_tests {
             0.0,
             None,
             f32::INFINITY,
+            None,
             None,
         )
         .expect("selector succeeds")

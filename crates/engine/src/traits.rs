@@ -102,6 +102,35 @@ pub trait BackendOps: Sync {
             numeric_candidates: Vec::new(),
         })
     }
+    fn shortlist_standard_splits_with_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        max_numeric_features: usize,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<SplitShortlist> {
+        if let Some(mask) = allowed_features {
+            let filtered = crate::trainer::filter_histogram_bundle_by_features(histograms, |f| {
+                mask.get(f as usize).copied().unwrap_or(false)
+            });
+            return self.shortlist_standard_splits(
+                &filtered,
+                options,
+                feature_weights,
+                categorical_features,
+                max_numeric_features,
+            );
+        }
+        self.shortlist_standard_splits(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            max_numeric_features,
+        )
+    }
     fn best_split_with_factor_context(
         &self,
         histograms: &HistogramBundle,
@@ -135,6 +164,39 @@ pub trait BackendOps: Sync {
             feature_weights,
             categorical_features,
             factor_context,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn best_split_with_noise_and_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        factor_context: Option<&FactorSplitContext<'_>>,
+        noise: Option<SplitNoise>,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        if let Some(mask) = allowed_features {
+            let filtered = crate::trainer::filter_histogram_bundle_by_features(histograms, |f| {
+                mask.get(f as usize).copied().unwrap_or(false)
+            });
+            return self.best_split_with_noise(
+                &filtered,
+                options,
+                feature_weights,
+                categorical_features,
+                factor_context,
+                noise,
+            );
+        }
+        self.best_split_with_noise(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            factor_context,
+            noise,
         )
     }
     /// Morph-mode split selection. Default implementation delegates to
@@ -172,6 +234,39 @@ pub trait BackendOps: Sync {
             morph,
         )
     }
+    #[allow(clippy::too_many_arguments)]
+    fn best_split_morph_with_factor_context_and_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        morph: &MorphContext,
+        factor_context: Option<&FactorSplitContext<'_>>,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        if let Some(mask) = allowed_features {
+            let filtered = crate::trainer::filter_histogram_bundle_by_features(histograms, |f| {
+                mask.get(f as usize).copied().unwrap_or(false)
+            });
+            return self.best_split_morph_with_factor_context(
+                &filtered,
+                options,
+                feature_weights,
+                categorical_features,
+                morph,
+                factor_context,
+            );
+        }
+        self.best_split_morph_with_factor_context(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            morph,
+            factor_context,
+        )
+    }
     /// Era-aware split selection (DeLise, arXiv:2309.14496).
     #[allow(clippy::too_many_arguments)]
     fn best_split_era(
@@ -186,6 +281,39 @@ pub trait BackendOps: Sync {
         Err(EngineError::NotImplemented(
             "best_split_era not implemented for this backend".to_string(),
         ))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn best_split_era_with_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        era_context: &EraSplitContext<'_>,
+        noise: Option<SplitNoise>,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<Option<SplitCandidate>> {
+        if let Some(mask) = allowed_features {
+            let filtered = crate::trainer::filter_histogram_bundle_by_features(histograms, |f| {
+                mask.get(f as usize).copied().unwrap_or(false)
+            });
+            return self.best_split_era(
+                &filtered,
+                options,
+                feature_weights,
+                categorical_features,
+                era_context,
+                noise,
+            );
+        }
+        self.best_split_era(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            era_context,
+            noise,
+        )
     }
     fn apply_split(
         &self,

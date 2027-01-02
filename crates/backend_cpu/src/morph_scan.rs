@@ -117,18 +117,24 @@ pub(crate) fn best_split_morph_numeric_simd(
             let info_coeff_v = f32x8::splat(morph.precomputed.info_score_coeff);
             let parent_count_v = f32x8::splat(total_count.max(1) as f32);
 
+            let has_missing = missing_count != 0 || missing_grad != 0.0 || missing_hess != 0.0;
             let mut best_gain = 0.0_f32;
             let mut best_threshold = usize::MAX;
             let mut best_default_left = false;
-            let mut chunk_start = 0usize;
-            while chunk_start < scan_limit {
-                let chunk_end = (chunk_start + 8).min(scan_limit);
-                let chunk_len = chunk_end - chunk_start;
+            let mut batch_thresholds = [0usize; 8];
+            let mut batch_len = 0usize;
+            let mut batch_left_valid = 0u8;
+            let mut batch_right_valid = 0u8;
+
+            let mut flush_batch = |thresholds: &[usize; 8],
+                                   len: usize,
+                                   left_mask: u8,
+                                   right_mask: u8| {
                 let mut left_grad_values = [0.0_f32; 8];
                 let mut left_hess_values = [0.0_f32; 8];
                 let mut left_count_values = [0.0_f32; 8];
-                for lane in 0..chunk_len {
-                    let index = chunk_start + lane;
+                for lane in 0..len {
+                    let index = thresholds[lane];
                     left_grad_values[lane] = cumulative_grad[index];
                     left_hess_values[lane] = cumulative_hess[index];
                     left_count_values[lane] = cumulative_count[index] as f32;
@@ -226,27 +232,89 @@ pub(crate) fn best_split_morph_numeric_simd(
                     valid.blend(gain, negative_infinity).to_array()
                 };
 
-                let missing_left_gains = evaluate_direction(true);
-                let missing_right_gains = evaluate_direction(false);
-                for lane in 0..chunk_len {
-                    let threshold = chunk_start + lane;
-                    if threshold + 1 >= edge_limit
-                        && non_missing_count == cumulative_count[threshold]
-                    {
-                        continue;
-                    }
-                    for (default_left, gain) in [
-                        (true, missing_left_gains[lane]),
-                        (false, missing_right_gains[lane]),
+                let missing_left_gains = if left_mask != 0 {
+                    evaluate_direction(true)
+                } else {
+                    [f32::NEG_INFINITY; 8]
+                };
+                let missing_right_gains = if right_mask != 0 {
+                    evaluate_direction(false)
+                } else {
+                    [f32::NEG_INFINITY; 8]
+                };
+                for lane in 0..len {
+                    let threshold = thresholds[lane];
+                    let bit = 1u8 << lane;
+                    for (default_left, enabled, gain) in [
+                        (true, (left_mask & bit) != 0, missing_left_gains[lane]),
+                        (false, (right_mask & bit) != 0, missing_right_gains[lane]),
                     ] {
-                        if gain.is_finite() && gain_materially_exceeds(gain, best_gain) {
+                        if enabled && gain.is_finite() && gain_materially_exceeds(gain, best_gain) {
                             best_gain = gain;
                             best_threshold = threshold;
                             best_default_left = default_left;
                         }
                     }
                 }
-                chunk_start = chunk_end;
+            };
+
+            for index in 0..scan_limit {
+                if index > 0
+                    && counts[index] == 0
+                    && grad_sums[index] == 0.0
+                    && hess_sums[index] == 0.0
+                {
+                    continue;
+                }
+                let left_count = cumulative_count[index];
+                if index + 1 >= edge_limit && non_missing_count == left_count {
+                    continue;
+                }
+                let left_hess = cumulative_hess[index];
+                let right_hess = non_missing_hess - left_hess;
+                let right_count = non_missing_count.saturating_sub(left_count);
+                let left_ok = (left_count as usize).saturating_add(missing_count as usize)
+                    >= options.min_rows_per_leaf
+                    && (right_count as usize) >= options.min_rows_per_leaf
+                    && (left_hess + missing_hess) > options.min_child_hessian
+                    && right_hess > options.min_child_hessian;
+                let right_ok = has_missing
+                    && (left_count as usize) >= options.min_rows_per_leaf
+                    && (right_count as usize).saturating_add(missing_count as usize)
+                        >= options.min_rows_per_leaf
+                    && left_hess > options.min_child_hessian
+                    && (right_hess + missing_hess) > options.min_child_hessian;
+                if !left_ok && !right_ok {
+                    continue;
+                }
+                let bit = 1u8 << batch_len;
+                batch_thresholds[batch_len] = index;
+                if left_ok {
+                    batch_left_valid |= bit;
+                }
+                if right_ok {
+                    batch_right_valid |= bit;
+                }
+                batch_len += 1;
+                if batch_len == 8 {
+                    flush_batch(
+                        &batch_thresholds,
+                        batch_len,
+                        batch_left_valid,
+                        batch_right_valid,
+                    );
+                    batch_len = 0;
+                    batch_left_valid = 0;
+                    batch_right_valid = 0;
+                }
+            }
+            if batch_len > 0 {
+                flush_batch(
+                    &batch_thresholds,
+                    batch_len,
+                    batch_left_valid,
+                    batch_right_valid,
+                );
             }
 
             if best_threshold == usize::MAX {

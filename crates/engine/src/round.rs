@@ -437,6 +437,65 @@ fn apply_weighted_round_to_predictions_internal(
     )?;
     let stump_by_local = build_stump_lookup(stumps, binned_matrix.feature_count)?;
     let missing_bin = binned_matrix.missing_bin();
+    let parallel =
+        predictions.len() >= REPLAY_PARALLEL_MIN_ROWS && rayon::current_num_threads() > 1;
+    if parallel {
+        let threads = rayon::current_num_threads();
+        let chunk_rows = predictions.len().div_ceil(threads * 4).max(1);
+        if let Some((buffer, acc_factor)) = accumulator.as_mut() {
+            if buffer.len() != predictions.len() {
+                return Err(EngineError::ContractViolation(format!(
+                    "prediction length {} does not match accumulator length {}",
+                    predictions.len(),
+                    buffer.len(),
+                )));
+            }
+            let acc_factor = *acc_factor;
+            predictions
+                .par_chunks_mut(chunk_rows)
+                .zip(buffer.par_chunks_mut(chunk_rows))
+                .enumerate()
+                .for_each(|(chunk_index, (pred_chunk, acc_chunk))| {
+                    let chunk_start = chunk_index * chunk_rows;
+                    for (local_idx, (prediction, acc)) in
+                        pred_chunk.iter_mut().zip(acc_chunk.iter_mut()).enumerate()
+                    {
+                        let row_index = chunk_start + local_idx;
+                        replay_round_row(
+                            row_index,
+                            binned_matrix,
+                            &stump_by_local,
+                            missing_bin,
+                            raw_features,
+                            |_, leaf_value| {
+                                *prediction += prediction_factor * leaf_value;
+                                *acc += acc_factor * leaf_value;
+                            },
+                        );
+                    }
+                });
+        } else {
+            predictions.par_chunks_mut(chunk_rows).enumerate().for_each(
+                |(chunk_index, pred_chunk)| {
+                    let chunk_start = chunk_index * chunk_rows;
+                    for (local_idx, prediction) in pred_chunk.iter_mut().enumerate() {
+                        let row_index = chunk_start + local_idx;
+                        replay_round_row(
+                            row_index,
+                            binned_matrix,
+                            &stump_by_local,
+                            missing_bin,
+                            raw_features,
+                            |_, leaf_value| {
+                                *prediction += prediction_factor * leaf_value;
+                            },
+                        );
+                    }
+                },
+            );
+        }
+        return Ok(());
+    }
     for (row_index, prediction) in predictions.iter_mut().enumerate() {
         replay_round_row(
             row_index,
@@ -466,6 +525,19 @@ pub(crate) fn apply_scaled_prediction_buffer(
             predictions.len(),
             contribution.len(),
         )));
+    }
+    if predictions.len() >= REPLAY_PARALLEL_MIN_ROWS && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads();
+        let chunk_rows = predictions.len().div_ceil(threads * 4).max(1);
+        predictions
+            .par_chunks_mut(chunk_rows)
+            .zip(contribution.par_chunks(chunk_rows))
+            .for_each(|(pred_chunk, contrib_chunk)| {
+                for (prediction, value) in pred_chunk.iter_mut().zip(contrib_chunk) {
+                    *prediction += factor * *value;
+                }
+            });
+        return Ok(());
     }
     for (prediction, value) in predictions.iter_mut().zip(contribution) {
         *prediction += factor * *value;
@@ -796,6 +868,67 @@ mod tests {
         )];
         let raw_features = vec![1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0];
         assert_restricted_rows_match_full_replay(binned, stumps, Some((&raw_features, 2)))
+    }
+
+    #[test]
+    fn parallel_full_replay_and_scaled_buffer_are_bit_identical() -> EngineResult<()> {
+        let n_rows = REPLAY_PARALLEL_MIN_ROWS + 317;
+        let data: Vec<u8> = (0..n_rows).map(|i| (i % 4) as u8).collect();
+        let binned = BinnedMatrix::new(n_rows, 1, 3, data).expect("valid binned matrix");
+        let stumps = vec![TrainedStump::new_unweighted(
+            scalar_split(1, true, false, None),
+            LeafValue::Scalar(1.25),
+            LeafValue::Scalar(-0.75),
+        )];
+        let initial: Vec<f32> = (0..n_rows).map(|i| (i as f32) * 0.001 - 2.0).collect();
+
+        let mut serial_preds = initial.clone();
+        let mut serial_acc = vec![0.1_f32; n_rows];
+        let mut par_preds = initial.clone();
+        let mut par_acc = vec![0.1_f32; n_rows];
+
+        // Serial reference
+        let stump_by_local = build_stump_lookup(&stumps, binned.feature_count)?;
+        let missing_bin = binned.missing_bin();
+        for (row_index, pred) in serial_preds.iter_mut().enumerate() {
+            replay_round_row(
+                row_index,
+                &binned,
+                &stump_by_local,
+                missing_bin,
+                None,
+                |_, leaf_value| {
+                    *pred += -0.3 * leaf_value;
+                    serial_acc[row_index] += 0.3 * leaf_value;
+                },
+            );
+        }
+
+        // Parallel path (when n_rows >= REPLAY_PARALLEL_MIN_ROWS)
+        apply_weighted_round_to_predictions_and_accumulator(
+            &mut par_preds,
+            &mut par_acc,
+            &binned,
+            &stumps,
+            None,
+            -0.3,
+            0.3,
+        )?;
+        for i in 0..n_rows {
+            assert_eq!(par_preds[i].to_bits(), serial_preds[i].to_bits());
+            assert_eq!(par_acc[i].to_bits(), serial_acc[i].to_bits());
+        }
+
+        let mut serial_scaled = initial.clone();
+        for (p, c) in serial_scaled.iter_mut().zip(&serial_acc) {
+            *p += 0.5 * *c;
+        }
+        let mut par_scaled = initial;
+        apply_scaled_prediction_buffer(&mut par_scaled, &par_acc, 0.5)?;
+        for i in 0..n_rows {
+            assert_eq!(par_scaled[i].to_bits(), serial_scaled[i].to_bits());
+        }
+        Ok(())
     }
 
     fn assert_wide_bin_missing_direction(

@@ -68,16 +68,6 @@ impl HistogramArena {
         arena
     }
 
-    /// Zero all accumulators without deallocating, allowing the arena to be reused.
-    fn reset(&mut self) {
-        self.grad_sums.fill(0.0);
-        self.hess_sums.fill(0.0);
-        if let Some(values) = &mut self.grad_sq_sums {
-            values.fill(0.0);
-        }
-        self.counts.fill(0);
-    }
-
     /// Resize the arena for a uniform tile (`bin_count` bins per feature)
     /// without unnecessary re-allocation.
     pub(crate) fn resize_for_tile(
@@ -125,12 +115,26 @@ impl HistogramArena {
         let flat_len = *self.offsets.last().unwrap_or(&0);
         self.bin_count = bin_count;
         if self.grad_sums.len() != flat_len {
+            self.grad_sums.clear();
             self.grad_sums.resize(flat_len, 0.0);
+            self.hess_sums.clear();
             self.hess_sums.resize(flat_len, 0.0);
+            self.counts.clear();
             self.counts.resize(flat_len, 0);
+        } else {
+            self.grad_sums.fill(0.0);
+            self.hess_sums.fill(0.0);
+            self.counts.fill(0);
         }
         match (&mut self.grad_sq_sums, include_grad_sq) {
-            (Some(values), true) => values.resize(flat_len, 0.0),
+            (Some(values), true) => {
+                if values.len() != flat_len {
+                    values.clear();
+                    values.resize(flat_len, 0.0);
+                } else {
+                    values.fill(0.0);
+                }
+            }
             (None, true) => self.grad_sq_sums = Some(vec![0.0; flat_len]),
             (Some(_), false) => self.grad_sq_sums = None,
             (None, false) => {}
@@ -138,7 +142,6 @@ impl HistogramArena {
         if self.scratch.len() < bin_count {
             self.scratch.resize(bin_count, BinAccumulator::default());
         }
-        self.reset();
     }
 
     /// Flat index of `bin` for tile feature `local_feature`.

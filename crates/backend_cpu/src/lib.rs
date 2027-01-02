@@ -2252,8 +2252,33 @@ impl CpuBackend {
         factor_context: Option<&FactorSplitContext<'_>>,
         noise: Option<SplitNoise>,
     ) -> Option<SplitCandidate> {
+        Self::best_split_with_options_internal_masked(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            factor_context,
+            noise,
+            None,
+        )
+    }
+
+    pub(crate) fn best_split_with_options_internal_masked(
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        factor_context: Option<&FactorSplitContext<'_>>,
+        noise: Option<SplitNoise>,
+        allowed_features: Option<&[bool]>,
+    ) -> Option<SplitCandidate> {
         let find_best = |fh: HistogramFeatureView<'_>| -> Option<SplitCandidate> {
             let fi = fh.feature_index() as usize;
+            if let Some(mask) = allowed_features
+                && !mask.get(fi).copied().unwrap_or(false)
+            {
+                return None;
+            }
             if let Some(cat_info) = categorical_features.iter().find(|c| c.feature_index == fi) {
                 Self::best_split_for_categorical_feature(
                     fh,

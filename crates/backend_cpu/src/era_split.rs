@@ -440,6 +440,7 @@ pub(crate) fn best_split_era_cpu(
     categorical_features: &[CategoricalFeatureInfo],
     era_context: &EraSplitContext<'_>,
     noise: Option<SplitNoise>,
+    allowed_features: Option<&[bool]>,
 ) -> EngineResult<Option<SplitCandidate>> {
     let num_buckets = era_context.num_buckets;
     if num_buckets == 0 || era_context.row_indices.is_empty() {
@@ -532,6 +533,11 @@ pub(crate) fn best_split_era_cpu(
 
     for fh in histograms.features() {
         let feature_index = fh.feature_index() as usize;
+        if let Some(mask) = allowed_features
+            && !mask.get(feature_index).copied().unwrap_or(false)
+        {
+            continue;
+        }
         let fw = match feature_weights.get(feature_index).copied() {
             Some(weight) if weight <= 0.0 => continue,
             Some(weight) => f64::from(weight),
