@@ -12,19 +12,174 @@ use alloygbm_core::{
     BinnedMatrix, FactorExposureMatrix, GradientPair, LeafValue, MISSING_BIN_U8, NodeStats,
     SplitCandidate, TrainParams,
 };
+use rayon::prelude::*;
 
 use crate::shared_histogram::{
-    MultiOutputHistogram, accumulate_multi_output_grad_sq_inplace,
-    build_multi_output_histogram_inplace, compute_multi_output_split_gain,
-    compute_multi_output_split_gain_dro,
+    MultiOutputHistogram, MultiOutputNumericFactorPenaltyContext, MultiOutputSplitCriterion,
+    accumulate_multi_output_grad_sq_inplace, build_multi_output_histogram_inplace,
+    find_best_multi_output_numeric_split,
 };
 use crate::{InteractionConstraintIndex, TrainedStump};
 
-use super::helpers::{
-    accumulate_factor_sums_for_threshold, effective_dro_config, effective_neutralization_config,
-    u64_to_bitset_bytes,
-};
+use super::helpers::{effective_dro_config, effective_neutralization_config, u64_to_bitset_bytes};
 use super::types::{JointLeafCandidate, JointLeafNode, JointMorphContext, JointRoundResult};
+
+const JOINT_SPLIT_PARALLEL_WORK: usize = 16_384;
+
+type JointNodeSplit = (usize, usize, f32, Option<u64>);
+
+#[allow(clippy::too_many_arguments)]
+fn find_best_joint_node_split(
+    params: &TrainParams,
+    binned_matrix: &BinnedMatrix,
+    node_hist: &MultiOutputHistogram,
+    grad_sq_buf: Option<&[f32]>,
+    row_indices: &[u32],
+    feature_allowed: &[bool],
+    constraint_index: Option<&InteractionConstraintIndex>,
+    active_groups: Option<u64>,
+    cat_num_categories: &[Option<usize>],
+    max_threshold: usize,
+    active_bins: usize,
+    robust_split: bool,
+    morph_ctx: Option<&JointMorphContext>,
+    split_penalty_ctx: Option<(f32, &FactorExposureMatrix)>,
+) -> Option<JointNodeSplit> {
+    let feature_count = binned_matrix.feature_count;
+    let lambda_l2 = params.lambda_l2;
+    let dro_config = effective_dro_config(params);
+
+    let candidate_features: Vec<usize> = (0..feature_count)
+        .filter(|&feature| {
+            if !feature_allowed[feature] {
+                return false;
+            }
+            if let (Some(idx), Some(ag)) = (constraint_index, active_groups)
+                && !idx.feature_allowed(ag, feature as u32)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    if candidate_features.is_empty() {
+        return None;
+    }
+
+    let scan_feature = |feature: usize| -> Option<JointNodeSplit> {
+        if let Some(num_cats) = cat_num_categories[feature] {
+            let cat_factor_penalty = split_penalty_ctx.map(|(factor_penalty, exposures)| {
+                crate::shared_histogram::MultiOutputCategoricalFactorPenaltyContext {
+                    binned_matrix,
+                    exposures,
+                    row_indices,
+                    factor_penalty,
+                    lambda_l1: params.lambda_l1,
+                    dro_config,
+                }
+            });
+            let cat_opt = if let Some(m) = morph_ctx {
+                crate::shared_histogram::find_best_multi_output_categorical_split_morph_with_factor_penalty(
+                    node_hist,
+                    feature,
+                    num_cats,
+                    lambda_l2,
+                    crate::LEAF_EPSILON,
+                    &m.config,
+                    &m.precomputed,
+                    m.iteration,
+                    m.total_iterations,
+                    &m.grad_means,
+                    &m.grad_stds,
+                    cat_factor_penalty,
+                )
+            } else {
+                crate::shared_histogram::find_best_multi_output_categorical_split_with_factor_penalty(
+                    node_hist,
+                    feature,
+                    num_cats,
+                    lambda_l2,
+                    crate::LEAF_EPSILON,
+                    cat_factor_penalty,
+                )
+            };
+            return cat_opt
+                .map(|cat_split| (feature, 0, cat_split.gain, Some(cat_split.left_bitset)));
+        }
+
+        let criterion = if let Some(m) = morph_ctx {
+            MultiOutputSplitCriterion::Morph {
+                lambda_l2,
+                eps: crate::LEAF_EPSILON,
+                config: &m.config,
+                precomputed: &m.precomputed,
+                iteration: m.iteration,
+                total_iterations: m.total_iterations,
+                grad_means: &m.grad_means,
+                grad_stds: &m.grad_stds,
+            }
+        } else if robust_split {
+            MultiOutputSplitCriterion::Dro {
+                grad_sq: grad_sq_buf
+                    .expect("grad_sq_buf must be populated when robust_split is active"),
+                lambda_l1: params.lambda_l1,
+                lambda_l2,
+                dro_config,
+            }
+        } else {
+            MultiOutputSplitCriterion::Standard {
+                lambda_l2,
+                eps: crate::LEAF_EPSILON,
+            }
+        };
+        let numeric_factor_penalty = split_penalty_ctx.map(|(factor_penalty, exposures)| {
+            MultiOutputNumericFactorPenaltyContext {
+                binned_matrix,
+                exposures,
+                row_indices,
+                factor_penalty,
+                lambda_l1: params.lambda_l1,
+                lambda_l2,
+                eps: crate::LEAF_EPSILON,
+                dro_config,
+            }
+        });
+        find_best_multi_output_numeric_split(
+            node_hist,
+            feature,
+            max_threshold,
+            criterion,
+            numeric_factor_penalty,
+        )
+        .map(|split| (feature, split.threshold_bin, split.gain, None))
+    };
+
+    let work = candidate_features
+        .len()
+        .saturating_mul(active_bins)
+        .saturating_mul(node_hist.n_outputs);
+    let results: Vec<Option<JointNodeSplit>> =
+        if work >= JOINT_SPLIT_PARALLEL_WORK && rayon::current_num_threads() > 1 {
+            candidate_features
+                .par_iter()
+                .map(|&feature| scan_feature(feature))
+                .collect()
+        } else {
+            candidate_features
+                .iter()
+                .map(|&feature| scan_feature(feature))
+                .collect()
+        };
+
+    // Deterministic reduction in ascending feature_index order.
+    let mut best: Option<JointNodeSplit> = None;
+    for candidate in results.into_iter().flatten() {
+        if candidate.2 > 0.0 && best.map(|(_, _, g, _)| candidate.2 > g).unwrap_or(true) {
+            best = Some(candidate);
+        }
+    }
+    best
+}
 
 /// Train a single round of joint multi-output boosting and return the new
 /// stumps (already updated to carry K-output leaf values). The caller is
@@ -254,6 +409,7 @@ pub(super) fn build_joint_round_inner(
             // from the row_indices set.)
             //
             // We accumulate per-feature column.
+            let mut max_observed_bin: usize = 0;
             for feature in 0..feature_count {
                 // col_subsample (v0.10.2): skip histogram build for masked-out features.
                 if !feature_allowed[feature] {
@@ -264,7 +420,11 @@ pub(super) fn build_joint_round_inner(
                 for &row in &node.row_indices {
                     // Row-major: bins[row * feature_count + feature].
                     let idx = row as usize * feature_count + feature;
-                    subset_bins.push(binned_matrix.row_bin(idx).min(u16::from(u8::MAX)) as u8);
+                    let bin = binned_matrix.row_bin(idx).min(u16::from(u8::MAX)) as u8;
+                    if bin != MISSING_BIN_U8 {
+                        max_observed_bin = max_observed_bin.max(bin as usize);
+                    }
+                    subset_bins.push(bin);
                 }
                 // Subset packed_grads/hess for these rows.
                 let mut subset_g: Vec<f32> = Vec::with_capacity(node.row_indices.len() * n_outputs);
@@ -295,162 +455,29 @@ pub(super) fn build_joint_round_inner(
                 }
             }
 
-            // Find best split across all (feature, threshold_bin) pairs.
-            // For categorical features, the threshold_bin slot is unused
-            // (set to 0) and the bitset is carried in the 4th element.
-            let mut best: Option<(usize, usize, f32, Option<u64>)> = None;
-            // BinnedMatrix exposes max_bin globally; iterate candidate
-            // thresholds across the full bin range minus the NaN slot.
+            // BinnedMatrix exposes max_bin globally; bound threshold search to
+            // non-missing bins and skip trailing empty bins beyond max_observed_bin.
             let max_threshold = (binned_matrix.max_bin as usize).min(MISSING_BIN_U8 as usize - 1);
+            let active_bins = (max_observed_bin + 1).min(max_threshold);
             // interaction_constraints (v0.10.2): look up this node's active
             // group set once outside the feature loop.
             let node_ag = node_active_groups.get(&node.local_node_id).copied();
-            for feature in 0..feature_count {
-                // col_subsample (v0.10.2): skip masked-out features in split search.
-                if !feature_allowed[feature] {
-                    continue;
-                }
-                // interaction_constraints (v0.10.2): skip features outside the
-                // active group set for this node.
-                if let (Some(idx), Some(ag)) = (constraint_index.as_ref(), node_ag)
-                    && !idx.feature_allowed(ag, feature as u32)
-                {
-                    continue;
-                }
-                // Native-categorical (v0.10.2): if the feature is in the
-                // categorical_features list, use Fisher-sort over the K
-                // outputs instead of a threshold sweep. The result carries
-                // a `left_bitset: u64` which the partition path consumes.
-                if let Some(num_cats) = cat_num_categories[feature] {
-                    let cat_factor_penalty =
-                        split_penalty_ctx.map(|(factor_penalty, exposures)| {
-                            crate::shared_histogram::MultiOutputCategoricalFactorPenaltyContext {
-                                binned_matrix,
-                                exposures,
-                                row_indices: &node.row_indices,
-                                factor_penalty,
-                                lambda_l1: params.lambda_l1,
-                                dro_config: effective_dro_config(params),
-                            }
-                        });
-                    // v0.10.4: route categorical Fisher-sort through the morph
-                    // variant when active; falls through to the standard
-                    // variant when `morph_ctx` is None.
-                    let cat_opt = if let Some(m) = morph_ctx {
-                        crate::shared_histogram::find_best_multi_output_categorical_split_morph_with_factor_penalty(
-                            &node_hist,
-                            feature,
-                            num_cats,
-                            lambda_l2,
-                            crate::LEAF_EPSILON,
-                            &m.config,
-                            &m.precomputed,
-                            m.iteration,
-                            m.total_iterations,
-                            &m.grad_means,
-                            &m.grad_stds,
-                            cat_factor_penalty,
-                        )
-                    } else {
-                        crate::shared_histogram::find_best_multi_output_categorical_split_with_factor_penalty(
-                            &node_hist,
-                            feature,
-                            num_cats,
-                            lambda_l2,
-                            crate::LEAF_EPSILON,
-                            cat_factor_penalty,
-                        )
-                    };
-                    if let Some(cat_split) = cat_opt
-                        && cat_split.gain > best.map(|(_, _, g, _)| g).unwrap_or(0.0)
-                    {
-                        best = Some((feature, 0, cat_split.gain, Some(cat_split.left_bitset)));
-                    }
-                    continue; // skip numeric threshold sweep for categorical features
-                }
-                for threshold_bin in 0..max_threshold {
-                    // v0.10.4: route numeric gain through the morph variant when
-                    // active (takes priority over robust_split — MorphBoost
-                    // robust split is deferred; see `compute_multi_output_split_gain_dro`'s
-                    // doc-comment). Falls through to the DRO-robust variant
-                    // when `robust_split` is active, else the standard variant.
-                    let base_gain = if let Some(m) = morph_ctx {
-                        crate::shared_histogram::compute_multi_output_split_gain_morph(
-                            &node_hist,
-                            feature,
-                            threshold_bin,
-                            lambda_l2,
-                            crate::LEAF_EPSILON,
-                            &m.config,
-                            &m.precomputed,
-                            m.iteration,
-                            m.total_iterations,
-                            &m.grad_means,
-                            &m.grad_stds,
-                        )
-                    } else if robust_split {
-                        compute_multi_output_split_gain_dro(
-                            &node_hist,
-                            grad_sq_buf.as_deref().expect(
-                                "grad_sq_buf must be populated when robust_split is active",
-                            ),
-                            feature,
-                            threshold_bin,
-                            params.lambda_l1,
-                            lambda_l2,
-                            effective_dro_config(params),
-                        )
-                    } else {
-                        compute_multi_output_split_gain(
-                            &node_hist,
-                            feature,
-                            threshold_bin,
-                            lambda_l2,
-                            crate::LEAF_EPSILON,
-                        )
-                    };
-                    // v0.10.6 split_penalty (numeric): subtract per-candidate
-                    // K-output factor-load penalty.
-                    let gain = if let Some((factor_penalty, exposures)) = split_penalty_ctx {
-                        let (leaf_l, leaf_r) =
-                            crate::shared_histogram::derive_kvec_leaves_from_threshold_histogram(
-                                &node_hist,
-                                feature,
-                                threshold_bin,
-                                lambda_l2,
-                                crate::LEAF_EPSILON,
-                                params.lambda_l1,
-                                effective_dro_config(params),
-                            );
-                        let (left_sums, right_sums) = accumulate_factor_sums_for_threshold(
-                            binned_matrix,
-                            exposures,
-                            &node.row_indices,
-                            feature,
-                            threshold_bin as u8,
-                            None,
-                        );
-                        let penalty =
-                            crate::shared_histogram::compute_multi_output_factor_split_penalty(
-                                &left_sums,
-                                &right_sums,
-                                &leaf_l,
-                                &leaf_r,
-                                factor_penalty,
-                                node.row_indices.len(),
-                            );
-                        base_gain - penalty
-                    } else {
-                        base_gain
-                    };
-                    if gain <= 0.0 {
-                        continue;
-                    }
-                    if best.map(|(_, _, g, _)| gain > g).unwrap_or(true) {
-                        best = Some((feature, threshold_bin, gain, None));
-                    }
-                }
-            }
+            let best = find_best_joint_node_split(
+                params,
+                binned_matrix,
+                &node_hist,
+                grad_sq_buf.as_deref(),
+                &node.row_indices,
+                &feature_allowed,
+                constraint_index.as_ref(),
+                node_ag,
+                &cat_num_categories,
+                active_bins,
+                active_bins,
+                robust_split,
+                morph_ctx,
+                split_penalty_ctx,
+            );
 
             let Some((feature, threshold_bin, gain, cat_bitset)) = best else {
                 continue; // No positive-gain split — leave node as terminal leaf
@@ -761,309 +788,194 @@ pub(super) fn build_joint_round_leafwise(
     // partitions rows, computes Newton-Raphson K-output leaf values, and
     // returns a candidate (or None if no positive-gain split survives the
     // constraints + min_data_in_leaf + min_split_gain filters).
-    let evaluate_node = |node: JointLeafNode,
-                         active_groups: Option<u64>|
-     -> Option<JointLeafCandidate> {
-        if node.row_indices.len() < 2 * min_rows_per_leaf {
-            return None;
-        }
+    let evaluate_node =
+        |node: JointLeafNode, active_groups: Option<u64>| -> Option<JointLeafCandidate> {
+            if node.row_indices.len() < 2 * min_rows_per_leaf {
+                return None;
+            }
 
-        // Build multi-output histogram for this node.
-        let mut node_hist = MultiOutputHistogram::new(feature_count, n_bins, n_outputs);
-        // robust_split (opt-in): parallel grad_sq buffer, allocated only when active.
-        let mut grad_sq_buf: Option<Vec<f32>> = if robust_split {
-            Some(vec![0.0_f32; feature_count * n_bins * n_outputs])
-        } else {
-            None
-        };
-        for feature in 0..feature_count {
-            if !feature_allowed[feature] {
-                continue;
-            }
-            if let (Some(idx), Some(ag)) = (constraint_index.as_ref(), active_groups)
-                && !idx.feature_allowed(ag, feature as u32)
-            {
-                continue;
-            }
-            let mut subset_bins: Vec<u8> = Vec::with_capacity(node.row_indices.len());
-            for &row in &node.row_indices {
-                let idx = row as usize * feature_count + feature;
-                subset_bins.push(binned_matrix.row_bin(idx).min(u16::from(u8::MAX)) as u8);
-            }
-            let mut subset_g: Vec<f32> = Vec::with_capacity(node.row_indices.len() * n_outputs);
-            let mut subset_h: Vec<f32> = Vec::with_capacity(node.row_indices.len() * n_outputs);
-            for &row in &node.row_indices {
-                for k in 0..n_outputs {
-                    subset_g.push(packed_grads[row as usize * n_outputs + k]);
-                    subset_h.push(packed_hess[row as usize * n_outputs + k]);
+            // Build multi-output histogram for this node.
+            let mut node_hist = MultiOutputHistogram::new(feature_count, n_bins, n_outputs);
+            // robust_split (opt-in): parallel grad_sq buffer, allocated only when active.
+            let mut grad_sq_buf: Option<Vec<f32>> = if robust_split {
+                Some(vec![0.0_f32; feature_count * n_bins * n_outputs])
+            } else {
+                None
+            };
+            let mut max_observed_bin: usize = 0;
+            for feature in 0..feature_count {
+                if !feature_allowed[feature] {
+                    continue;
                 }
-            }
-            build_multi_output_histogram_inplace(
-                &mut node_hist,
-                feature,
-                &subset_bins,
-                &subset_g,
-                &subset_h,
-                n_outputs,
-            );
-            if let Some(buf) = grad_sq_buf.as_mut() {
-                accumulate_multi_output_grad_sq_inplace(
-                    buf,
-                    n_bins,
-                    n_outputs,
+                if let (Some(idx), Some(ag)) = (constraint_index.as_ref(), active_groups)
+                    && !idx.feature_allowed(ag, feature as u32)
+                {
+                    continue;
+                }
+                let mut subset_bins: Vec<u8> = Vec::with_capacity(node.row_indices.len());
+                for &row in &node.row_indices {
+                    let idx = row as usize * feature_count + feature;
+                    let bin = binned_matrix.row_bin(idx).min(u16::from(u8::MAX)) as u8;
+                    if bin != MISSING_BIN_U8 {
+                        max_observed_bin = max_observed_bin.max(bin as usize);
+                    }
+                    subset_bins.push(bin);
+                }
+                let mut subset_g: Vec<f32> = Vec::with_capacity(node.row_indices.len() * n_outputs);
+                let mut subset_h: Vec<f32> = Vec::with_capacity(node.row_indices.len() * n_outputs);
+                for &row in &node.row_indices {
+                    for k in 0..n_outputs {
+                        subset_g.push(packed_grads[row as usize * n_outputs + k]);
+                        subset_h.push(packed_hess[row as usize * n_outputs + k]);
+                    }
+                }
+                build_multi_output_histogram_inplace(
+                    &mut node_hist,
                     feature,
                     &subset_bins,
                     &subset_g,
+                    &subset_h,
+                    n_outputs,
                 );
-            }
-        }
-
-        // Sweep features for the best split. Categorical features dispatch
-        // to Fisher-sort and carry a u64 bitset in the 4th slot of `best`.
-        let mut best: Option<(usize, usize, f32, Option<u64>)> = None;
-        let max_threshold = (binned_matrix.max_bin as usize).min(MISSING_BIN_U8 as usize - 1);
-        for feature in 0..feature_count {
-            if !feature_allowed[feature] {
-                continue;
-            }
-            if let (Some(idx), Some(ag)) = (constraint_index.as_ref(), active_groups)
-                && !idx.feature_allowed(ag, feature as u32)
-            {
-                continue;
-            }
-            if let Some(num_cats) = cat_num_categories[feature] {
-                let cat_factor_penalty = split_penalty_ctx.map(|(factor_penalty, exposures)| {
-                    crate::shared_histogram::MultiOutputCategoricalFactorPenaltyContext {
-                        binned_matrix,
-                        exposures,
-                        row_indices: &node.row_indices,
-                        factor_penalty,
-                        lambda_l1: params.lambda_l1,
-                        dro_config: effective_dro_config(params),
-                    }
-                });
-                // v0.10.4: route through morph variant when active.
-                let cat_opt = if let Some(m) = morph_ctx {
-                    crate::shared_histogram::find_best_multi_output_categorical_split_morph_with_factor_penalty(
-                        &node_hist,
+                if let Some(buf) = grad_sq_buf.as_mut() {
+                    accumulate_multi_output_grad_sq_inplace(
+                        buf,
+                        n_bins,
+                        n_outputs,
                         feature,
-                        num_cats,
-                        lambda_l2,
-                        crate::LEAF_EPSILON,
-                        &m.config,
-                        &m.precomputed,
-                        m.iteration,
-                        m.total_iterations,
-                        &m.grad_means,
-                        &m.grad_stds,
-                        cat_factor_penalty,
-                    )
-                } else {
-                    crate::shared_histogram::find_best_multi_output_categorical_split_with_factor_penalty(
-                        &node_hist,
-                        feature,
-                        num_cats,
-                        lambda_l2,
-                        crate::LEAF_EPSILON,
-                        cat_factor_penalty,
-                    )
-                };
-                if let Some(cat_split) = cat_opt
-                    && cat_split.gain > best.map(|(_, _, g, _)| g).unwrap_or(0.0)
-                {
-                    best = Some((feature, 0, cat_split.gain, Some(cat_split.left_bitset)));
-                }
-                continue;
-            }
-            for threshold_bin in 0..max_threshold {
-                // v0.10.4: route through morph variant when active (takes
-                // priority over robust_split; see the level-wise builder's
-                // dispatch comment). Falls through to the DRO-robust variant
-                // when `robust_split` is active, else the standard variant.
-                let base_gain = if let Some(m) = morph_ctx {
-                    crate::shared_histogram::compute_multi_output_split_gain_morph(
-                        &node_hist,
-                        feature,
-                        threshold_bin,
-                        lambda_l2,
-                        crate::LEAF_EPSILON,
-                        &m.config,
-                        &m.precomputed,
-                        m.iteration,
-                        m.total_iterations,
-                        &m.grad_means,
-                        &m.grad_stds,
-                    )
-                } else if robust_split {
-                    compute_multi_output_split_gain_dro(
-                        &node_hist,
-                        grad_sq_buf
-                            .as_deref()
-                            .expect("grad_sq_buf must be populated when robust_split is active"),
-                        feature,
-                        threshold_bin,
-                        params.lambda_l1,
-                        lambda_l2,
-                        effective_dro_config(params),
-                    )
-                } else {
-                    compute_multi_output_split_gain(
-                        &node_hist,
-                        feature,
-                        threshold_bin,
-                        lambda_l2,
-                        crate::LEAF_EPSILON,
-                    )
-                };
-                // v0.10.6 split_penalty (numeric, leaf-wise).
-                let gain = if let Some((factor_penalty, exposures)) = split_penalty_ctx {
-                    let (leaf_l, leaf_r) =
-                        crate::shared_histogram::derive_kvec_leaves_from_threshold_histogram(
-                            &node_hist,
-                            feature,
-                            threshold_bin,
-                            lambda_l2,
-                            crate::LEAF_EPSILON,
-                            params.lambda_l1,
-                            effective_dro_config(params),
-                        );
-                    let (left_sums, right_sums) = accumulate_factor_sums_for_threshold(
-                        binned_matrix,
-                        exposures,
-                        &node.row_indices,
-                        feature,
-                        threshold_bin as u8,
-                        None,
+                        &subset_bins,
+                        &subset_g,
                     );
-                    let penalty =
-                        crate::shared_histogram::compute_multi_output_factor_split_penalty(
-                            &left_sums,
-                            &right_sums,
-                            &leaf_l,
-                            &leaf_r,
-                            factor_penalty,
-                            node.row_indices.len(),
-                        );
-                    base_gain - penalty
-                } else {
-                    base_gain
-                };
-                if gain <= 0.0 {
-                    continue;
-                }
-                if best.map(|(_, _, g, _)| gain > g).unwrap_or(true) {
-                    best = Some((feature, threshold_bin, gain, None));
                 }
             }
-        }
-        let (feature, threshold_bin, gain, cat_bitset) = best?;
-        if gain < params.min_split_gain {
-            return None;
-        }
 
-        // Partition rows.
-        let mut left_rows: Vec<u32> = Vec::new();
-        let mut right_rows: Vec<u32> = Vec::new();
-        let mut missing_rows: Vec<u32> = Vec::new();
-        for &row in &node.row_indices {
-            let bin = binned_matrix
-                .row_bin(row as usize * feature_count + feature)
-                .min(u16::from(u8::MAX)) as u8;
-            if bin == MISSING_BIN_U8 {
-                missing_rows.push(row);
-            } else if let Some(bs) = cat_bitset {
-                if bin < 64 && (bs & (1u64 << bin)) != 0 {
+            // Sweep features for the best split (skipping trailing empty bins).
+            let max_threshold = (binned_matrix.max_bin as usize).min(MISSING_BIN_U8 as usize - 1);
+            let active_bins = (max_observed_bin + 1).min(max_threshold);
+            let best = find_best_joint_node_split(
+                params,
+                binned_matrix,
+                &node_hist,
+                grad_sq_buf.as_deref(),
+                &node.row_indices,
+                &feature_allowed,
+                constraint_index.as_ref(),
+                active_groups,
+                &cat_num_categories,
+                active_bins,
+                active_bins,
+                robust_split,
+                morph_ctx,
+                split_penalty_ctx,
+            );
+            let (feature, threshold_bin, gain, cat_bitset) = best?;
+            if gain < params.min_split_gain {
+                return None;
+            }
+
+            // Partition rows.
+            let mut left_rows: Vec<u32> = Vec::new();
+            let mut right_rows: Vec<u32> = Vec::new();
+            let mut missing_rows: Vec<u32> = Vec::new();
+            for &row in &node.row_indices {
+                let bin = binned_matrix
+                    .row_bin(row as usize * feature_count + feature)
+                    .min(u16::from(u8::MAX)) as u8;
+                if bin == MISSING_BIN_U8 {
+                    missing_rows.push(row);
+                } else if let Some(bs) = cat_bitset {
+                    if bin < 64 && (bs & (1u64 << bin)) != 0 {
+                        left_rows.push(row);
+                    } else {
+                        right_rows.push(row);
+                    }
+                } else if (bin as usize) <= threshold_bin {
                     left_rows.push(row);
                 } else {
                     right_rows.push(row);
                 }
-            } else if (bin as usize) <= threshold_bin {
-                left_rows.push(row);
+            }
+            let default_left = left_rows.len() >= right_rows.len();
+            if default_left {
+                left_rows.append(&mut missing_rows);
             } else {
-                right_rows.push(row);
+                right_rows.append(&mut missing_rows);
             }
-        }
-        let default_left = left_rows.len() >= right_rows.len();
-        if default_left {
-            left_rows.append(&mut missing_rows);
-        } else {
-            right_rows.append(&mut missing_rows);
-        }
-        if left_rows.len() < min_rows_per_leaf || right_rows.len() < min_rows_per_leaf {
-            return None;
-        }
+            if left_rows.len() < min_rows_per_leaf || right_rows.len() < min_rows_per_leaf {
+                return None;
+            }
 
-        // K-output leaf values via Newton-Raphson per output.
-        // v0.10.5: route through `leaf_effective_gradient` so L1 and DRO
-        // leaf solvers are honored on the leaf-wise path too.  When
-        // `lambda_l1 == 0` AND `dro_config == None`, this returns
-        // `g_sum` unchanged — preserving byte-for-byte compatibility
-        // with the v0.10.0–v0.10.4 default config.
-        let leaf_values = |rows: &[u32]| -> Vec<f32> {
-            let mut out = vec![0.0_f32; n_outputs];
-            let row_count = rows.len() as u32;
-            for k in 0..n_outputs {
-                let mut g_sum = 0.0_f32;
-                let mut h_sum = 0.0_f32;
-                let mut g_sq_sum = 0.0_f32;
-                for &row in rows {
-                    let gp = grads_per_output[k][row as usize];
-                    g_sum += gp.grad;
-                    h_sum += gp.hess;
-                    g_sq_sum += gp.grad * gp.grad;
+            // K-output leaf values via Newton-Raphson per output.
+            // v0.10.5: route through `leaf_effective_gradient` so L1 and DRO
+            // leaf solvers are honored on the leaf-wise path too.  When
+            // `lambda_l1 == 0` AND `dro_config == None`, this returns
+            // `g_sum` unchanged — preserving byte-for-byte compatibility
+            // with the v0.10.0–v0.10.4 default config.
+            let leaf_values = |rows: &[u32]| -> Vec<f32> {
+                let mut out = vec![0.0_f32; n_outputs];
+                let row_count = rows.len() as u32;
+                for k in 0..n_outputs {
+                    let mut g_sum = 0.0_f32;
+                    let mut h_sum = 0.0_f32;
+                    let mut g_sq_sum = 0.0_f32;
+                    for &row in rows {
+                        let gp = grads_per_output[k][row as usize];
+                        g_sum += gp.grad;
+                        h_sum += gp.hess;
+                        g_sq_sum += gp.grad * gp.grad;
+                    }
+                    let g_eff = alloygbm_core::leaf_effective_gradient(
+                        g_sum,
+                        g_sq_sum,
+                        row_count,
+                        params.lambda_l1,
+                        effective_dro_config(params),
+                    );
+                    out[k] = -g_eff / (h_sum + lambda_l2 + crate::LEAF_EPSILON);
                 }
-                let g_eff = alloygbm_core::leaf_effective_gradient(
-                    g_sum,
-                    g_sq_sum,
-                    row_count,
-                    params.lambda_l1,
-                    effective_dro_config(params),
-                );
-                out[k] = -g_eff / (h_sum + lambda_l2 + crate::LEAF_EPSILON);
-            }
-            out
-        };
-        let left_k = leaf_values(&left_rows);
-        let right_k = leaf_values(&right_rows);
+                out
+            };
+            let left_k = leaf_values(&left_rows);
+            let right_k = leaf_values(&right_rows);
 
-        // NodeStats for record-keeping (joint trainer doesn't consume them
-        // beyond carrying them into SplitCandidate for compat).
-        let summarize = |rows: &[u32]| -> NodeStats {
-            let mut g = 0.0_f32;
-            let mut h = 0.0_f32;
-            for grad_vec in grads_per_output.iter().take(n_outputs) {
-                for &row in rows {
-                    let gp = grad_vec[row as usize];
-                    g += gp.grad;
-                    h += gp.hess;
+            // NodeStats for record-keeping (joint trainer doesn't consume them
+            // beyond carrying them into SplitCandidate for compat).
+            let summarize = |rows: &[u32]| -> NodeStats {
+                let mut g = 0.0_f32;
+                let mut h = 0.0_f32;
+                for grad_vec in grads_per_output.iter().take(n_outputs) {
+                    for &row in rows {
+                        let gp = grad_vec[row as usize];
+                        g += gp.grad;
+                        h += gp.hess;
+                    }
                 }
-            }
-            NodeStats {
-                grad_sum: g,
-                hess_sum: h,
-                grad_sq_sum: 0.0,
-                row_count: rows.len() as u32,
-            }
-        };
-        let left_stats = summarize(&left_rows);
-        let right_stats = summarize(&right_rows);
+                NodeStats {
+                    grad_sum: g,
+                    hess_sum: h,
+                    grad_sq_sum: 0.0,
+                    row_count: rows.len() as u32,
+                }
+            };
+            let left_stats = summarize(&left_rows);
+            let right_stats = summarize(&right_rows);
 
-        Some(JointLeafCandidate {
-            node,
-            feature: feature as u32,
-            threshold_bin: threshold_bin as u16,
-            default_left,
-            gain,
-            left_rows,
-            right_rows,
-            left_k,
-            right_k,
-            left_stats,
-            right_stats,
-            parent_active_groups: active_groups,
-            cat_bitset,
-        })
-    };
+            Some(JointLeafCandidate {
+                node,
+                feature: feature as u32,
+                threshold_bin: threshold_bin as u16,
+                default_left,
+                gain,
+                left_rows,
+                right_rows,
+                left_k,
+                right_k,
+                left_stats,
+                right_stats,
+                parent_active_groups: active_groups,
+                cat_bitset,
+            })
+        };
 
     // Initialize heap with the root candidate. v0.10.2.1 fix: use the
     // sampled row subset (when row_subsample < 1.0) so min_data_in_leaf

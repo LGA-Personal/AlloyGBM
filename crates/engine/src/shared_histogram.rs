@@ -368,6 +368,393 @@ pub fn compute_multi_output_split_gain_morph(
     total
 }
 
+/// Split-gain criterion for [`find_best_multi_output_numeric_split`].
+#[derive(Clone, Copy)]
+pub enum MultiOutputSplitCriterion<'a> {
+    Standard {
+        lambda_l2: f32,
+        eps: f32,
+    },
+    Dro {
+        grad_sq: &'a [f32],
+        lambda_l1: f32,
+        lambda_l2: f32,
+        dro_config: Option<&'a alloygbm_core::DroConfig>,
+    },
+    Morph {
+        lambda_l2: f32,
+        eps: f32,
+        config: &'a alloygbm_core::MorphConfig,
+        precomputed: &'a alloygbm_core::MorphPrecomputed,
+        iteration: u32,
+        total_iterations: u32,
+        grad_means: &'a [f32],
+        grad_stds: &'a [f32],
+    },
+}
+
+/// Factor-exposure split penalty context for numeric multi-output splits.
+#[derive(Clone, Copy)]
+pub struct MultiOutputNumericFactorPenaltyContext<'a> {
+    pub binned_matrix: &'a alloygbm_core::BinnedMatrix,
+    pub exposures: &'a alloygbm_core::FactorExposureMatrix,
+    pub row_indices: &'a [u32],
+    pub factor_penalty: f32,
+    pub lambda_l1: f32,
+    pub lambda_l2: f32,
+    pub eps: f32,
+    pub dro_config: Option<&'a alloygbm_core::DroConfig>,
+}
+
+/// Result of a numeric multi-output threshold scan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MultiOutputNumericSplit {
+    pub threshold_bin: usize,
+    pub gain: f32,
+}
+
+/// Scan all active numeric thresholds `0..max_threshold` for `feature` in
+/// `O(B * K)` time using running prefix sums instead of re-summing the full
+/// histogram per threshold (`O(B^2 * K)`).
+///
+/// When `factor_penalty` is provided, per-bin factor exposures are accumulated
+/// once in `O(node_rows * n_factors)` and swept with running prefix sums.
+/// Empty bins that do not change cumulative stats or factor sums are skipped,
+/// and trailing empty bins beyond the highest active bin are never scanned.
+pub fn find_best_multi_output_numeric_split(
+    histogram: &MultiOutputHistogram,
+    feature: usize,
+    max_threshold: usize,
+    criterion: MultiOutputSplitCriterion<'_>,
+    factor_penalty: Option<MultiOutputNumericFactorPenaltyContext<'_>>,
+) -> Option<MultiOutputNumericSplit> {
+    let n_outputs = histogram.n_outputs;
+    let n_bins = histogram.n_bins;
+    let scan_limit = max_threshold.min(n_bins);
+    if scan_limit == 0 || n_outputs == 0 {
+        return None;
+    }
+    let data = histogram.data();
+    let stride = n_outputs * 2;
+    let feature_offset = feature * n_bins * stride;
+
+    let grad_sq_opt = match criterion {
+        MultiOutputSplitCriterion::Dro { grad_sq, .. } => Some(grad_sq),
+        _ => None,
+    };
+    let is_morph = matches!(criterion, MultiOutputSplitCriterion::Morph { .. });
+    if let MultiOutputSplitCriterion::Morph {
+        grad_means,
+        grad_stds,
+        ..
+    } = criterion
+    {
+        debug_assert_eq!(grad_means.len(), n_outputs);
+        debug_assert_eq!(grad_stds.len(), n_outputs);
+    }
+
+    let mut total_g = vec![0.0_f32; n_outputs];
+    let mut total_h = vec![0.0_f32; n_outputs];
+    let mut total_gsq = if grad_sq_opt.is_some() {
+        vec![0.0_f32; n_outputs]
+    } else {
+        Vec::new()
+    };
+    let mut total_c = if is_morph {
+        vec![0u32; n_outputs]
+    } else {
+        Vec::new()
+    };
+
+    let mut max_active_bin: Option<usize> = None;
+    let gsq_feature_offset = feature * n_bins * n_outputs;
+    for b in 0..n_bins {
+        let bin_offset = feature_offset + b * stride;
+        let gsq_bin_offset = gsq_feature_offset + b * n_outputs;
+        let mut bin_nonzero = false;
+        for k in 0..n_outputs {
+            let g = data[bin_offset + k * 2];
+            let h = data[bin_offset + k * 2 + 1];
+            total_g[k] += g;
+            total_h[k] += h;
+            if let Some(grad_sq) = grad_sq_opt {
+                let gsq = grad_sq[gsq_bin_offset + k];
+                total_gsq[k] += gsq;
+                if gsq != 0.0 {
+                    bin_nonzero = true;
+                }
+            }
+            if is_morph {
+                total_c[k] = total_c[k].saturating_add(morph_count_proxy(h));
+            }
+            if g != 0.0 || h != 0.0 {
+                bin_nonzero = true;
+            }
+        }
+        if b < scan_limit && bin_nonzero {
+            max_active_bin = Some(b);
+        }
+    }
+
+    let factor_state = factor_penalty.map(|ctx| {
+        let factor_count = ctx.exposures.factor_count;
+        let feature_count = ctx.binned_matrix.feature_count;
+        let missing_bin = alloygbm_core::MISSING_BIN_U8 as usize;
+        let mut bin_factor_sums = vec![0.0_f32; scan_limit * factor_count];
+        let mut total_factor_sums = vec![0.0_f32; factor_count];
+        for &row_u32 in ctx.row_indices {
+            let row = row_u32 as usize;
+            let bin = ctx
+                .binned_matrix
+                .row_bin(row * feature_count + feature)
+                .min(u16::from(u8::MAX)) as usize;
+            if bin == missing_bin {
+                continue;
+            }
+            let exposure_start = row * factor_count;
+            let exposure_row = &ctx.exposures.values[exposure_start..exposure_start + factor_count];
+            let mut row_nonzero = false;
+            for f in 0..factor_count {
+                let e = exposure_row[f];
+                total_factor_sums[f] += e;
+                if bin < scan_limit {
+                    bin_factor_sums[bin * factor_count + f] += e;
+                    if e != 0.0 {
+                        row_nonzero = true;
+                    }
+                }
+            }
+            if bin < scan_limit && row_nonzero {
+                max_active_bin = Some(max_active_bin.map_or(bin, |prev| prev.max(bin)));
+            }
+        }
+        (
+            ctx,
+            factor_count,
+            bin_factor_sums,
+            total_factor_sums,
+            vec![0.0_f32; factor_count],
+            vec![0.0_f32; factor_count],
+            vec![0.0_f32; n_outputs],
+            vec![0.0_f32; n_outputs],
+        )
+    });
+
+    let active_end = max_active_bin?.saturating_add(1).min(scan_limit);
+
+    let parent_standard_terms = match criterion {
+        MultiOutputSplitCriterion::Standard { lambda_l2, eps } => (0..n_outputs)
+            .map(|k| (total_g[k] * total_g[k]) / (total_h[k] + lambda_l2 + eps))
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+
+    let mut left_g = vec![0.0_f32; n_outputs];
+    let mut left_h = vec![0.0_f32; n_outputs];
+    let mut left_gsq = if grad_sq_opt.is_some() {
+        vec![0.0_f32; n_outputs]
+    } else {
+        Vec::new()
+    };
+    let mut left_c = if is_morph {
+        vec![0u32; n_outputs]
+    } else {
+        Vec::new()
+    };
+
+    let mut factor_state = factor_state;
+    let mut best_gain = 0.0_f32;
+    let mut best_threshold: Option<usize> = None;
+
+    for b in 0..active_end {
+        let bin_offset = feature_offset + b * stride;
+        let gsq_bin_offset = gsq_feature_offset + b * n_outputs;
+        let mut changed = false;
+        for k in 0..n_outputs {
+            let g = data[bin_offset + k * 2];
+            let h = data[bin_offset + k * 2 + 1];
+            left_g[k] += g;
+            left_h[k] += h;
+            if let Some(grad_sq) = grad_sq_opt {
+                let gsq = grad_sq[gsq_bin_offset + k];
+                left_gsq[k] += gsq;
+                if gsq != 0.0 {
+                    changed = true;
+                }
+            }
+            if is_morph {
+                left_c[k] = left_c[k].saturating_add(morph_count_proxy(h));
+            }
+            if g != 0.0 || h != 0.0 {
+                changed = true;
+            }
+        }
+        if let Some((_, factor_count, bin_factor_sums, _, left_factor_sums, _, _, _)) =
+            factor_state.as_mut()
+        {
+            let base = b * *factor_count;
+            for f in 0..*factor_count {
+                let e = bin_factor_sums[base + f];
+                if e != 0.0 {
+                    left_factor_sums[f] += e;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            continue;
+        }
+
+        let base_gain = match criterion {
+            MultiOutputSplitCriterion::Standard { lambda_l2, eps } => {
+                let mut total = 0.0_f32;
+                for k in 0..n_outputs {
+                    let gl = left_g[k];
+                    let hl = left_h[k];
+                    let gr = total_g[k] - gl;
+                    let hr = (total_h[k] - hl).max(0.0);
+                    total += (gl * gl) / (hl + lambda_l2 + eps)
+                        + (gr * gr) / (hr + lambda_l2 + eps)
+                        - parent_standard_terms[k];
+                }
+                total
+            }
+            MultiOutputSplitCriterion::Dro {
+                lambda_l1,
+                lambda_l2,
+                dro_config,
+                ..
+            } => {
+                let mut total = 0.0_f32;
+                for k in 0..n_outputs {
+                    let gl = left_g[k];
+                    let hl = left_h[k];
+                    let gsql = left_gsq[k];
+                    let gr = total_g[k] - gl;
+                    let hr = (total_h[k] - hl).max(0.0);
+                    let gsqr = (total_gsq[k] - gsql).max(0.0);
+                    let cnt_l = morph_count_proxy(hl);
+                    let cnt_r = morph_count_proxy(hr);
+                    let cnt_total = cnt_l.saturating_add(cnt_r);
+                    total += alloygbm_core::leaf_gain_term(
+                        gl, hl, gsql, cnt_l, lambda_l1, lambda_l2, dro_config,
+                    ) + alloygbm_core::leaf_gain_term(
+                        gr, hr, gsqr, cnt_r, lambda_l1, lambda_l2, dro_config,
+                    ) - alloygbm_core::leaf_gain_term(
+                        total_g[k],
+                        total_h[k],
+                        total_gsq[k],
+                        cnt_total,
+                        lambda_l1,
+                        lambda_l2,
+                        dro_config,
+                    );
+                }
+                total
+            }
+            MultiOutputSplitCriterion::Morph {
+                lambda_l2,
+                eps,
+                config,
+                precomputed,
+                iteration,
+                total_iterations,
+                grad_means,
+                grad_stds,
+            } => {
+                let mut total = 0.0_f32;
+                for k in 0..n_outputs {
+                    let gl = left_g[k];
+                    let hl = left_h[k];
+                    let cl = left_c[k];
+                    let gr = total_g[k] - gl;
+                    let hr = (total_h[k] - hl).max(0.0);
+                    let cr = total_c[k].saturating_sub(cl);
+                    total += morph_gain_per_output(
+                        total_g[k],
+                        total_h[k],
+                        total_c[k],
+                        gl,
+                        hl,
+                        cl,
+                        gr,
+                        hr,
+                        cr,
+                        lambda_l2,
+                        eps,
+                        config,
+                        precomputed,
+                        iteration,
+                        total_iterations,
+                        grad_means[k],
+                        grad_stds[k],
+                    );
+                }
+                total
+            }
+        };
+
+        let gain = if let Some((
+            ctx,
+            factor_count,
+            _,
+            total_factor_sums,
+            left_factor_sums,
+            right_factor_sums,
+            leaf_left,
+            leaf_right,
+        )) = factor_state.as_mut()
+        {
+            for k in 0..n_outputs {
+                let gl = left_g[k];
+                let hl = left_h[k];
+                let gr = total_g[k] - gl;
+                let hr = (total_h[k] - hl).max(0.0);
+                let g_eff_l = alloygbm_core::leaf_effective_gradient(
+                    gl,
+                    0.0,
+                    1,
+                    ctx.lambda_l1,
+                    ctx.dro_config,
+                );
+                let g_eff_r = alloygbm_core::leaf_effective_gradient(
+                    gr,
+                    0.0,
+                    1,
+                    ctx.lambda_l1,
+                    ctx.dro_config,
+                );
+                leaf_left[k] = -g_eff_l / (hl + ctx.lambda_l2 + ctx.eps);
+                leaf_right[k] = -g_eff_r / (hr + ctx.lambda_l2 + ctx.eps);
+            }
+            for f in 0..*factor_count {
+                right_factor_sums[f] = total_factor_sums[f] - left_factor_sums[f];
+            }
+            let penalty = compute_multi_output_factor_split_penalty(
+                left_factor_sums,
+                right_factor_sums,
+                leaf_left,
+                leaf_right,
+                ctx.factor_penalty,
+                ctx.row_indices.len(),
+            );
+            base_gain - penalty
+        } else {
+            base_gain
+        };
+
+        if gain > best_gain {
+            best_gain = gain;
+            best_threshold = Some(b);
+        }
+    }
+
+    best_threshold.map(|threshold_bin| MultiOutputNumericSplit {
+        threshold_bin,
+        gain: best_gain,
+    })
+}
+
 /// MorphBoost-augmented multi-output categorical (Fisher-sort) split.
 ///
 /// Mirrors [`find_best_multi_output_categorical_split`] but blends per-output
@@ -1715,5 +2102,155 @@ mod tests {
             let ns_per_iter = started.elapsed().as_nanos() as f64 / (1_024.0 * 5.0);
             println!("benchmark_joint_morph_counts: ns_per_iter={ns_per_iter:.2}");
         }
+    }
+
+    #[test]
+    fn prefix_numeric_scan_matches_reference_for_standard_dro_and_morph() {
+        use alloygbm_core::{DroConfig, DroMetric, MorphConfig, MorphPrecomputed};
+        let n_bins = 256;
+        let n_outputs = 3;
+        let mut hist = MultiOutputHistogram::new(2, n_bins, n_outputs);
+        let mut grad_sq = vec![0.0_f32; 2 * n_bins * n_outputs];
+        // Populate sparse bins including bin 0, interior gaps, and missing bin 255,
+        // leaving trailing bins 41..255 completely empty.
+        let active_bins = [0usize, 3, 7, 14, 28, 40, 255];
+        let mut seed = 0x1234_5678_u32;
+        let mut next_f32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1u32 << 23) as f32) - 1.0
+        };
+        for &b in &active_bins {
+            for k in 0..n_outputs {
+                let g = next_f32() * 3.0;
+                let h = 0.25 + next_f32().abs() * 2.0;
+                let gi = hist.idx(1, b, k, HistComponent::Grad);
+                let hi = hist.idx(1, b, k, HistComponent::Hess);
+                hist.data_mut()[gi] = g;
+                hist.data_mut()[hi] = h;
+                grad_sq[(n_bins + b) * n_outputs + k] = g * g * 1.5;
+            }
+        }
+        let max_threshold = 254;
+        let lambda_l1 = 0.1;
+        let lambda_l2 = 1.0;
+        let eps = 1e-6;
+
+        // Standard parity
+        let mut ref_std: Option<(usize, f32)> = None;
+        for t in 0..max_threshold {
+            let g = compute_multi_output_split_gain(&hist, 1, t, lambda_l2, eps);
+            if g > 0.0 && ref_std.is_none_or(|(_, bg)| g > bg) {
+                ref_std = Some((t, g));
+            }
+        }
+        let fast_std = find_best_multi_output_numeric_split(
+            &hist,
+            1,
+            max_threshold,
+            MultiOutputSplitCriterion::Standard { lambda_l2, eps },
+            None,
+        )
+        .expect("standard split found");
+        let (ref_t, ref_g) = ref_std.expect("ref standard split");
+        assert_eq!(fast_std.threshold_bin, ref_t);
+        assert!(
+            (fast_std.gain - ref_g).abs() < 1e-5,
+            "standard gain mismatch: fast={} ref={ref_g}",
+            fast_std.gain
+        );
+
+        // DRO parity
+        let dro = DroConfig {
+            radius: 0.2,
+            metric: DroMetric::Wasserstein,
+        };
+        let mut ref_dro: Option<(usize, f32)> = None;
+        for t in 0..max_threshold {
+            let g = compute_multi_output_split_gain_dro(
+                &hist,
+                &grad_sq,
+                1,
+                t,
+                lambda_l1,
+                lambda_l2,
+                Some(&dro),
+            );
+            if g > 0.0 && ref_dro.is_none_or(|(_, bg)| g > bg) {
+                ref_dro = Some((t, g));
+            }
+        }
+        let fast_dro = find_best_multi_output_numeric_split(
+            &hist,
+            1,
+            max_threshold,
+            MultiOutputSplitCriterion::Dro {
+                grad_sq: &grad_sq,
+                lambda_l1,
+                lambda_l2,
+                dro_config: Some(&dro),
+            },
+            None,
+        )
+        .expect("dro split found");
+        let (ref_t, ref_g) = ref_dro.expect("ref dro split");
+        assert_eq!(fast_dro.threshold_bin, ref_t);
+        assert!(
+            (fast_dro.gain - ref_g).abs() < 1e-5,
+            "dro gain mismatch: fast={} ref={ref_g}",
+            fast_dro.gain
+        );
+
+        // Morph parity (post-warmup with balance penalty active)
+        let cfg = MorphConfig {
+            morph_warmup_iters: 0,
+            balance_penalty: true,
+            ..MorphConfig::default()
+        };
+        let pre = MorphPrecomputed::for_iteration(25, 100, &cfg);
+        let grad_means = [-0.1_f32, 0.05, 0.2];
+        let grad_stds = [0.8_f32, 1.1, 0.6];
+        let mut ref_morph: Option<(usize, f32)> = None;
+        for t in 0..max_threshold {
+            let g = compute_multi_output_split_gain_morph(
+                &hist,
+                1,
+                t,
+                lambda_l2,
+                eps,
+                &cfg,
+                &pre,
+                25,
+                100,
+                &grad_means,
+                &grad_stds,
+            );
+            if g > 0.0 && ref_morph.is_none_or(|(_, bg)| g > bg) {
+                ref_morph = Some((t, g));
+            }
+        }
+        let fast_morph = find_best_multi_output_numeric_split(
+            &hist,
+            1,
+            max_threshold,
+            MultiOutputSplitCriterion::Morph {
+                lambda_l2,
+                eps,
+                config: &cfg,
+                precomputed: &pre,
+                iteration: 25,
+                total_iterations: 100,
+                grad_means: &grad_means,
+                grad_stds: &grad_stds,
+            },
+            None,
+        )
+        .expect("morph split found");
+        let (ref_t, ref_g) = ref_morph.expect("ref morph split");
+        assert_eq!(fast_morph.threshold_bin, ref_t);
+        assert!(
+            (fast_morph.gain - ref_g).abs() < 1e-5,
+            "morph gain mismatch: fast={} ref={ref_g}",
+            fast_morph.gain
+        );
     }
 }

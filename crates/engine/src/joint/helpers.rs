@@ -71,6 +71,7 @@ pub(super) fn effective_dro_config(params: &TrainParams) -> Option<&alloygbm_cor
 /// joint trainer's "more rows wins" heuristic). Skipping them under-estimates
 /// the penalty by exactly the missing-row contribution to factor load; this is
 /// a deterministic conservative choice and matches the documented bias.
+#[cfg(test)]
 pub(super) fn accumulate_factor_sums_for_threshold(
     binned: &BinnedMatrix,
     exposures: &alloygbm_core::FactorExposureMatrix,

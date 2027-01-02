@@ -3655,3 +3655,218 @@ fn joint_exposure_penalty_shrinks_factor_exposure_smoothly() {
         "expected |corr(pred, f0)| to shrink monotonically: c0={c0:.4}, c2={c2:.4}, c20={c20:.4}"
     );
 }
+
+#[test]
+fn prefix_split_penalty_matches_reference_threshold_scan() {
+    use alloygbm_core::{BinnedMatrix, FactorExposureMatrix, MISSING_BIN_U8};
+    let n_rows = 48usize;
+    let feature_count = 2usize;
+    let n_outputs = 3usize;
+    let n_factors = 2usize;
+    let n_bins = 256usize;
+
+    let mut bins = Vec::with_capacity(n_rows * feature_count);
+    let mut exposures = Vec::with_capacity(n_rows * n_factors);
+    let mut packed_g = Vec::with_capacity(n_rows * n_outputs);
+    let mut packed_h = Vec::with_capacity(n_rows * n_outputs);
+    let mut seed = 0x5EED_CAFE_u32;
+    let mut next_u32 = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed
+    };
+    for r in 0..n_rows {
+        let b0 = if r % 11 == 0 {
+            MISSING_BIN_U8
+        } else {
+            ((next_u32() % 18) * 2) as u8
+        };
+        let b1 = (next_u32() % 12) as u8;
+        bins.push(b0);
+        bins.push(b1);
+        for _ in 0..n_factors {
+            exposures.push(((next_u32() >> 8) as f32 / (1u32 << 23) as f32) - 1.0);
+        }
+        for _ in 0..n_outputs {
+            let g = (((next_u32() >> 8) as f32 / (1u32 << 23) as f32) - 1.0) * 2.0
+                + if b0 < 16 { 1.5 } else { -1.5 };
+            packed_g.push(g);
+            packed_h.push(0.5 + (next_u32() % 100) as f32 / 100.0);
+        }
+    }
+    let binned = BinnedMatrix::new(n_rows, feature_count, 254, bins.clone()).expect("binned");
+    let exp_mat = FactorExposureMatrix::new(n_rows, n_factors, exposures).expect("exposures");
+    let rows: Vec<u32> = (0..n_rows as u32).collect();
+
+    let mut hist =
+        crate::shared_histogram::MultiOutputHistogram::new(feature_count, n_bins, n_outputs);
+    let col0: Vec<u8> = (0..n_rows).map(|r| bins[r * feature_count]).collect();
+    crate::shared_histogram::build_multi_output_histogram_inplace(
+        &mut hist, 0, &col0, &packed_g, &packed_h, n_outputs,
+    );
+
+    let factor_penalty = 0.25_f32;
+    let lambda_l1 = 0.05_f32;
+    let lambda_l2 = 1.0_f32;
+    let eps = crate::LEAF_EPSILON;
+
+    // Reference O(B^2 * K + B * n_rows * F) scan
+    let mut ref_best: Option<(usize, f32)> = None;
+    for t in 0..254 {
+        let base =
+            crate::shared_histogram::compute_multi_output_split_gain(&hist, 0, t, lambda_l2, eps);
+        let (leaf_l, leaf_r) = crate::shared_histogram::derive_kvec_leaves_from_threshold_histogram(
+            &hist, 0, t, lambda_l2, eps, lambda_l1, None,
+        );
+        let (left_sums, right_sums) = super::helpers::accumulate_factor_sums_for_threshold(
+            &binned, &exp_mat, &rows, 0, t as u8, None,
+        );
+        let pen = crate::shared_histogram::compute_multi_output_factor_split_penalty(
+            &left_sums,
+            &right_sums,
+            &leaf_l,
+            &leaf_r,
+            factor_penalty,
+            rows.len(),
+        );
+        let gain = base - pen;
+        if gain > 0.0 && ref_best.is_none_or(|(_, bg)| gain > bg) {
+            ref_best = Some((t, gain));
+        }
+    }
+
+    let fast = crate::shared_histogram::find_best_multi_output_numeric_split(
+        &hist,
+        0,
+        254,
+        crate::shared_histogram::MultiOutputSplitCriterion::Standard { lambda_l2, eps },
+        Some(
+            crate::shared_histogram::MultiOutputNumericFactorPenaltyContext {
+                binned_matrix: &binned,
+                exposures: &exp_mat,
+                row_indices: &rows,
+                factor_penalty,
+                lambda_l1,
+                lambda_l2,
+                eps,
+                dro_config: None,
+            },
+        ),
+    )
+    .expect("split found");
+    let (ref_t, ref_g) = ref_best.expect("ref split found");
+    assert_eq!(fast.threshold_bin, ref_t);
+    let tol = 1e-5_f32.max(1e-5 * ref_g.abs());
+    assert!(
+        (fast.gain - ref_g).abs() < tol,
+        "split_penalty gain mismatch: fast={} ref={ref_g} tol={tol}",
+        fast.gain
+    );
+}
+
+#[test]
+fn joint_parallel_split_scan_is_deterministic_levelwise_and_leafwise() {
+    use alloygbm_core::{BinnedMatrix, GradientPair, TrainParams, TreeGrowth};
+    // feature_count (64) * active_bins (64) * n_outputs (5) = 20_480 >= 16_384
+    let n_rows = 128usize;
+    let feature_count = 64usize;
+    let n_outputs = 5usize;
+    let mut seed = 0xCAFE_BABE_u32;
+    let mut next_u32 = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed
+    };
+    let mut bins = Vec::with_capacity(n_rows * feature_count);
+    for _ in 0..n_rows * feature_count {
+        bins.push(((next_u32() >> 16) % 64) as u8);
+    }
+    let binned = BinnedMatrix::new(n_rows, feature_count, 63, bins.clone()).expect("binned");
+    let grads: Vec<Vec<GradientPair>> = (0..n_outputs)
+        .map(|_| {
+            (0..n_rows)
+                .map(|r| {
+                    let x = if bins[r * feature_count] < 32 {
+                        -2.0_f32
+                    } else {
+                        2.0_f32
+                    };
+                    GradientPair {
+                        grad: x + (((next_u32() >> 8) as f32 / (1u32 << 23) as f32) - 1.0) * 0.05,
+                        hess: 1.0,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
+    for growth in [TreeGrowth::Level, TreeGrowth::Leaf] {
+        let params = TrainParams {
+            max_depth: 2,
+            min_data_in_leaf: 4,
+            tree_growth: growth,
+            ..TrainParams::default()
+        };
+        let a = if growth == TreeGrowth::Level {
+            super::build_round::build_joint_round_inner(
+                &params,
+                &binned,
+                &grads,
+                n_outputs,
+                &[],
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("level a")
+        } else {
+            super::build_round::build_joint_round_leafwise(
+                &params,
+                &binned,
+                &grads,
+                n_outputs,
+                4,
+                &[],
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("leaf a")
+        };
+        let b = if growth == TreeGrowth::Level {
+            super::build_round::build_joint_round_inner(
+                &params,
+                &binned,
+                &grads,
+                n_outputs,
+                &[],
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("level b")
+        } else {
+            super::build_round::build_joint_round_leafwise(
+                &params,
+                &binned,
+                &grads,
+                n_outputs,
+                4,
+                &[],
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("leaf b")
+        };
+        assert_eq!(a.stumps.len(), b.stumps.len());
+        assert!(!a.stumps.is_empty());
+        for (sa, sb) in a.stumps.iter().zip(b.stumps.iter()) {
+            assert_eq!(sa.split.feature_index, sb.split.feature_index);
+            assert_eq!(sa.split.threshold_bin, sb.split.threshold_bin);
+            assert_eq!(sa.split.gain.to_bits(), sb.split.gain.to_bits());
+        }
+    }
+}
