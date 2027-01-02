@@ -72,6 +72,8 @@ fn train_regression_artifact_impl(
         None,  // eras
         None,  // benchmark
         None,  // round_observer
+        None,  // init_score
+        None,  // eval_init_score
     )
     .map(|result| result.artifact_bytes)
 }
@@ -495,6 +497,7 @@ fn fixture_params() -> TrainParams {
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
         era_split_config: None,
+        ..TrainParams::default()
     }
 }
 
@@ -787,6 +790,8 @@ fn train_bridge_pre_target_categorical_encoding_matches_engine_residualized_targ
         None, // eras
         None, // benchmark
         None, // round_observer
+        None, // init_score
+        None, // eval_init_score
     )
     .expect("bridge training succeeds")
     .artifact_bytes;

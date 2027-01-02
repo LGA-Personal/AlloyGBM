@@ -53,6 +53,30 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         ));
     }
 
+    if !(0.0..=1.0).contains(&params.colsample_bylevel) || params.colsample_bylevel == 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "colsample_bylevel must be in (0.0, 1.0]".to_string(),
+        ));
+    }
+
+    if !params.cat_l2.is_finite() || params.cat_l2 < 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "cat_l2 must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if !params.cat_smooth.is_finite() || params.cat_smooth < 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "cat_smooth must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if params.min_data_per_group == 0 {
+        return Err(CoreError::InvalidConfig(
+            "min_data_per_group must be >= 1".to_string(),
+        ));
+    }
+
     if let Some(strength) = params.split_noise_strength
         && !(strength.is_finite() && strength >= 0.0)
     {

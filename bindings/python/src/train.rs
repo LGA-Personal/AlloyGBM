@@ -227,6 +227,8 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     eras: Option<Vec<i64>>,
     benchmark: Option<alloygbm_engine::BenchmarkOrthogonalConfig>,
     round_observer: Option<std::sync::Arc<dyn alloygbm_engine::RoundObserver>>,
+    init_score: Option<Vec<f32>>,
+    eval_init_score: Option<Vec<f32>>,
 ) -> Result<NativeTrainingResult, EngineError> {
     if !matches!(feature_bundling, "off" | "exact") {
         return Err(EngineError::InvalidConfig(format!(
@@ -608,7 +610,8 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
         .with_categorical_features(native_cat_infos.clone())
         .with_neutralization_skip_cols(neutralization_skip_cols)
         .with_fit_time_limit_seconds(remaining)?
-        .with_round_observer(round_observer);
+        .with_round_observer(round_observer)
+        .with_init_scores(init_score, eval_init_score)?;
     if let Some(era_values) = eras {
         trainer = trainer.with_era_ids(era_values);
     }
@@ -1259,6 +1262,8 @@ pub(crate) fn train_regression_artifact(
                 eras,
                 None, // benchmark
                 None, // round_observer
+                None, // init_score
+                None, // eval_init_score
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -1527,6 +1532,8 @@ pub(crate) fn train_regression_artifact_dense(
                 eras,
                 None, // benchmark
                 None, // round_observer
+                None, // init_score
+                None, // eval_init_score
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -1643,7 +1650,15 @@ pub(crate) fn train_regression_artifact_dense(
     benchmark_budget=None::<Vec<f32>>,
     benchmark_target_corr=None::<f32>,
     benchmark_split_penalty=None::<Vec<f32>>,
-    round_callback=None::<Py<PyAny>>
+    round_callback=None::<Py<PyAny>>,
+    colsample_bylevel=1.0,
+    extra_trees=false,
+    cat_l2=0.0,
+    cat_smooth=0.0,
+    min_data_per_group=1,
+    max_cat_to_onehot=0,
+    init_score=None::<Vec<f32>>,
+    eval_init_score=None::<Vec<f32>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_with_summary(
@@ -1757,6 +1772,14 @@ pub(crate) fn train_regression_artifact_with_summary(
     benchmark_target_corr: Option<f32>,
     benchmark_split_penalty: Option<Vec<f32>>,
     round_callback: Option<Py<PyAny>>,
+    colsample_bylevel: f32,
+    extra_trees: bool,
+    cat_l2: f32,
+    cat_smooth: f32,
+    min_data_per_group: usize,
+    max_cat_to_onehot: usize,
+    init_score: Option<Vec<f32>>,
+    eval_init_score: Option<Vec<f32>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
     let benchmark_config = parse_benchmark_config(
@@ -1861,6 +1884,12 @@ pub(crate) fn train_regression_artifact_with_summary(
         era_split_beta,
         era_split_directional_power,
     )?;
+    params.colsample_bylevel = colsample_bylevel;
+    params.extra_trees = extra_trees;
+    params.cat_l2 = cat_l2;
+    params.cat_smooth = cat_smooth;
+    params.min_data_per_group = min_data_per_group;
+    params.max_cat_to_onehot = max_cat_to_onehot;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -1940,6 +1969,8 @@ pub(crate) fn train_regression_artifact_with_summary(
                 eras,
                 benchmark_config,
                 engine_round_observer,
+                init_score,
+                eval_init_score,
             )
             .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
         })
@@ -2127,7 +2158,15 @@ mod tests {
     benchmark_budget=None::<Vec<f32>>,
     benchmark_target_corr=None::<f32>,
     benchmark_split_penalty=None::<Vec<f32>>,
-    round_callback=None::<Py<PyAny>>
+    round_callback=None::<Py<PyAny>>,
+    colsample_bylevel=1.0,
+    extra_trees=false,
+    cat_l2=0.0,
+    cat_smooth=0.0,
+    min_data_per_group=1,
+    max_cat_to_onehot=0,
+    init_score=None::<Vec<f32>>,
+    eval_init_score=None::<Vec<f32>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense_with_summary(
@@ -2244,6 +2283,14 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     benchmark_target_corr: Option<f32>,
     benchmark_split_penalty: Option<Vec<f32>>,
     round_callback: Option<Py<PyAny>>,
+    colsample_bylevel: f32,
+    extra_trees: bool,
+    cat_l2: f32,
+    cat_smooth: f32,
+    min_data_per_group: usize,
+    max_cat_to_onehot: usize,
+    init_score: Option<Vec<f32>>,
+    eval_init_score: Option<Vec<f32>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
     let benchmark_config = parse_benchmark_config(
@@ -2348,6 +2395,12 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         era_split_beta,
         era_split_directional_power,
     )?;
+    params.colsample_bylevel = colsample_bylevel;
+    params.extra_trees = extra_trees;
+    params.cat_l2 = cat_l2;
+    params.cat_smooth = cat_smooth;
+    params.min_data_per_group = min_data_per_group;
+    params.max_cat_to_onehot = max_cat_to_onehot;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -2408,6 +2461,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
                 eras,
                 benchmark_config,
                 engine_round_observer,
+                init_score,
+                eval_init_score,
             )
             .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
         })
@@ -2555,7 +2610,15 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     benchmark_budget=None::<Vec<f32>>,
     benchmark_target_corr=None::<f32>,
     benchmark_split_penalty=None::<Vec<f32>>,
-    round_callback=None::<Py<PyAny>>
+    round_callback=None::<Py<PyAny>>,
+    colsample_bylevel=1.0,
+    extra_trees=false,
+    cat_l2=0.0,
+    cat_smooth=0.0,
+    min_data_per_group=1,
+    max_cat_to_onehot=0,
+    init_score=None::<Vec<f32>>,
+    eval_init_score=None::<Vec<f32>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
@@ -2672,6 +2735,14 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     benchmark_target_corr: Option<f32>,
     benchmark_split_penalty: Option<Vec<f32>>,
     round_callback: Option<Py<PyAny>>,
+    colsample_bylevel: f32,
+    extra_trees: bool,
+    cat_l2: f32,
+    cat_smooth: f32,
+    min_data_per_group: usize,
+    max_cat_to_onehot: usize,
+    init_score: Option<Vec<f32>>,
+    eval_init_score: Option<Vec<f32>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
     let benchmark_config = parse_benchmark_config(
@@ -2782,6 +2853,12 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         era_split_beta,
         era_split_directional_power,
     )?;
+    params.colsample_bylevel = colsample_bylevel;
+    params.extra_trees = extra_trees;
+    params.cat_l2 = cat_l2;
+    params.cat_smooth = cat_smooth;
+    params.min_data_per_group = min_data_per_group;
+    params.max_cat_to_onehot = max_cat_to_onehot;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -2842,6 +2919,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
                 eras,
                 benchmark_config,
                 engine_round_observer,
+                init_score,
+                eval_init_score,
             )
             .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
         })

@@ -10979,9 +10979,12 @@ fn colsample_bynode_keeps_feature_empty_draw_falls_back() {
             None,
             Some(crate::colsample::ColsampleBynode {
                 rate: 0.01,
+                bylevel_rate: 1.0,
                 seed: 3,
+                round_index: 0,
             }),
             node_id,
+            0,
         );
         let kept = filtered.map(|b| b.feature_count()).unwrap_or(4);
         assert!(

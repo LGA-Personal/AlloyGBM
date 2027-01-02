@@ -2446,6 +2446,7 @@ mod tests {
             multiclass_sketch: alloygbm_core::MulticlassSketch::None,
             multiclass_sketch_dim: 5,
             era_split_config: None,
+            ..TrainParams::default()
         }
     }
 

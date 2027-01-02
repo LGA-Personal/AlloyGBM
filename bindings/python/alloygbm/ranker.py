@@ -203,6 +203,8 @@ class GBMRanker(_GBMEstimatorCore):
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
         callbacks: object | None = None,
+        init_score: object | None = None,
+        eval_init_score: object | None = None,
     ) -> "GBMRanker":
         """Fit the ranker.
 
@@ -273,6 +275,16 @@ class GBMRanker(_GBMEstimatorCore):
             sw_arr = np.asarray(sample_weight, dtype=np.float32).ravel()
             sorted_sample_weight = sw_arr[sort_idx]
 
+        # Sort init_score to match if present.
+        sorted_init_score = None
+        if init_score is not None:
+            is_arr = np.asarray(init_score, dtype=np.float32).ravel()
+            if len(is_arr) != len(sort_idx):
+                raise ValueError(
+                    f"init_score length {len(is_arr)} must match X row count {len(sort_idx)}"
+                )
+            sorted_init_score = is_arr[sort_idx]
+
         # Sort time_index to match if present.
         sorted_time_index = None
         if time_index is not None:
@@ -305,6 +317,7 @@ class GBMRanker(_GBMEstimatorCore):
         sorted_eval_group = eval_group
         sorted_eval_sample_weight = eval_sample_weight
         sorted_eval_time_index = eval_time_index
+        sorted_eval_init_score = eval_init_score
 
         if eval_set is not None:
             if eval_group is None:
@@ -332,6 +345,14 @@ class GBMRanker(_GBMEstimatorCore):
                 eti_arr = np.asarray(eval_time_index).ravel()
                 sorted_eval_time_index = eti_arr[eval_sort_idx]
 
+            if eval_init_score is not None:
+                eis_arr = np.asarray(eval_init_score, dtype=np.float32).ravel()
+                if len(eis_arr) != len(eval_sort_idx):
+                    raise ValueError(
+                        f"eval_init_score length {len(eis_arr)} must match eval X row count {len(eval_sort_idx)}"
+                    )
+                sorted_eval_init_score = eis_arr[eval_sort_idx]
+
         # Delegate to GBMRegressor.fit which uses self._objective_name().
         super().fit(
             X_sorted,
@@ -350,6 +371,8 @@ class GBMRanker(_GBMEstimatorCore):
             eval_metric=eval_metric,
             factor_exposures=sorted_factor_exposures,
             callbacks=callbacks,
+            init_score=sorted_init_score,
+            eval_init_score=sorted_eval_init_score,
         )
         return self
 

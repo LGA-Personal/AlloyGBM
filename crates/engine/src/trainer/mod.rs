@@ -68,6 +68,8 @@ pub struct Trainer {
     era_ids: Option<Vec<i64>>,
     round_observer: Option<RoundObserverHandle>,
     benchmark: Option<crate::BenchmarkOrthogonalConfig>,
+    init_score: Option<Vec<f32>>,
+    eval_init_score: Option<Vec<f32>>,
 }
 
 /// Shared handle to a [`RoundObserver`]. Equality is identity, so two
@@ -500,7 +502,41 @@ impl Trainer {
             era_ids: None,
             round_observer: None,
             benchmark: None,
+            init_score: None,
+            eval_init_score: None,
         })
+    }
+
+    /// Set optional per-row initial margins (`init_score`) and validation
+    /// initial margins (`eval_init_score`).
+    ///
+    /// When set, the model's scalar baseline is set to `0.0` and boosting
+    /// starts from `init_score` (length `n_train` for single-output, or
+    /// `n_train * num_classes` row-major for multiclass). At prediction time
+    /// the caller adds the base model's margin to the residual model's raw
+    /// prediction (LightGBM / XGBoost `base_margin` semantics).
+    pub fn with_init_scores(
+        mut self,
+        init_score: Option<Vec<f32>>,
+        eval_init_score: Option<Vec<f32>>,
+    ) -> EngineResult<Self> {
+        if let Some(ref scores) = init_score
+            && scores.iter().any(|v| !v.is_finite())
+        {
+            return Err(EngineError::InvalidConfig(
+                "init_score must contain only finite values".to_string(),
+            ));
+        }
+        if let Some(ref scores) = eval_init_score
+            && scores.iter().any(|v| !v.is_finite())
+        {
+            return Err(EngineError::InvalidConfig(
+                "eval_init_score must contain only finite values".to_string(),
+            ));
+        }
+        self.init_score = init_score;
+        self.eval_init_score = eval_init_score;
+        Ok(self)
     }
 
     /// Call `observer` after every accepted boosting round (single-output and
@@ -1480,7 +1516,11 @@ impl Trainer {
                 ws.initial_dart_tree_weights,
             )
         } else {
-            let baselines = objective.initial_predictions();
+            let baselines = if self.init_score.is_some() {
+                vec![0.0_f32; k]
+            } else {
+                objective.initial_predictions()
+            };
             let class_stumps: Vec<Vec<TrainedStump>> = vec![Vec::new(); k];
             (
                 baselines,
@@ -1493,7 +1533,24 @@ impl Trainer {
         };
 
         let n = dataset.row_count();
-        let mut class_predictions: Vec<Vec<f32>> = baselines.iter().map(|&b| vec![b; n]).collect();
+        let mut class_predictions: Vec<Vec<f32>> = if let Some(ref init_scores) = self.init_score {
+            if init_scores.len() != n * k {
+                return Err(EngineError::InvalidConfig(format!(
+                    "multiclass init_score length {} must equal n_rows * num_classes ({})",
+                    init_scores.len(),
+                    n * k
+                )));
+            }
+            let mut preds = vec![vec![0.0_f32; n]; k];
+            for row in 0..n {
+                for class_k in 0..k {
+                    preds[class_k][row] = init_scores[row * k + class_k];
+                }
+            }
+            preds
+        } else {
+            baselines.iter().map(|&b| vec![b; n]).collect()
+        };
 
         // If warm-starting, apply prior-model stumps to prediction arrays
         if round_index_offset > 0 {
@@ -1513,12 +1570,29 @@ impl Trainer {
         let mut stumps_per_round_per_class: Vec<Vec<usize>> = Vec::new();
 
         // Validation predictions
-        let mut validation_class_predictions: Option<Vec<Vec<f32>>> = validation.map(|v| {
-            baselines
-                .iter()
-                .map(|&b| vec![b; v.dataset.row_count()])
-                .collect()
-        });
+        let mut validation_class_predictions: Option<Vec<Vec<f32>>> = if let Some(v) = validation {
+            let v_n = v.dataset.row_count();
+            if let Some(ref eval_scores) = self.eval_init_score {
+                if eval_scores.len() != v_n * k {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "multiclass eval_init_score length {} must equal n_val * num_classes ({})",
+                        eval_scores.len(),
+                        v_n * k
+                    )));
+                }
+                let mut preds = vec![vec![0.0_f32; v_n]; k];
+                for row in 0..v_n {
+                    for class_k in 0..k {
+                        preds[class_k][row] = eval_scores[row * k + class_k];
+                    }
+                }
+                Some(preds)
+            } else {
+                Some(baselines.iter().map(|&b| vec![b; v_n]).collect())
+            }
+        } else {
+            None
+        };
         // Apply warm-start stumps to validation predictions too
         if round_index_offset > 0
             && let Some(validation_ref) = validation
@@ -3032,7 +3106,12 @@ impl Trainer {
                 warm_start.initial_dart_tree_weights,
             )
         } else {
-            (fit_contract.baseline_prediction, Vec::new(), 0, None, None)
+            let baseline = if self.init_score.is_some() {
+                0.0_f32
+            } else {
+                fit_contract.baseline_prediction
+            };
+            (baseline, Vec::new(), 0, None, None)
         };
         let monotone_constraints_active =
             has_active_monotone_constraints(&self.params.monotone_constraints);
@@ -3091,7 +3170,18 @@ impl Trainer {
             &active_dataset.matrix.values as &[f32],
             active_dataset.matrix.feature_count,
         ));
-        let mut predictions = vec![baseline_prediction; active_dataset.row_count()];
+        let mut predictions = if let Some(ref init_scores) = self.init_score {
+            if init_scores.len() != active_dataset.row_count() {
+                return Err(EngineError::InvalidConfig(format!(
+                    "init_score length {} must equal training row count {}",
+                    init_scores.len(),
+                    active_dataset.row_count()
+                )));
+            }
+            init_scores.clone()
+        } else {
+            vec![baseline_prediction; active_dataset.row_count()]
+        };
         if !initial_stumps.is_empty() {
             apply_tree_to_binned_predictions(
                 &mut predictions,
@@ -3102,7 +3192,18 @@ impl Trainer {
         }
         let mut candidate_predictions = predictions.clone();
         let mut validation_predictions = if let Some(validation_ref) = validation {
-            let mut vp = vec![baseline_prediction; validation_ref.dataset.row_count()];
+            let mut vp = if let Some(ref eval_scores) = self.eval_init_score {
+                if eval_scores.len() != validation_ref.dataset.row_count() {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "eval_init_score length {} must equal validation row count {}",
+                        eval_scores.len(),
+                        validation_ref.dataset.row_count()
+                    )));
+                }
+                eval_scores.clone()
+            } else {
+                vec![baseline_prediction; validation_ref.dataset.row_count()]
+            };
             if !initial_stumps.is_empty() {
                 apply_tree_to_binned_predictions(
                     &mut vp,
@@ -3539,10 +3640,13 @@ impl Trainer {
                 round_split_options.l2_lambda += lambda;
             }
             let raw_fv = &active_dataset.matrix.values;
-            let colsample_bynode =
-                (self.params.colsample_bynode < 1.0).then_some(crate::colsample::ColsampleBynode {
+            let colsample_bynode = (self.params.colsample_bynode < 1.0
+                || self.params.colsample_bylevel < 1.0)
+                .then_some(crate::colsample::ColsampleBynode {
                     rate: self.params.colsample_bynode,
+                    bylevel_rate: self.params.colsample_bylevel,
                     seed: self.params.seed,
+                    round_index: effective_round_index as u64,
                 });
             let (mut candidate_round_stumps, round_rejection_reason) =
                 profile.time(ProfileStage::TreeBuild, || -> EngineResult<_> {

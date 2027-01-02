@@ -149,6 +149,13 @@ pub(crate) fn split_selection_options_with_controls(
             .dro_config
             .filter(|config| params.leaf_solver == LeafSolverKind::Dro && config.radius > 0.0),
         missing_bin_index: binned_matrix.missing_bin() as usize,
+        extra_trees_seed: params
+            .extra_trees
+            .then_some(params.seed ^ 0x517C_C1B7_2722_0A95),
+        cat_l2: params.cat_l2,
+        cat_smooth: params.cat_smooth,
+        min_data_per_group: params.min_data_per_group,
+        max_cat_to_onehot: params.max_cat_to_onehot,
     };
     let mut auto_split_l2_applied = false;
     if !user_set_regularization {

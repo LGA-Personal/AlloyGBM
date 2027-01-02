@@ -121,6 +121,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         time_limit: float | None = None,
         callbacks: object | None = None,
         benchmark: object | None = None,
+        init_score: object | None = None,
+        eval_init_score: object | None = None,
     ) -> "GBMClassifier":
         """Fit the classifier.
 
@@ -205,6 +207,13 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
                 "silently ignored. Use col_subsample for per-tree feature sampling, "
                 "or set colsample_bynode=1.0."
             )
+        if self._is_multiclass and float(getattr(self, "colsample_bylevel", 1.0)) < 1.0:
+            raise ValueError(
+                "colsample_bylevel is not supported for multiclass classification "
+                f"(detected {self._num_classes_for_training} classes); it would be "
+                "silently ignored. Use col_subsample for per-tree feature sampling, "
+                "or set colsample_bylevel=1.0."
+            )
 
         # v0.10.1: multiclass GOSS (per-row score `s_i = sum_k |g_{i,k}|`,
         # LightGBM convention) and multiclass DART (per-class dropout
@@ -251,6 +260,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             time_limit=remaining,
             callbacks=callbacks,
             benchmark=benchmark,
+            init_score=init_score,
+            eval_init_score=eval_init_score,
         )
         self.classes_ = np.asarray(sorted_classes)
         self.n_classes_ = n_classes
