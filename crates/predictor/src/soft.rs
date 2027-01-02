@@ -353,17 +353,11 @@ impl SoftForest {
         if self.categorical[node] {
             let start = self.bitset_offsets[node] as usize;
             let stop = self.bitset_offsets[node + 1] as usize;
-            let cat = x as i64;
-            let left = if cat < 0 {
-                self.default_left[node]
-            } else {
-                let byte = (cat / 8) as usize;
-                if start + byte < stop {
-                    self.bitsets[start + byte] & (1 << (cat % 8)) != 0
-                } else {
-                    self.default_left[node]
-                }
-            };
+            let left = crate::categorical_goes_left(
+                x,
+                &self.bitsets[start..stop],
+                self.default_left[node],
+            );
             return if left { 1.0 } else { 0.0 };
         }
         let t = self.threshold[node];

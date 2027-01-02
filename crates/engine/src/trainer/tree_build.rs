@@ -1040,17 +1040,15 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
     morph: Option<MorphTreeContext<'_>>,
     era: Option<EraTreeContext<'_>>,
     raw_feature_values: &[f32],
+    feature_scaler: Option<&LinearFeatureScaler>,
     factor_exposures: Option<&FactorExposureMatrix>,
     benchmark_split: Option<&BenchmarkSplitRound<'_>>,
     colsample_bynode: Option<ColsampleBynode>,
 ) -> EngineResult<(Vec<TrainedStump>, IterationStopReason)> {
     let mut candidate_round_stumps = Vec::new();
     let mut round_rejection_reason = IterationStopReason::NoSplitCandidate;
-    let feature_scaler = LinearFeatureScaler::from_raw_matrix(
-        raw_feature_values,
-        binned_matrix.row_count,
-        binned_matrix.feature_count,
-    );
+    let empty_scaler = LinearFeatureScaler::identity(0);
+    let feature_scaler = feature_scaler.unwrap_or(&empty_scaler);
     let root_node_id = encode_tree_node_id(round_index, 0)?;
     let root_node = NodeSlice::new(root_node_id, root_row_indices)?;
     let root_histograms = backend.build_histograms_with_execution(
@@ -1129,7 +1127,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
             morph,
             era,
             raw_feature_values,
-            feature_scaler: &feature_scaler,
+            feature_scaler,
             factor_exposures,
             benchmark_split,
             constraint_index: constraint_index.as_ref(),
@@ -1338,17 +1336,15 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
     morph: Option<MorphTreeContext<'_>>,
     era: Option<EraTreeContext<'_>>,
     raw_feature_values: &[f32],
+    feature_scaler: Option<&LinearFeatureScaler>,
     factor_exposures: Option<&FactorExposureMatrix>,
     benchmark_split: Option<&BenchmarkSplitRound<'_>>,
     colsample_bynode: Option<ColsampleBynode>,
 ) -> EngineResult<(Vec<TrainedStump>, IterationStopReason)> {
     let max_leaves = controls.max_leaves.unwrap_or(usize::MAX);
     let max_depth = params.tree_depth_limit();
-    let feature_scaler = LinearFeatureScaler::from_raw_matrix(
-        raw_feature_values,
-        binned_matrix.row_count,
-        binned_matrix.feature_count,
-    );
+    let empty_scaler = LinearFeatureScaler::identity(0);
+    let feature_scaler = feature_scaler.unwrap_or(&empty_scaler);
 
     // Build root histograms and find best split.
     let root_node_id = encode_tree_node_id(round_index, 0)?;
@@ -1405,7 +1401,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         controls.min_split_gain,
         root_factor_context.as_ref(),
         raw_feature_values,
-        &feature_scaler,
+        feature_scaler,
         0.0,
         None,
         controls.max_abs_leaf_value,
@@ -1635,7 +1631,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                         split.threshold_bin,
                         split.default_left,
                         &regressor_features,
-                        &feature_scaler,
+                        feature_scaler,
                         &partition.left_row_indices,
                         &partition.right_row_indices,
                         scheduled_lr,
@@ -1883,7 +1879,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 controls.min_split_gain,
                 smaller_factor_context.as_ref(),
                 raw_feature_values,
-                &feature_scaler,
+                feature_scaler,
                 smaller_parent_val,
                 smaller_parent_ll.as_ref(),
                 controls.max_abs_leaf_value,
@@ -1943,7 +1939,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 controls.min_split_gain,
                 larger_factor_context.as_ref(),
                 raw_feature_values,
-                &feature_scaler,
+                feature_scaler,
                 larger_parent_val,
                 larger_parent_ll.as_ref(),
                 controls.max_abs_leaf_value,

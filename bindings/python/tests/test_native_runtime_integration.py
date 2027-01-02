@@ -158,6 +158,8 @@ class NativeRuntimeIntegrationTests(unittest.TestCase):
         info = self.alloygbm.native_runtime_info()
         self.assertEqual(info.name, "alloygbm")
         self.assertRegex(info.version, re.compile(r"^\d+\.\d+\.\d+"))
+        self.assertIn(info.compiled_simd, {"avx2", "sse2", "neon", "scalar"})
+        self.assertIs(type(info.runtime_avx2), bool)
 
     def test_native_extension_exposes_build_provenance(self) -> None:
         commit, dirty = self.alloygbm._alloygbm._build_provenance()

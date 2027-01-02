@@ -1509,6 +1509,13 @@ impl Trainer {
             }
         }
         let mut class_candidate_predictions: Vec<Vec<f32>> = class_predictions.clone();
+        let feature_scaler = (self.params.leaf_model == LeafModelKind::Linear).then(|| {
+            alloygbm_core::LinearFeatureScaler::from_raw_matrix(
+                &dataset.matrix.values,
+                binned_matrix.row_count,
+                binned_matrix.feature_count,
+            )
+        });
         // Track stump counts per class at each round boundary for truncation
         let mut stumps_per_round_per_class: Vec<Vec<usize>> = Vec::new();
 
@@ -1934,30 +1941,37 @@ impl Trainer {
                     let backend =
                         &QuantizedHistogramBackend::new(backend, gradients, quantized.as_ref());
 
+                    let colsample_bynode = (self.params.colsample_bynode < 1.0).then_some(
+                        crate::colsample::ColsampleBynode {
+                            rate: self.params.colsample_bynode,
+                            seed: self
+                                .params
+                                .seed
+                                .wrapping_add((class_k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                        },
+                    );
                     let (round_stumps, _round_stop) =
                         if self.params.tree_growth == TreeGrowth::Leaf {
                             build_tree_leaf_wise(
-                        backend,
-                        binned_matrix,
+                                backend,
+                                binned_matrix,
                                 gradients,
-                        root_row_indices.clone(),
-                        effective_round,
-                        &feature_tiles,
-                        round_split_options,
-                        &self.params,
-                        &controls,
+                                root_row_indices.clone(),
+                                effective_round,
+                                &feature_tiles,
+                                round_split_options,
+                                &self.params,
+                                &controls,
                                 Some(candidate_predictions),
-                        &self.params.feature_weights,
+                                &self.params.feature_weights,
                                 &self.categorical_features,
                                 morph_tree_ctx,
                                 era_tree_ctx,
                                 raw_feature_values,
+                                feature_scaler.as_ref(),
                                 dataset.factor_exposures.as_ref(),
                                 None, // benchmark split penalty: single-output only
-                                // colsample_bynode is single-output-only in this PR;
-                                // the multiclass path stays unaffected regardless of
-                                // the configured rate (deferred parity follow-up).
-                                None,
+                                colsample_bynode,
                             )?
                         } else {
                             build_tree_level_wise(
@@ -1976,9 +1990,10 @@ impl Trainer {
                                 morph_tree_ctx,
                                 era_tree_ctx,
                                 raw_feature_values,
+                                feature_scaler.as_ref(),
                                 dataset.factor_exposures.as_ref(),
                                 None, // benchmark split penalty: single-output only
-                                None,
+                                colsample_bynode,
                             )?
                         };
 
@@ -2962,6 +2977,13 @@ impl Trainer {
             prepare_pre_target_training_dataset(&self.params, dataset)?
         };
         let active_dataset = owned_dataset.as_ref().unwrap_or(dataset);
+        let feature_scaler = (self.params.leaf_model == LeafModelKind::Linear).then(|| {
+            alloygbm_core::LinearFeatureScaler::from_raw_matrix(
+                &active_dataset.matrix.values,
+                binned_matrix.row_count,
+                binned_matrix.feature_count,
+            )
+        });
         let era_state = self.resolve_era_buckets(active_dataset)?;
         let era_tree_ctx =
             era_state
@@ -3592,6 +3614,7 @@ impl Trainer {
                             morph_tree_ctx,
                             era_tree_ctx,
                             raw_fv,
+                            feature_scaler.as_ref(),
                             active_dataset.factor_exposures.as_ref(),
                             benchmark_split_round.as_ref(),
                             colsample_bynode,
@@ -3613,6 +3636,7 @@ impl Trainer {
                             morph_tree_ctx,
                             era_tree_ctx,
                             raw_fv,
+                            feature_scaler.as_ref(),
                             active_dataset.factor_exposures.as_ref(),
                             benchmark_split_round.as_ref(),
                             colsample_bynode,
@@ -3650,10 +3674,15 @@ impl Trainer {
             }
 
             // Quantile leaf refinement re-fits leaves to the raw residuals,
-            // which would undo benchmark steering, so it is skipped then.
+            // which would undo benchmark steering, gradient neutralization, or
+            // DRO/non-standard leaf solvers, so skip it then. (Linear leaves
+            // remain enabled because refine_quantile_leaf_values updates only
+            // their intercept.)
             if let Some(alpha) = objective.quantile_alpha()
                 && !has_active_exposure_penalty(&self.params)
                 && !self.benchmark.as_ref().is_some_and(|b| b.steer_gradients)
+                && gradient_neutralization_config(&self.params).is_none()
+                && self.params.leaf_solver == alloygbm_core::LeafSolverKind::Standard
             {
                 let morph_scale_context = morph_state
                     .as_ref()
