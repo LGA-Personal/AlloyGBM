@@ -10,6 +10,7 @@ use alloygbm_engine::{
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod arena;
@@ -67,7 +68,8 @@ const SPARSE_WALK_COST: usize = 3;
 /// Number of interleaved bin copies used by the float histogram kernel to break
 /// same-bin FP store-to-load latency on large nodes.
 const FLOAT_INTERLEAVE_COPIES: usize = 4;
-const FLOAT_INTERLEAVE_MIN_ROWS: usize = 256;
+const FLOAT_INTERLEAVE_MIN_ROWS: usize = 1_024;
+const FLOAT_INTERLEAVE_MIN_ROWS_PER_BIN: usize = 32;
 const FLOAT_INTERLEAVE_MAX_BINS: usize = 1_024;
 
 /// Fixed chunking parameters for deterministic row-parallel histogram builds.
@@ -75,6 +77,13 @@ const FLOAT_INTERLEAVE_MAX_BINS: usize = 1_024;
 /// across `n_jobs`.
 const ROW_PARALLEL_MIN_ROWS: usize = 16_384;
 const ROW_PARALLEL_CHUNK_ROWS: usize = 8_192;
+const ROW_PARALLEL_MAX_FEATURES: usize = 8;
+
+fn experimental_float_histograms_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("ALLOYGBM_EXPERIMENT_FLOAT_HISTOGRAMS").as_deref() == Ok("1"))
+}
 
 /// Identifies one histogram build, so a thread's [`RowPositions`] knows
 /// whether it already holds that node's rows. Starts at 1: 0 marks a row
@@ -555,7 +564,10 @@ impl CpuBackend {
                             );
                         }
                         (Some(BinColumn::U8(column)), None) => {
-                            if node.row_indices.len() >= FLOAT_INTERLEAVE_MIN_ROWS
+                            if experimental_float_histograms_enabled()
+                                && node.row_indices.len() >= FLOAT_INTERLEAVE_MIN_ROWS
+                                && node.row_indices.len()
+                                    >= feature_bins * FLOAT_INTERLEAVE_MIN_ROWS_PER_BIN
                                 && feature_bins <= FLOAT_INTERLEAVE_MAX_BINS
                             {
                                 let needed = feature_bins * FLOAT_INTERLEAVE_COPIES;
@@ -582,7 +594,10 @@ impl CpuBackend {
                             }
                         }
                         (Some(BinColumn::U16(column)), None) => {
-                            if node.row_indices.len() >= FLOAT_INTERLEAVE_MIN_ROWS
+                            if experimental_float_histograms_enabled()
+                                && node.row_indices.len() >= FLOAT_INTERLEAVE_MIN_ROWS
+                                && node.row_indices.len()
+                                    >= feature_bins * FLOAT_INTERLEAVE_MIN_ROWS_PER_BIN
                                 && feature_bins <= FLOAT_INTERLEAVE_MAX_BINS
                             {
                                 let needed = feature_bins * FLOAT_INTERLEAVE_COPIES;
@@ -1020,7 +1035,13 @@ impl CpuBackend {
         // The same chunk boundaries and chunk reduction order are used whether
         // executing in parallel or sequentially, so histograms are bit-identical
         // across n_jobs and tile counts.
-        let use_row_chunks = node.row_indices.len() >= ROW_PARALLEL_MIN_ROWS
+        let selected_features: usize = feature_tiles
+            .iter()
+            .map(|tile| (tile.end_feature - tile.start_feature) as usize)
+            .sum();
+        let use_row_chunks = experimental_float_histograms_enabled()
+            && node.row_indices.len() >= ROW_PARALLEL_MIN_ROWS
+            && (selected_features <= ROW_PARALLEL_MAX_FEATURES || bin_count > 256)
             && binned_matrix.feature_bundle_map().is_none()
             && binned_matrix.has_col_major()
             && sparse_node.is_none();

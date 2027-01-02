@@ -5232,6 +5232,18 @@ fn row_parallel_float_histogram_is_bit_identical_across_threads() {
                 for (a, b) in v1.hess_sums().iter().zip(v4.hess_sums()) {
                     assert_eq!(a.to_bits(), b.to_bits(), "F={features} {label} hess bits");
                 }
+                for (a, b) in v1
+                    .grad_sq_sums()
+                    .unwrap()
+                    .iter()
+                    .zip(v4.grad_sq_sums().unwrap())
+                {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "F={features} {label} grad_sq bits"
+                    );
+                }
             }
         }
     }

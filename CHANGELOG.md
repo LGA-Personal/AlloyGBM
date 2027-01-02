@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Add opt-in Era Split feature screening with `era_screen_top_q` and
+  `era_split_max_depth` for capping the depth of era-aware scoring. Screening
+  can skip the feature that would win the full era scan, or miss a valid split.
+- Add experimental float histogram kernels behind
+  `ALLOYGBM_EXPERIMENT_FLOAT_HISTOGRAMS=1`. Their summation order can change
+  fitted models, and throughput depends on the data shape and thread count.
+
 ## 1.2.0 (2026-12-31)
 
 ### Added

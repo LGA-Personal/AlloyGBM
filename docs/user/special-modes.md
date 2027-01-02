@@ -163,6 +163,12 @@ minimum number of eras with rows on both sides of a split. Agreement is
 computed over those active eras only, so deep nodes that span few eras reach
 full agreement more easily.
 
+`era_screen_top_q` keeps only the highest-scoring features by pooled gain before
+the era-aware scan. It trades split-search work for accuracy and can miss a
+valid split. `era_split_max_depth` applies era-aware scoring only to nodes
+shallower than the specified depth (the root has depth zero). Both default to
+`None`.
+
 Era splitting rebuilds per-era histograms at every node, so fits are typically
 3 to 9 times slower. The saved model format is unchanged.
 

@@ -93,6 +93,9 @@ struct EraScratch {
     era_g: Vec<f64>,
     era_h: Vec<f64>,
     era_c: Vec<u32>,
+    pool_bin_g: Vec<f64>,
+    pool_bin_h: Vec<f64>,
+    pool_bin_c: Vec<u32>,
     left_g: Vec<f64>,
     left_h: Vec<f64>,
     left_c: Vec<u32>,
@@ -106,6 +109,9 @@ impl EraScratch {
             era_g: Vec::new(),
             era_h: Vec::new(),
             era_c: Vec::new(),
+            pool_bin_g: Vec::new(),
+            pool_bin_h: Vec::new(),
+            pool_bin_c: Vec::new(),
             left_g: vec![0.0; num_buckets],
             left_h: vec![0.0; num_buckets],
             left_c: vec![0; num_buckets],
@@ -122,6 +128,12 @@ impl EraScratch {
         self.era_h.resize(total, 0.0);
         self.era_c.clear();
         self.era_c.resize(total, 0);
+        self.pool_bin_g.clear();
+        self.pool_bin_g.resize(hist_len, 0.0);
+        self.pool_bin_h.clear();
+        self.pool_bin_h.resize(hist_len, 0.0);
+        self.pool_bin_c.clear();
+        self.pool_bin_c.resize(hist_len, 0);
         self.left_g.fill(0.0);
         self.left_h.fill(0.0);
         self.left_c.fill(0);
@@ -133,6 +145,9 @@ impl EraScratch {
         self.era_g[idx] += grad;
         self.era_h[idx] += hess;
         self.era_c[idx] += 1;
+        self.pool_bin_g[slot] += grad;
+        self.pool_bin_h[slot] += hess;
+        self.pool_bin_c[slot] += 1;
     }
 }
 
@@ -153,9 +168,6 @@ struct EraNodeTotals<'a> {
 fn score_split_candidate(
     default_left: bool,
     miss_slot: usize,
-    pool_miss_g: f64,
-    pool_miss_h: f64,
-    pool_miss_c: u32,
     pool_nm_left_g: f64,
     pool_nm_left_h: f64,
     pool_nm_left_c: u32,
@@ -169,6 +181,9 @@ fn score_split_candidate(
     let l2 = f64::from(options.l2_lambda);
     let num_buckets = totals.num_buckets;
     let miss_base = miss_slot * num_buckets;
+    let pool_miss_g = scratch.pool_bin_g[miss_slot];
+    let pool_miss_h = scratch.pool_bin_h[miss_slot];
+    let pool_miss_c = scratch.pool_bin_c[miss_slot];
 
     let (pool_lg, pool_lh, pool_lc) = if default_left {
         (
@@ -672,7 +687,6 @@ pub(crate) fn best_split_era_cpu(
         cat_info: Option<&'a CategoricalFeatureInfo>,
         data_bins: usize,
         miss_slot: usize,
-        pool_miss_slot: usize,
     }
 
     let mut candidates = Vec::new();
@@ -690,8 +704,7 @@ pub(crate) fn best_split_era_cpu(
         let cat_info = categorical_features
             .iter()
             .find(|info| info.feature_index == feature_index);
-        let (data_bins, miss_slot, pool_miss_slot) =
-            resolve_feature_layout(feature_index, fh, cat_info);
+        let (data_bins, miss_slot, _) = resolve_feature_layout(feature_index, fh, cat_info);
         let counts = fh.counts();
         let non_empty_bins = counts.iter().filter(|&&c| c > 0).count();
         if non_empty_bins < 2 {
@@ -704,7 +717,6 @@ pub(crate) fn best_split_era_cpu(
             cat_info,
             data_bins,
             miss_slot,
-            pool_miss_slot,
         });
     }
 
@@ -749,18 +761,14 @@ pub(crate) fn best_split_era_cpu(
 
     for cand in candidates {
         let CandidateFeature {
-            fh,
             feature_index,
             score_scale,
             cat_info,
             data_bins,
             miss_slot,
-            pool_miss_slot,
+            ..
         } = cand;
         let hist_len = data_bins + 1;
-        let pool_grad = fh.grad_sums();
-        let pool_hess = fh.hess_sums();
-        let pool_counts = fh.counts();
 
         scratch.reset_feature(hist_len, num_buckets);
         fill_era_feature_histogram(
@@ -772,9 +780,7 @@ pub(crate) fn best_split_era_cpu(
             &mut scratch,
         )?;
 
-        let pool_miss_g = f64::from(pool_grad.get(pool_miss_slot).copied().unwrap_or(0.0));
-        let pool_miss_h = f64::from(pool_hess.get(pool_miss_slot).copied().unwrap_or(0.0));
-        let pool_miss_c = pool_counts.get(pool_miss_slot).copied().unwrap_or(0);
+        let pool_miss_c = scratch.pool_bin_c[miss_slot];
         let pool_nm_total_c = node_c.saturating_sub(pool_miss_c);
         let directions: &[bool] = if pool_miss_c > 0 {
             &[true, false]
@@ -786,15 +792,15 @@ pub(crate) fn best_split_era_cpu(
             if info.num_categories < 2 {
                 continue;
             }
-            let cat_limit = info.num_categories.min(data_bins).min(pool_miss_slot);
+            let cat_limit = info.num_categories.min(data_bins);
             let mut categories: Vec<(u16, f64, f64, u32)> = Vec::new();
             for bin_id in 0..cat_limit {
-                let c = pool_counts[bin_id];
+                let c = scratch.pool_bin_c[bin_id];
                 if c > 0 {
                     categories.push((
                         bin_id as u16,
-                        f64::from(pool_grad[bin_id]),
-                        f64::from(pool_hess[bin_id]),
+                        scratch.pool_bin_g[bin_id],
+                        scratch.pool_bin_h[bin_id],
                         c,
                     ));
                 }
@@ -829,9 +835,6 @@ pub(crate) fn best_split_era_cpu(
                         score_split_candidate(
                             default_left,
                             miss_slot,
-                            pool_miss_g,
-                            pool_miss_h,
-                            pool_miss_c,
                             pool_nm_left_g,
                             pool_nm_left_h,
                             pool_nm_left_c,
@@ -889,10 +892,10 @@ pub(crate) fn best_split_era_cpu(
             let mut pool_nm_left_g = 0.0_f64;
             let mut pool_nm_left_h = 0.0_f64;
             let mut pool_nm_left_c = 0_u32;
-            let scan_limit = data_bins.min(pool_miss_slot);
+            let scan_limit = data_bins;
 
             for threshold_bin in 0..scan_limit {
-                let bin_c = pool_counts[threshold_bin];
+                let bin_c = scratch.pool_bin_c[threshold_bin];
                 if bin_c == 0 {
                     continue;
                 }
@@ -902,8 +905,8 @@ pub(crate) fn best_split_era_cpu(
                     scratch.left_h[e] += scratch.era_h[base + e];
                     scratch.left_c[e] += scratch.era_c[base + e];
                 }
-                pool_nm_left_g += f64::from(pool_grad[threshold_bin]);
-                pool_nm_left_h += f64::from(pool_hess[threshold_bin]);
+                pool_nm_left_g += scratch.pool_bin_g[threshold_bin];
+                pool_nm_left_h += scratch.pool_bin_h[threshold_bin];
                 pool_nm_left_c += bin_c;
                 if threshold_bin + 1 >= data_bins && pool_nm_left_c == pool_nm_total_c {
                     continue;
@@ -914,9 +917,6 @@ pub(crate) fn best_split_era_cpu(
                         score_split_candidate(
                             default_left,
                             miss_slot,
-                            pool_miss_g,
-                            pool_miss_h,
-                            pool_miss_c,
                             pool_nm_left_g,
                             pool_nm_left_h,
                             pool_nm_left_c,
