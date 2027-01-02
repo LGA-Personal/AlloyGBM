@@ -2066,7 +2066,13 @@ impl CpuBackend {
             nm_total_count += bin.count;
         }
 
-        if categories.len() < 2 {
+        let eligible_count = categories.iter().map(|category| category.4).sum::<u32>();
+        let prefix_count = if eligible_count < nm_total_count {
+            categories.len()
+        } else {
+            categories.len().saturating_sub(1)
+        };
+        if prefix_count == 0 {
             return None;
         }
 
@@ -2145,8 +2151,9 @@ impl CpuBackend {
             );
         }
 
-        // Try splits: first k categories go left, rest go right (k = 1..len-1).
-        for k in 0..categories.len() - 1 {
+        // Rare categories stay on the right, including when the prefix contains
+        // every eligible category.
+        for k in 0..prefix_count {
             let (_, g, h, q, c) = categories[k];
             left_grad += g;
             left_hess += h;

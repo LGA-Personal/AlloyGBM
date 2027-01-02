@@ -52,6 +52,9 @@ def test_init_score_residual_boosting_regressor():
     combined_pred = base_val + model.predict(X_val)
     combined_mse = float(np.mean((y_val - combined_pred) ** 2))
     assert combined_mse < base_mse * 0.5
+    assert model.evals_result_["validation"]["rmse"][-1] == pytest.approx(
+        combined_mse**0.5, abs=1e-5
+    )
 
     # Exact init_score == y_train leaves zero residuals -> near-zero predictions
     zero_res = GBMRegressor(
@@ -143,7 +146,7 @@ def test_init_score_validation_errors():
         m.fit(X, y, init_score=np.array([np.nan] + [0.0] * 39, dtype=np.float32))
     with pytest.raises(ValueError, match="eval_set"):
         m.fit(X, y, eval_init_score=np.zeros(10, dtype=np.float32))
-    with pytest.raises(ValueError, match="length"):
+    with pytest.raises(ValueError, match="shape"):
         m.fit(X, y, init_score=np.zeros(10, dtype=np.float32))
 
 
@@ -279,8 +282,6 @@ def test_init_score_requires_matching_validation_offsets_and_input_shape():
 
 
 def test_warm_start_rejects_previous_offset_model_after_round_trip():
-    import pickle
-
     X = np.arange(60, dtype=np.float32).reshape(30, 2)
     y = X[:, 0]
     prior = GBMRegressor(n_estimators=2).fit(X, y, init_score=y / 2)

@@ -2017,7 +2017,11 @@ impl Trainer {
                         },
                         |diags| diags[class_k],
                     );
-                    // Each class tree draws its own split noise.
+                    // Each class tree draws its own split noise and random thresholds.
+                    let mut round_split_options = round_split_options;
+                    round_split_options.extra_trees_seed = round_split_options.extra_trees_seed.map(
+                        |seed| mixed_hash(seed ^ (class_k as u64).wrapping_add(1)),
+                    );
                     let mut controls = controls;
                     controls.split_noise_seed = mixed_hash(
                         controls.split_noise_seed ^ (class_k as u64).wrapping_add(1),
