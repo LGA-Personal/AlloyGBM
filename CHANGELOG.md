@@ -4,9 +4,16 @@
 
 ### Changed
 
+### Changed
+
 - Correct MorphBoost's imbalance penalty and initialize its gradient EMA from
   the first valid round. Newly fitted MorphBoost models can differ from 1.2.0,
   including when `balance_penalty=False`, which still uses the corrected EMA.
+
+- Ranking validation uses its own query boundaries even when the training
+  and validation sets contain the same number of rows. Ranking objectives now
+  support sample weights. Pairwise objectives average the two document weights
+  for each pair, and listwise metrics weight queries by their mean row weight.
 
 - **Faster benchmark-orthogonal boosting and split-penalty search, same models.**
   With `benchmark_mode="leaf"` or `"both"`, the leaf projection writes the
@@ -63,7 +70,6 @@ metric's value instead of the built-in validation loss (see *Fixed*).
   heavily regularized trees for every library. Results are in
   `docs/benchmarks/numerai_scale_v1.md`.
 
-### Changed
 
 - **A missing value that a node never saw in training goes to its larger
   child.** The split scan learns where missing values go from the node's own

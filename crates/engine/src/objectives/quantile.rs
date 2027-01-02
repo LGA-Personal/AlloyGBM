@@ -356,31 +356,6 @@ fn weighted_quantile_with_partition_count_for_test(
     Ok((selected, partitioned_items))
 }
 
-/// Resolves group boundaries for a given data length.
-///
-/// If `data_len` matches the training boundaries' total, return training
-/// boundaries.  If a validation set is present and its boundaries match,
-/// return those.  Otherwise fall back to a single-group interpretation.
-pub(crate) fn resolve_boundaries_for_len(
-    train_boundaries: &[usize],
-    validation_boundaries: &Option<Vec<usize>>,
-    data_len: usize,
-) -> Vec<usize> {
-    if let Some(last) = train_boundaries.last()
-        && *last == data_len
-    {
-        return train_boundaries.to_vec();
-    }
-    if let Some(val_b) = validation_boundaries
-        && let Some(last) = val_b.last()
-        && *last == data_len
-    {
-        return val_b.clone();
-    }
-    // Fallback: treat entire slice as a single group.
-    vec![0, data_len]
-}
-
 #[cfg(test)]
 mod tests {
     use super::{weighted_quantile, weighted_quantile_with_partition_count_for_test};

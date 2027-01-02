@@ -10,7 +10,7 @@ pub(crate) use binary::sigmoid;
 pub use glm::{GammaObjective, PoissonObjective, TweedieObjective};
 pub use multiclass::MultiClassSoftmaxObjective;
 pub use quantile::QuantileObjective;
-pub(crate) use quantile::{resolve_boundaries_for_len, weighted_quantile};
+pub(crate) use quantile::weighted_quantile;
 pub use ranking::{
     LambdaMARTObjective, PairwiseRankingObjective, QueryRMSEObjective, SmoothedNdcgObjective,
     XeNDCGObjective, YETIRANK_DEFAULT_DECAY, YETIRANK_DEFAULT_PERMUTATIONS, YetiRankObjective,

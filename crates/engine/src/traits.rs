@@ -407,6 +407,20 @@ pub trait ObjectiveOps {
         sample_weights: Option<&[f32]>,
     ) -> EngineResult<f32>;
 
+    /// Compute the objective loss on a validation dataset.
+    ///
+    /// Objectives with separate validation structure (such as ranking query
+    /// group boundaries) override this so validation rows never reuse training
+    /// boundaries even when both datasets have the same row count.
+    fn validation_loss(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+    ) -> EngineResult<f32> {
+        self.loss(predictions, targets, sample_weights)
+    }
+
     fn compute_gradients_into(
         &self,
         predictions: &[f32],

@@ -3142,7 +3142,7 @@ impl Trainer {
                     "validation predictions were not initialized".to_string(),
                 )
             })?;
-            Some(objective.loss(
+            Some(objective.validation_loss(
                 validation_predictions_ref,
                 &validation_ref.dataset.targets,
                 validation_ref.dataset.sample_weights.as_deref(),
@@ -3935,7 +3935,7 @@ impl Trainer {
                         1.0,
                     )?;
                 }
-                let next_validation_loss = objective.loss(
+                let next_validation_loss = objective.validation_loss(
                     &next_validation_predictions,
                     &validation_ref.dataset.targets,
                     validation_ref.dataset.sample_weights.as_deref(),
@@ -4264,7 +4264,7 @@ impl Trainer {
                     &stumps,
                     None,
                 )?;
-                current_validation_loss = Some(objective.loss(
+                current_validation_loss = Some(objective.validation_loss(
                     &refined_validation_predictions,
                     &validation_ref.dataset.targets,
                     validation_ref.dataset.sample_weights.as_deref(),

@@ -6,12 +6,109 @@
 //! `compute_group_boundaries`. The objectives share
 //! these helpers so they live together.
 
+use std::borrow::Cow;
+
 use alloygbm_core::GradientPair;
 use rayon::prelude::*;
 
-use super::{SquaredErrorObjective, resolve_boundaries_for_len, sigmoid};
+use super::{SquaredErrorObjective, sigmoid};
 use crate::error::{EngineError, EngineResult};
 use crate::traits::ObjectiveOps;
+
+fn train_boundaries_for_len(boundaries: &[usize], data_len: usize) -> Cow<'_, [usize]> {
+    if boundaries.last() == Some(&data_len) {
+        Cow::Borrowed(boundaries)
+    } else {
+        Cow::Owned(vec![0, data_len])
+    }
+}
+
+fn validation_boundaries_for_len(
+    validation_boundaries: Option<&[usize]>,
+    data_len: usize,
+) -> Cow<'_, [usize]> {
+    if let Some(boundaries) = validation_boundaries
+        && boundaries.last() == Some(&data_len)
+    {
+        Cow::Borrowed(boundaries)
+    } else {
+        Cow::Owned(vec![0, data_len])
+    }
+}
+
+fn validate_ranking_inputs(
+    predictions: &[f32],
+    targets: &[f32],
+    sample_weights: Option<&[f32]>,
+) -> EngineResult<()> {
+    let row_count = targets.len();
+    if predictions.len() != row_count {
+        return Err(EngineError::ContractViolation(format!(
+            "predictions length {} does not match targets length {row_count}",
+            predictions.len()
+        )));
+    }
+    if let Some(weights) = sample_weights {
+        if weights.len() != row_count {
+            return Err(EngineError::ContractViolation(format!(
+                "weights length {} does not match targets length {row_count}",
+                weights.len()
+            )));
+        }
+        if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+            return Err(EngineError::ContractViolation(
+                "sample weights must be finite and non-negative".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn pair_weight(sample_weights: Option<&[f32]>, a: usize, b: usize) -> f32 {
+    sample_weights.map_or(1.0, |ws| 0.5 * ws[a] + 0.5 * ws[b])
+}
+
+fn group_mean_weight(sample_weights: Option<&[f32]>, start: usize, end: usize) -> f64 {
+    match sample_weights {
+        None => 1.0,
+        Some(ws) => {
+            let len = end - start;
+            if len == 0 {
+                0.0
+            } else {
+                ws[start..end].iter().map(|&w| f64::from(w)).sum::<f64>() / len as f64
+            }
+        }
+    }
+}
+
+fn weighted_ndcg_loss(
+    predictions: &[f32],
+    targets: &[f32],
+    sample_weights: Option<&[f32]>,
+    boundaries: &[usize],
+) -> EngineResult<f32> {
+    validate_ranking_inputs(predictions, targets, sample_weights)?;
+    let num_groups = boundaries.len() - 1;
+    if num_groups == 0 {
+        return Ok(0.0);
+    }
+    let mut weighted_ndcg_sum = 0.0_f64;
+    let mut weight_sum = 0.0_f64;
+    for g in 0..num_groups {
+        let start = boundaries[g];
+        let end = boundaries[g + 1];
+        let qw = group_mean_weight(sample_weights, start, end);
+        weighted_ndcg_sum +=
+            qw * ndcg_for_group(&targets[start..end], &predictions[start..end]) as f64;
+        weight_sum += qw;
+    }
+    if weight_sum == 0.0 {
+        return Ok(0.0);
+    }
+    Ok((1.0 - weighted_ndcg_sum / weight_sum) as f32)
+}
 
 // ── Ranking helpers ───────────────────────────────────────────────────────
 
@@ -192,6 +289,34 @@ impl QueryRMSEObjective {
         self.validation_group_boundaries = Some(compute_group_boundaries(validation_group_id));
         self
     }
+
+    fn loss_with_boundaries(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+        boundaries: &[usize],
+    ) -> EngineResult<f32> {
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
+        let num_groups = boundaries.len() - 1;
+        if num_groups == 0 {
+            return SquaredErrorObjective.loss(predictions, targets, sample_weights);
+        }
+        let mut group_rmse_sum = 0.0_f64;
+        for g in 0..num_groups {
+            let start = boundaries[g];
+            let end = boundaries[g + 1];
+            let group_len = (end - start) as f64;
+            let mut mse_sum = 0.0_f64;
+            for i in start..end {
+                let w = sample_weights.map_or(1.0_f64, |ws| ws[i] as f64);
+                let diff = (predictions[i] - targets[i]) as f64;
+                mse_sum += w * diff * diff;
+            }
+            group_rmse_sum += (mse_sum / group_len).sqrt();
+        }
+        Ok((group_rmse_sum / num_groups as f64) as f32)
+    }
 }
 
 impl ObjectiveOps for QueryRMSEObjective {
@@ -224,30 +349,21 @@ impl ObjectiveOps for QueryRMSEObjective {
         targets: &[f32],
         sample_weights: Option<&[f32]>,
     ) -> EngineResult<f32> {
-        // Mean of per-group RMSE.
-        let boundaries = resolve_boundaries_for_len(
-            &self.group_boundaries,
-            &self.validation_group_boundaries,
+        let boundaries = train_boundaries_for_len(&self.group_boundaries, predictions.len());
+        self.loss_with_boundaries(predictions, targets, sample_weights, &boundaries)
+    }
+
+    fn validation_loss(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+    ) -> EngineResult<f32> {
+        let boundaries = validation_boundaries_for_len(
+            self.validation_group_boundaries.as_deref(),
             predictions.len(),
         );
-        let num_groups = boundaries.len() - 1;
-        if num_groups == 0 {
-            return SquaredErrorObjective.loss(predictions, targets, sample_weights);
-        }
-        let mut group_rmse_sum = 0.0_f64;
-        for g in 0..num_groups {
-            let start = boundaries[g];
-            let end = boundaries[g + 1];
-            let group_len = (end - start) as f64;
-            let mut mse_sum = 0.0_f64;
-            for i in start..end {
-                let w = sample_weights.map_or(1.0_f64, |ws| ws[i] as f64);
-                let diff = (predictions[i] - targets[i]) as f64;
-                mse_sum += w * diff * diff;
-            }
-            group_rmse_sum += (mse_sum / group_len).sqrt();
-        }
-        Ok((group_rmse_sum / num_groups as f64) as f32)
+        self.loss_with_boundaries(predictions, targets, sample_weights, &boundaries)
     }
 
     fn requires_group_id(&self) -> bool {
@@ -299,8 +415,9 @@ impl PairwiseRankingObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<(Vec<f32>, Vec<f32>)> {
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let n = predictions.len();
         let mut grads = vec![0.0_f32; n];
         let mut hesses = vec![0.0_f32; n];
@@ -323,10 +440,11 @@ impl PairwiseRankingObjective {
                         } else {
                             (j, i)
                         };
+                        let pw = pair_weight(sample_weights, start + hi, start + lo);
                         let s = predictions[start + hi] - predictions[start + lo];
                         let rho = sigmoid(-self.sigma * s);
-                        let lambda = -self.sigma * rho;
-                        let hess_pair = self.sigma * self.sigma * rho * (1.0 - rho);
+                        let lambda = -self.sigma * rho * pw;
+                        let hess_pair = self.sigma * self.sigma * rho * (1.0 - rho) * pw;
 
                         group_grads[hi] += lambda;
                         group_grads[lo] -= lambda;
@@ -344,6 +462,48 @@ impl PairwiseRankingObjective {
 
         merge_group_chunks(chunks, &mut grads, &mut hesses);
         Ok((grads, hesses))
+    }
+
+    fn loss_with_boundaries(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+        boundaries: &[usize],
+    ) -> EngineResult<f32> {
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
+        let num_groups = boundaries.len() - 1;
+        let mut total_loss = 0.0_f64;
+        let mut total_weight = 0.0_f64;
+        for g in 0..num_groups {
+            let start = boundaries[g];
+            let end = boundaries[g + 1];
+            for i in start..end {
+                for j in (i + 1)..end {
+                    if targets[i] == targets[j] {
+                        continue;
+                    }
+                    let (hi, lo) = if targets[i] > targets[j] {
+                        (i, j)
+                    } else {
+                        (j, i)
+                    };
+                    let s = (self.sigma * (predictions[hi] - predictions[lo])) as f64;
+                    let pair_loss = if s >= 0.0 {
+                        (-s).exp().ln_1p()
+                    } else {
+                        -s + s.exp().ln_1p()
+                    };
+                    let pw = f64::from(pair_weight(sample_weights, hi, lo));
+                    total_loss += pair_loss * pw;
+                    total_weight += pw;
+                }
+            }
+        }
+        if total_weight == 0.0 {
+            return Ok(0.0);
+        }
+        Ok((total_loss / total_weight) as f32)
     }
 }
 
@@ -396,44 +556,23 @@ impl ObjectiveOps for PairwiseRankingObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<f32> {
-        let boundaries = resolve_boundaries_for_len(
-            &self.group_boundaries,
-            &self.validation_group_boundaries,
+        let boundaries = train_boundaries_for_len(&self.group_boundaries, predictions.len());
+        self.loss_with_boundaries(predictions, targets, sample_weights, &boundaries)
+    }
+
+    fn validation_loss(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+    ) -> EngineResult<f32> {
+        let boundaries = validation_boundaries_for_len(
+            self.validation_group_boundaries.as_deref(),
             predictions.len(),
         );
-        let num_groups = boundaries.len() - 1;
-        let mut total_loss = 0.0_f64;
-        let mut total_pairs = 0_u64;
-        for g in 0..num_groups {
-            let start = boundaries[g];
-            let end = boundaries[g + 1];
-            for i in start..end {
-                for j in (i + 1)..end {
-                    if targets[i] == targets[j] {
-                        continue;
-                    }
-                    let (hi, lo) = if targets[i] > targets[j] {
-                        (i, j)
-                    } else {
-                        (j, i)
-                    };
-                    let s = (self.sigma * (predictions[hi] - predictions[lo])) as f64;
-                    let pair_loss = if s >= 0.0 {
-                        (-s).exp().ln_1p()
-                    } else {
-                        -s + s.exp().ln_1p()
-                    };
-                    total_loss += pair_loss;
-                    total_pairs += 1;
-                }
-            }
-        }
-        if total_pairs == 0 {
-            return Ok(0.0);
-        }
-        Ok((total_loss / total_pairs as f64) as f32)
+        self.loss_with_boundaries(predictions, targets, sample_weights, &boundaries)
     }
 
     fn requires_group_id(&self) -> bool {
@@ -507,7 +646,9 @@ impl LambdaMARTObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<(Vec<f32>, Vec<f32>)> {
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let n = predictions.len();
         let mut grads = vec![0.0_f32; n];
         let mut hesses = vec![0.0_f32; n];
@@ -565,6 +706,7 @@ impl LambdaMARTObjective {
                         {
                             continue;
                         }
+                        let pw = pair_weight(sample_weights, start + hi, start + lo);
                         let s = group_scores[hi] - group_scores[lo];
                         let rho = sigmoid(-self.sigma * s);
                         let mut delta_ndcg =
@@ -575,8 +717,9 @@ impl LambdaMARTObjective {
                         {
                             delta_ndcg /= 0.01 + s.abs();
                         }
-                        let lambda = -self.sigma * rho * delta_ndcg;
-                        let hess_pair = self.sigma * self.sigma * rho * (1.0 - rho) * delta_ndcg;
+                        let lambda = -self.sigma * rho * delta_ndcg * pw;
+                        let hess_pair =
+                            self.sigma * self.sigma * rho * (1.0 - rho) * delta_ndcg * pw;
                         group_grads[hi] += lambda;
                         group_grads[lo] -= lambda;
                         group_hesses[hi] += hess_pair;
@@ -622,9 +765,9 @@ impl ObjectiveOps for LambdaMARTObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<Vec<GradientPair>> {
-        let (grads, hesses) = self.lambdamart_gradients(predictions, targets)?;
+        let (grads, hesses) = self.lambdamart_gradients(predictions, targets, sample_weights)?;
         gradient_pairs_from_parts(&grads, &hesses)
     }
 
@@ -635,8 +778,7 @@ impl ObjectiveOps for LambdaMARTObjective {
         sample_weights: Option<&[f32]>,
         buffer: &mut Vec<GradientPair>,
     ) -> EngineResult<()> {
-        let _ = sample_weights;
-        let (grads, hesses) = self.lambdamart_gradients(predictions, targets)?;
+        let (grads, hesses) = self.lambdamart_gradients(predictions, targets, sample_weights)?;
         fill_gradient_pair_buffer(&grads, &hesses, buffer)
     }
 
@@ -644,25 +786,23 @@ impl ObjectiveOps for LambdaMARTObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<f32> {
-        // 1 - mean NDCG across all query groups.
-        let boundaries = resolve_boundaries_for_len(
-            &self.group_boundaries,
-            &self.validation_group_boundaries,
+        let boundaries = train_boundaries_for_len(&self.group_boundaries, predictions.len());
+        weighted_ndcg_loss(predictions, targets, sample_weights, &boundaries)
+    }
+
+    fn validation_loss(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+    ) -> EngineResult<f32> {
+        let boundaries = validation_boundaries_for_len(
+            self.validation_group_boundaries.as_deref(),
             predictions.len(),
         );
-        let num_groups = boundaries.len() - 1;
-        if num_groups == 0 {
-            return Ok(0.0);
-        }
-        let mut ndcg_sum = 0.0_f64;
-        for g in 0..num_groups {
-            let start = boundaries[g];
-            let end = boundaries[g + 1];
-            ndcg_sum += ndcg_for_group(&targets[start..end], &predictions[start..end]) as f64;
-        }
-        Ok((1.0 - ndcg_sum / num_groups as f64) as f32)
+        weighted_ndcg_loss(predictions, targets, sample_weights, &boundaries)
     }
 
     fn requires_group_id(&self) -> bool {
@@ -700,6 +840,47 @@ impl XeNDCGObjective {
         self.validation_group_boundaries = Some(compute_group_boundaries(validation_group_id));
         self
     }
+
+    fn loss_with_boundaries(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+        boundaries: &[usize],
+    ) -> EngineResult<f32> {
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
+        let num_groups = boundaries.len() - 1;
+        if num_groups == 0 {
+            return Ok(0.0);
+        }
+        let mut total_loss = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+        for g in 0..num_groups {
+            let start = boundaries[g];
+            let end = boundaries[g + 1];
+            let qw = group_mean_weight(sample_weights, start, end);
+            weight_sum += qw;
+            if end - start <= 1 {
+                continue;
+            }
+            let label_slice: Vec<f32> = targets[start..end].to_vec();
+            let label_lse = log_sum_exp(&label_slice);
+            let score_slice: Vec<f32> = predictions[start..end].to_vec();
+            let score_lse = log_sum_exp(&score_slice);
+
+            let mut group_loss = 0.0_f64;
+            for i in 0..(end - start) {
+                let ideal_prob = ((label_slice[i] - label_lse) as f64).exp();
+                let log_pred_prob = (score_slice[i] - score_lse) as f64;
+                group_loss -= ideal_prob * log_pred_prob;
+            }
+            total_loss += qw * group_loss;
+        }
+        if weight_sum == 0.0 {
+            return Ok(0.0);
+        }
+        Ok((total_loss / weight_sum) as f32)
+    }
 }
 
 impl ObjectiveOps for XeNDCGObjective {
@@ -719,8 +900,9 @@ impl ObjectiveOps for XeNDCGObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<Vec<GradientPair>> {
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let n = predictions.len();
         let mut grads = vec![0.0_f32; n];
         let mut hesses = vec![0.0_f32; n];
@@ -740,6 +922,7 @@ impl ObjectiveOps for XeNDCGObjective {
                         hesses: group_hesses,
                     };
                 }
+                let qw = group_mean_weight(sample_weights, start, end) as f32;
                 let label_slice = &targets[start..end];
                 let score_slice = &predictions[start..end];
                 let label_lse = log_sum_exp(label_slice);
@@ -748,8 +931,8 @@ impl ObjectiveOps for XeNDCGObjective {
                 for i in 0..group_len {
                     let ideal_prob = (label_slice[i] - label_lse).exp();
                     let pred_prob = (score_slice[i] - score_lse).exp();
-                    group_grads[i] = pred_prob - ideal_prob;
-                    group_hesses[i] = (pred_prob * (1.0 - pred_prob)).max(1e-7);
+                    group_grads[i] = (pred_prob - ideal_prob) * qw;
+                    group_hesses[i] = (pred_prob * (1.0 - pred_prob) * qw).max(1e-7);
                 }
                 GroupGradientChunk {
                     start,
@@ -766,38 +949,23 @@ impl ObjectiveOps for XeNDCGObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<f32> {
-        let boundaries = resolve_boundaries_for_len(
-            &self.group_boundaries,
-            &self.validation_group_boundaries,
+        let boundaries = train_boundaries_for_len(&self.group_boundaries, predictions.len());
+        self.loss_with_boundaries(predictions, targets, sample_weights, &boundaries)
+    }
+
+    fn validation_loss(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+    ) -> EngineResult<f32> {
+        let boundaries = validation_boundaries_for_len(
+            self.validation_group_boundaries.as_deref(),
             predictions.len(),
         );
-        let num_groups = boundaries.len() - 1;
-        if num_groups == 0 {
-            return Ok(0.0);
-        }
-        let mut total_loss = 0.0_f64;
-        for g in 0..num_groups {
-            let start = boundaries[g];
-            let end = boundaries[g + 1];
-            if end - start <= 1 {
-                continue;
-            }
-            let label_slice: Vec<f32> = targets[start..end].to_vec();
-            let label_lse = log_sum_exp(&label_slice);
-            let score_slice: Vec<f32> = predictions[start..end].to_vec();
-            let score_lse = log_sum_exp(&score_slice);
-
-            let mut group_loss = 0.0_f64;
-            for i in 0..(end - start) {
-                let ideal_prob = ((label_slice[i] - label_lse) as f64).exp();
-                let log_pred_prob = (score_slice[i] - score_lse) as f64;
-                group_loss -= ideal_prob * log_pred_prob;
-            }
-            total_loss += group_loss;
-        }
-        Ok((total_loss / num_groups as f64) as f32)
+        self.loss_with_boundaries(predictions, targets, sample_weights, &boundaries)
     }
 
     fn requires_group_id(&self) -> bool {
@@ -893,8 +1061,9 @@ impl ObjectiveOps for SmoothedNdcgObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<Vec<GradientPair>> {
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let n = predictions.len();
         let mut grads = vec![0.0_f32; n];
         let mut hesses = vec![0.0_f32; n];
@@ -963,18 +1132,20 @@ impl ObjectiveOps for SmoothedNdcgObjective {
                             } else {
                                 (j, i)
                             };
+                            let pw = pair_weight(sample_weights, start + hi, start + lo);
                             let s = group_scores[hi] - group_scores[lo];
                             let rho = sigmoid(-self.sigma * s);
                             let delta_ndcg =
                                 ((gains[hi] - gains[lo]) * (discounts[hi] - discounts[lo])).abs()
                                     * inv_idcg;
-                            let lambda = -self.sigma * rho * delta_ndcg * inv_perms;
+                            let lambda = -self.sigma * rho * delta_ndcg * inv_perms * pw;
                             let hess_pair = self.sigma
                                 * self.sigma
                                 * rho
                                 * (1.0 - rho)
                                 * delta_ndcg
-                                * inv_perms;
+                                * inv_perms
+                                * pw;
                             group_grads[hi] += lambda;
                             group_grads[lo] -= lambda;
                             group_hesses[hi] += hess_pair;
@@ -998,24 +1169,23 @@ impl ObjectiveOps for SmoothedNdcgObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<f32> {
-        let boundaries = resolve_boundaries_for_len(
-            &self.group_boundaries,
-            &self.validation_group_boundaries,
+        let boundaries = train_boundaries_for_len(&self.group_boundaries, predictions.len());
+        weighted_ndcg_loss(predictions, targets, sample_weights, &boundaries)
+    }
+
+    fn validation_loss(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+    ) -> EngineResult<f32> {
+        let boundaries = validation_boundaries_for_len(
+            self.validation_group_boundaries.as_deref(),
             predictions.len(),
         );
-        let num_groups = boundaries.len() - 1;
-        if num_groups == 0 {
-            return Ok(0.0);
-        }
-        let mut ndcg_sum = 0.0_f64;
-        for g in 0..num_groups {
-            let start = boundaries[g];
-            let end = boundaries[g + 1];
-            ndcg_sum += ndcg_for_group(&targets[start..end], &predictions[start..end]) as f64;
-        }
-        Ok((1.0 - ndcg_sum / num_groups as f64) as f32)
+        weighted_ndcg_loss(predictions, targets, sample_weights, &boundaries)
     }
 
     fn requires_group_id(&self) -> bool {
@@ -1143,6 +1313,7 @@ impl YetiRankObjective {
         group_idx: usize,
         group_scores: &[f32],
         group_labels: &[f32],
+        group_weights: Option<&[f32]>,
         group_grads: &mut [f32],
         group_hesses: &mut [f32],
     ) {
@@ -1177,7 +1348,8 @@ impl YetiRankObjective {
                 let label_gap = group_labels[a] - group_labels[b];
                 if label_gap != 0.0 {
                     let (hi, lo) = if label_gap > 0.0 { (a, b) } else { (b, a) };
-                    let weight = label_gap.abs() * position_weight;
+                    let pw = pair_weight(group_weights, hi, lo);
+                    let weight = label_gap.abs() * position_weight * pw;
                     let rho = sigmoid(-self.sigma * (group_scores[hi] - group_scores[lo]));
                     let lambda = -self.sigma * rho * weight;
                     let hess_pair = self.sigma * self.sigma * rho * (1.0 - rho) * weight;
@@ -1191,7 +1363,13 @@ impl YetiRankObjective {
         }
     }
 
-    fn yetirank_gradients(&self, predictions: &[f32], targets: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    fn yetirank_gradients(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+    ) -> EngineResult<(Vec<f32>, Vec<f32>)> {
+        validate_ranking_inputs(predictions, targets, sample_weights)?;
         let n = predictions.len();
         let mut grads = vec![0.0_f32; n];
         let mut hesses = vec![0.0_f32; n];
@@ -1209,6 +1387,7 @@ impl YetiRankObjective {
                         group_idx,
                         &predictions[start..end],
                         &targets[start..end],
+                        sample_weights.map(|ws| &ws[start..end]),
                         &mut group_grads,
                         &mut group_hesses,
                     );
@@ -1221,7 +1400,7 @@ impl YetiRankObjective {
             })
             .collect();
         merge_group_chunks(chunks, &mut grads, &mut hesses);
-        (grads, hesses)
+        Ok((grads, hesses))
     }
 }
 
@@ -1242,9 +1421,9 @@ impl ObjectiveOps for YetiRankObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<Vec<GradientPair>> {
-        let (grads, hesses) = self.yetirank_gradients(predictions, targets);
+        let (grads, hesses) = self.yetirank_gradients(predictions, targets, sample_weights)?;
         gradient_pairs_from_parts(&grads, &hesses)
     }
 
@@ -1252,10 +1431,10 @@ impl ObjectiveOps for YetiRankObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
         buffer: &mut Vec<GradientPair>,
     ) -> EngineResult<()> {
-        let (grads, hesses) = self.yetirank_gradients(predictions, targets);
+        let (grads, hesses) = self.yetirank_gradients(predictions, targets, sample_weights)?;
         fill_gradient_pair_buffer(&grads, &hesses, buffer)
     }
 
@@ -1263,24 +1442,23 @@ impl ObjectiveOps for YetiRankObjective {
         &self,
         predictions: &[f32],
         targets: &[f32],
-        _sample_weights: Option<&[f32]>,
+        sample_weights: Option<&[f32]>,
     ) -> EngineResult<f32> {
-        let boundaries = resolve_boundaries_for_len(
-            &self.group_boundaries,
-            &self.validation_group_boundaries,
+        let boundaries = train_boundaries_for_len(&self.group_boundaries, predictions.len());
+        weighted_ndcg_loss(predictions, targets, sample_weights, &boundaries)
+    }
+
+    fn validation_loss(
+        &self,
+        predictions: &[f32],
+        targets: &[f32],
+        sample_weights: Option<&[f32]>,
+    ) -> EngineResult<f32> {
+        let boundaries = validation_boundaries_for_len(
+            self.validation_group_boundaries.as_deref(),
             predictions.len(),
         );
-        let num_groups = boundaries.len() - 1;
-        if num_groups == 0 {
-            return Ok(0.0);
-        }
-        let mut ndcg_sum = 0.0_f64;
-        for g in 0..num_groups {
-            let start = boundaries[g];
-            let end = boundaries[g + 1];
-            ndcg_sum += ndcg_for_group(&targets[start..end], &predictions[start..end]) as f64;
-        }
-        Ok((1.0 - ndcg_sum / num_groups as f64) as f32)
+        weighted_ndcg_loss(predictions, targets, sample_weights, &boundaries)
     }
 
     fn requires_group_id(&self) -> bool {
@@ -1748,6 +1926,7 @@ mod tests {
                 group_idx,
                 &predictions[start..end],
                 &targets[start..end],
+                None,
                 &mut grads[start..end],
                 &mut hesses[start..end],
             );
@@ -1765,7 +1944,7 @@ mod tests {
     #[test]
     fn yetirank_empty_group_slice_is_a_no_op() {
         let objective = YetiRankObjective::new(&[0], 10, 7);
-        objective.group_gradients(0, &[], &[], &mut [], &mut []);
+        objective.group_gradients(0, &[], &[], None, &mut [], &mut []);
     }
 
     #[test]
@@ -1886,5 +2065,161 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(buffer, vec![sentinel]);
+    }
+
+    #[test]
+    fn validation_loss_uses_validation_boundaries_when_train_and_val_lengths_match() {
+        let train_groups = [0, 0, 1, 1, 2, 2];
+        let val_groups = [0, 0, 0, 1, 1, 1];
+        let targets = [3.0_f32, 0.0, 2.0, 1.0, 0.0, 3.0];
+        let predictions = [0.2_f32, 0.9, -0.4, 0.8, 1.2, -0.5];
+
+        let assert_uses_val_boundaries = |obj: &dyn ObjectiveOps, expected_val_loss: f32| {
+            let val_loss = obj
+                .validation_loss(&predictions, &targets, None)
+                .expect("validation_loss");
+            let train_loss = obj.loss(&predictions, &targets, None).expect("train loss");
+            assert!(
+                (val_loss - expected_val_loss).abs() < 1e-6,
+                "{}: val_loss={val_loss}, expected={expected_val_loss}",
+                obj.objective_name()
+            );
+            assert!(
+                (val_loss - train_loss).abs() > 1e-4,
+                "{}: expected val_loss ({val_loss}) != train_loss ({train_loss})",
+                obj.objective_name()
+            );
+        };
+
+        let val_only_rmse = QueryRMSEObjective::new(&val_groups)
+            .loss(&predictions, &targets, None)
+            .unwrap();
+        assert_uses_val_boundaries(
+            &QueryRMSEObjective::new(&train_groups).with_validation_group(&val_groups),
+            val_only_rmse,
+        );
+
+        let val_only_pw = PairwiseRankingObjective::new(&val_groups)
+            .loss(&predictions, &targets, None)
+            .unwrap();
+        assert_uses_val_boundaries(
+            &PairwiseRankingObjective::new(&train_groups).with_validation_group(&val_groups),
+            val_only_pw,
+        );
+
+        let val_only_ndcg = LambdaMARTObjective::new(&val_groups)
+            .loss(&predictions, &targets, None)
+            .unwrap();
+        assert_uses_val_boundaries(
+            &LambdaMARTObjective::new(&train_groups).with_validation_group(&val_groups),
+            val_only_ndcg,
+        );
+
+        let val_only_xe = XeNDCGObjective::new(&val_groups)
+            .loss(&predictions, &targets, None)
+            .unwrap();
+        assert_uses_val_boundaries(
+            &XeNDCGObjective::new(&train_groups).with_validation_group(&val_groups),
+            val_only_xe,
+        );
+
+        let val_only_smooth = SmoothedNdcgObjective::new(&val_groups, 4, 11)
+            .loss(&predictions, &targets, None)
+            .unwrap();
+        assert_uses_val_boundaries(
+            &SmoothedNdcgObjective::new(&train_groups, 4, 11).with_validation_group(&val_groups),
+            val_only_smooth,
+        );
+
+        let val_only_yeti = YetiRankObjective::new(&val_groups, 4, 11)
+            .loss(&predictions, &targets, None)
+            .unwrap();
+        assert_uses_val_boundaries(
+            &YetiRankObjective::new(&train_groups, 4, 11).with_validation_group(&val_groups),
+            val_only_yeti,
+        );
+
+        // When validation_group_boundaries is None, validation_loss falls back
+        // to a single group [0, len] instead of reusing train_groups.
+        let single_group = [0_u32; 6];
+        let single_loss = LambdaMARTObjective::new(&single_group)
+            .loss(&predictions, &targets, None)
+            .unwrap();
+        let fallback_loss = LambdaMARTObjective::new(&train_groups)
+            .validation_loss(&predictions, &targets, None)
+            .unwrap();
+        assert!((fallback_loss - single_loss).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ranking_objectives_apply_sample_weights_and_match_unweighted_at_one() {
+        // Unequal group sizes (2 and 3) ensure PairwiseRankingObjective matches
+        // unweighted loss at uniform 1.0 even across imbalanced query sizes.
+        let groups = [0, 0, 1, 1, 1];
+        let targets = [1.0_f32, 0.0, 2.0, 0.0, 1.0];
+        let predictions = [0.2_f32, 0.8, 1.0, -0.2, 0.1];
+        let unit_weights = [1.0_f32; 5];
+        let non_uniform = [10.0_f32, 10.0, 0.2, 0.2, 0.2];
+        let bad_negative = [1.0_f32, -0.5, 1.0, 1.0, 1.0];
+        let bad_nan = [1.0_f32, f32::NAN, 1.0, 1.0, 1.0];
+        let bad_len = [1.0_f32, 1.0];
+
+        let objectives: Vec<Box<dyn ObjectiveOps>> = vec![
+            Box::new(PairwiseRankingObjective::new(&groups)),
+            Box::new(LambdaMARTObjective::new(&groups)),
+            Box::new(XeNDCGObjective::new(&groups)),
+            Box::new(SmoothedNdcgObjective::new(&groups, 5, 7)),
+            Box::new(YetiRankObjective::new(&groups, 5, 7)),
+        ];
+
+        for obj in &objectives {
+            let name = obj.objective_name();
+            let g_none = obj.compute_gradients(&predictions, &targets, None).unwrap();
+            let g_unit = obj
+                .compute_gradients(&predictions, &targets, Some(&unit_weights))
+                .unwrap();
+            assert_eq!(g_none, g_unit, "{name}: unit weights must match None grads");
+
+            let l_none = obj.loss(&predictions, &targets, None).unwrap();
+            let l_unit = obj
+                .loss(&predictions, &targets, Some(&unit_weights))
+                .unwrap();
+            assert_eq!(
+                l_none.to_bits(),
+                l_unit.to_bits(),
+                "{name}: unit weights must match None loss"
+            );
+
+            let g_weighted = obj
+                .compute_gradients(&predictions, &targets, Some(&non_uniform))
+                .unwrap();
+            let l_weighted = obj
+                .loss(&predictions, &targets, Some(&non_uniform))
+                .unwrap();
+            assert_ne!(
+                g_none, g_weighted,
+                "{name}: non-uniform weights must alter gradients"
+            );
+            assert!(
+                (l_none - l_weighted).abs() > 1e-4,
+                "{name}: non-uniform weights must alter loss ({l_none} vs {l_weighted})"
+            );
+
+            for bad in [
+                bad_negative.as_slice(),
+                bad_nan.as_slice(),
+                bad_len.as_slice(),
+            ] {
+                assert!(
+                    obj.compute_gradients(&predictions, &targets, Some(bad))
+                        .is_err(),
+                    "{name}: invalid weights must error in compute_gradients"
+                );
+                assert!(
+                    obj.loss(&predictions, &targets, Some(bad)).is_err(),
+                    "{name}: invalid weights must error in loss"
+                );
+            }
+        }
     }
 }
