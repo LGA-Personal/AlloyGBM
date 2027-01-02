@@ -38,6 +38,8 @@ pub enum TreeGrowth {
     Level,
     /// Leaf-wise (best-first): always split the leaf with the highest gain.
     Leaf,
+    /// Symmetric (oblivious) trees: all split nodes at depth d share one split.
+    Symmetric,
 }
 
 /// How a multiclass softmax fit grows its trees each round.
@@ -231,6 +233,8 @@ pub struct EraSplitConfig {
     pub min_active_eras: usize,
     pub boltzmann_beta: f32,
     pub directional_power: f32,
+    pub screen_top_q: Option<usize>,
+    pub max_depth: Option<usize>,
 }
 
 impl Default for EraSplitConfig {
@@ -241,6 +245,8 @@ impl Default for EraSplitConfig {
             min_active_eras: 2,
             boltzmann_beta: 0.0,
             directional_power: 1.0,
+            screen_top_q: None,
+            max_depth: None,
         }
     }
 }
@@ -318,6 +324,12 @@ pub enum BoostingMode {
         /// `None` uses the adaptive per-round estimate `max(sum(g^2) / max(sum(h^2), 1e-12), 1e-6)`.
         reg: Option<f32>,
     },
+    /// Bayesian bootstrap (CatBoost-style): multiply every row's `(grad, hess)`
+    /// by `(-ln(u_i))^bagging_temperature` with deterministic `u_i in (0, 1)`,
+    /// keeping all rows so era/query-group balance is preserved.
+    BayesianBootstrap {
+        bagging_temperature: f32,
+    },
 }
 
 impl BoostingMode {
@@ -330,6 +342,7 @@ impl BoostingMode {
             Self::Goss { .. } => "goss",
             Self::Dart { .. } => "dart",
             Self::Mvs { .. } => "mvs",
+            Self::BayesianBootstrap { .. } => "bayesian_bootstrap",
         }
     }
 }
@@ -492,6 +505,33 @@ pub struct TrainParams {
     /// Optional era-aware split selection config (DeLise, arXiv:2309.14496).
     /// `None` (default) uses standard pooled split scoring.
     pub era_split_config: Option<EraSplitConfig>,
+    /// LightGBM-style hierarchical leaf smoothing (`0.0` disables).
+    pub path_smooth: f32,
+    /// Transition scale for Huber and Pseudo-Huber objectives (`> 0.0`, default `1.0`).
+    pub huber_delta: f32,
+    /// Per-level feature subsampling fraction (`colsample_bylevel`). At each
+    /// tree depth an independent deterministic subset of this fraction of
+    /// features is drawn as candidates, composing with `col_subsample`
+    /// (per-tree), `colsample_bynode` (per-node), and interaction constraints.
+    /// `1.0` disables it (inert).
+    pub colsample_bylevel: f32,
+    /// Extremely randomized trees (`extra_trees`): when `true`, each numeric
+    /// feature evaluates a single deterministic random threshold between its
+    /// min and max populated bins at each node instead of scanning all bins.
+    pub extra_trees: bool,
+    /// Additional L2 regularization for native categorical split search
+    /// (`cat_l2`). Leaf outputs still use `lambda_l2`. Defaults to `0.0`.
+    pub cat_l2: f32,
+    /// Smoothing term added to the denominator when Fisher-sorting native
+    /// categorical bins (`cat_smooth`, LightGBM convention). Defaults to `0.0`.
+    pub cat_smooth: f32,
+    /// Minimum number of rows required for a category to participate in native
+    /// categorical Fisher-sort partitions (`min_data_per_group`). Defaults to `1`.
+    pub min_data_per_group: usize,
+    /// Maximum number of categories for which one-vs-rest single-category
+    /// splits are evaluated in addition to Fisher-sort partitions
+    /// (`max_cat_to_onehot`). `0` disables one-vs-rest evaluation.
+    pub max_cat_to_onehot: usize,
 }
 
 impl TrainParams {
@@ -547,6 +587,14 @@ impl Default for TrainParams {
             multiclass_sketch: MulticlassSketch::None,
             multiclass_sketch_dim: 5,
             era_split_config: None,
+            path_smooth: 0.0,
+            huber_delta: 1.0,
+            colsample_bylevel: 1.0,
+            extra_trees: false,
+            cat_l2: 0.0,
+            cat_smooth: 0.0,
+            min_data_per_group: 1,
+            max_cat_to_onehot: 0,
         }
     }
 }

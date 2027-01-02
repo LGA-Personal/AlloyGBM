@@ -582,6 +582,31 @@ impl NativePredictorHandle {
         })
     }
 
+    /// Multi-class prediction from a numpy array returning a 2D numpy array,
+    /// avoiding Python list materialization.
+    fn predict_multiclass_numpy_array<'py>(
+        &self,
+        py: Python<'py>,
+        array: PyReadonlyArray2<f32>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let shape = array.shape();
+        let row_count = shape[0];
+        let feature_count = shape[1];
+        let array_view = array.as_array();
+        let values = array_view.as_slice().ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("numpy array must be C-contiguous")
+        })?;
+        let num_classes = self.predictor.num_classes().ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("model is not a multiclass predictor")
+        })?;
+        let predictions = py.detach(|| {
+            self.predictor
+                .predict_batch_dense_multiclass(values, row_count, feature_count)
+                .map_err(predictor_error_to_pyerr)
+        })?;
+        PyArray1::from_vec(py, predictions).reshape([row_count, num_classes])
+    }
+
     /// Raw per-feature split-gain sums from the loaded artifact.
     fn gain_feature_importances(&self) -> Vec<f64> {
         self.predictor.gain_feature_importances().to_vec()

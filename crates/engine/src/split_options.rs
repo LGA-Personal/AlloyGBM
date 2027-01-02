@@ -75,6 +75,17 @@ pub struct SplitSelectionOptions {
     /// Histogram index for the NaN/missing bin.
     /// For u8 bins: 255. For u16 bins: max_data_bin + 1 (dynamic).
     pub missing_bin_index: usize,
+    /// When `Some(seed)`, each numeric feature evaluates one deterministic
+    /// random split threshold between its min and max populated bins.
+    pub extra_trees_seed: Option<u64>,
+    /// Additional L2 regularization for native categorical splits.
+    pub cat_l2: f32,
+    /// Smoothing denominator term for native categorical Fisher sorting.
+    pub cat_smooth: f32,
+    /// Minimum rows per category to participate in native categorical splits.
+    pub min_data_per_group: usize,
+    /// Maximum number of categories for which one-vs-rest splits are also tried.
+    pub max_cat_to_onehot: usize,
 }
 
 /// Metadata about a feature that uses native categorical splits.
@@ -96,6 +107,11 @@ impl Default for SplitSelectionOptions {
             min_leaf_magnitude: 0.0,
             dro_config: None,
             missing_bin_index: MISSING_BIN_U8 as usize,
+            extra_trees_seed: None,
+            cat_l2: 0.0,
+            cat_smooth: 0.0,
+            min_data_per_group: 1,
+            max_cat_to_onehot: 0,
         }
     }
 }

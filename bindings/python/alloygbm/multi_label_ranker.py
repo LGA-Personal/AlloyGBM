@@ -977,6 +977,10 @@ class MultiLabelGBMRanker(_QuantizationMixin, _ShapMixin):
             kw.get("lambdarank_normalize", DEFAULT_LAMBDARANK_NORMALIZE)
         )
         joint_row_subsample = float(kw.get("row_subsample", 1.0))
+        if kw.get("boosting_mode") == "bayesian_bootstrap":
+            raise ValueError(
+                "boosting_mode='bayesian_bootstrap' is unsupported in joint training"
+            )
         if kw.get("boosting_mode") == "mvs" and joint_row_subsample >= 1.0:
             import warnings
 

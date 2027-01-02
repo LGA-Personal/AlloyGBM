@@ -204,6 +204,32 @@ pub(crate) fn sampled_row_indices(
 ///   selected gradients/hessians in place by `1 / p`.
 ///
 /// Returns the sorted selected and excluded row partitions for this round.
+/// Multiply every row's `(grad, hess)` across all `planes` by the same
+/// deterministic Bayesian bootstrap weight `(-ln(u_i))^bagging_temperature`,
+/// keeping every row so era and query-group balance is preserved.
+fn apply_bayesian_bootstrap_weights(
+    planes: &mut [&mut [GradientPair]],
+    seed_base: u64,
+    round_index: u64,
+    bagging_temperature: f32,
+) {
+    if bagging_temperature == 0.0 {
+        return;
+    }
+    let row_count = planes.first().map_or(0, |p| p.len());
+    let round_seed = round_seed_for(seed_base, round_index);
+    let temp = f64::from(bagging_temperature);
+    for row_index in 0..row_count {
+        let h = selection_key(round_seed, row_index).0;
+        let u = ((h >> 11) as f64 + 0.5) / ((1_u64 << 53) as f64);
+        let w = (-u.ln()).powf(temp).clamp(1e-6, 1e6) as f32;
+        for plane in planes.iter_mut() {
+            plane[row_index].grad *= w;
+            plane[row_index].hess *= w;
+        }
+    }
+}
+
 pub(crate) fn select_row_indices_for_round(
     boosting_mode: BoostingMode,
     row_count: usize,
@@ -213,6 +239,36 @@ pub(crate) fn select_row_indices_for_round(
     gradients: &mut [GradientPair],
 ) -> RoundRowSelection {
     match boosting_mode {
+        BoostingMode::BayesianBootstrap {
+            bagging_temperature,
+        } => {
+            debug_assert_eq!(gradients.len(), row_count);
+            let mut planes = [gradients];
+            apply_bayesian_bootstrap_weights(
+                &mut planes,
+                seed_base,
+                round_index,
+                bagging_temperature,
+            );
+            let all_active = planes[0].iter().all(|pair| pair.hess > 0.0);
+            if all_active {
+                RoundRowSelection {
+                    selected: (0..row_count as u32).collect(),
+                    excluded: Vec::new(),
+                }
+            } else {
+                let mut selected = Vec::with_capacity(row_count);
+                let mut excluded = Vec::new();
+                for (index, pair) in planes[0].iter().enumerate() {
+                    if pair.hess > 0.0 {
+                        selected.push(index as u32);
+                    } else {
+                        excluded.push(index as u32);
+                    }
+                }
+                RoundRowSelection { selected, excluded }
+            }
+        }
         BoostingMode::Mvs { reg } => {
             debug_assert_eq!(gradients.len(), row_count);
             let mut planes = [gradients];
@@ -310,6 +366,49 @@ pub(crate) fn select_row_indices_for_round_multiclass(
     class_gradient_buffers: &mut [Vec<GradientPair>],
 ) -> RoundRowSelection {
     match boosting_mode {
+        BoostingMode::BayesianBootstrap {
+            bagging_temperature,
+        } => {
+            assert!(
+                !class_gradient_buffers.is_empty(),
+                "multiclass bayesian_bootstrap requires at least one class gradient buffer"
+            );
+            debug_assert!(
+                class_gradient_buffers
+                    .iter()
+                    .all(|buf| buf.len() == row_count),
+                "every class gradient buffer must have length row_count"
+            );
+            let mut refs: Vec<&mut [GradientPair]> = class_gradient_buffers
+                .iter_mut()
+                .map(Vec::as_mut_slice)
+                .collect();
+            apply_bayesian_bootstrap_weights(
+                &mut refs,
+                seed_base,
+                round_index,
+                bagging_temperature,
+            );
+            let all_active = (0..row_count)
+                .all(|index| refs.iter().any(|gradients| gradients[index].hess > 0.0));
+            if all_active {
+                RoundRowSelection {
+                    selected: (0..row_count as u32).collect(),
+                    excluded: Vec::new(),
+                }
+            } else {
+                let mut selected = Vec::with_capacity(row_count);
+                let mut excluded = Vec::new();
+                for index in 0..row_count {
+                    if refs.iter().any(|gradients| gradients[index].hess > 0.0) {
+                        selected.push(index as u32);
+                    } else {
+                        excluded.push(index as u32);
+                    }
+                }
+                RoundRowSelection { selected, excluded }
+            }
+        }
         BoostingMode::Mvs { reg } => {
             assert!(
                 !class_gradient_buffers.is_empty(),
@@ -828,4 +927,27 @@ mod pivot_tests {
         keys.select_nth_unstable(250);
         assert_eq!(selection_pivot(&hashes, 250), keys[250]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bayesian_bootstrap_weights_are_deterministic_and_shared_across_outputs() {
+    let original = vec![
+        GradientPair {
+            grad: 2.0,
+            hess: 1.0
+        };
+        16_384
+    ];
+    let mut first = original.clone();
+    apply_bayesian_bootstrap_weights(&mut [&mut first], 7, 3, 0.0);
+    assert_eq!(first, original);
+    let mut second = original;
+    apply_bayesian_bootstrap_weights(&mut [&mut first, &mut second], 7, 3, 1.0);
+    assert_eq!(first, second);
+    let mean = first.iter().map(|pair| pair.hess).sum::<f32>() / first.len() as f32;
+    assert!(
+        (mean - 1.0).abs() < 0.03,
+        "mean bootstrap weight was {mean}"
+    );
 }

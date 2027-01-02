@@ -91,6 +91,7 @@ impl BackendOps for CpuBackend {
                 node,
                 feature_tiles,
                 parallel_tiles,
+                execution == HistogramExecution::Parallel,
                 include_grad_sq,
             )
         })
@@ -161,8 +162,32 @@ impl BackendOps for CpuBackend {
         categorical_features: &[CategoricalFeatureInfo],
         max_numeric_features: usize,
     ) -> EngineResult<SplitShortlist> {
+        self.shortlist_standard_splits_with_mask(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            max_numeric_features,
+            None,
+        )
+    }
+
+    fn shortlist_standard_splits_with_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        max_numeric_features: usize,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<SplitShortlist> {
         let find_best = |fh: HistogramFeatureView<'_>| -> Option<SplitCandidate> {
             let feature_index = fh.feature_index() as usize;
+            if let Some(mask) = allowed_features
+                && !mask.get(feature_index).copied().unwrap_or(false)
+            {
+                return None;
+            }
             if let Some(info) = categorical_features
                 .iter()
                 .find(|info| info.feature_index == feature_index)
@@ -264,19 +289,41 @@ impl BackendOps for CpuBackend {
         factor_context: Option<&FactorSplitContext<'_>>,
         noise: Option<SplitNoise>,
     ) -> EngineResult<Option<SplitCandidate>> {
+        self.best_split_with_noise_and_mask(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            factor_context,
+            noise,
+            None,
+        )
+    }
+
+    fn best_split_with_noise_and_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        factor_context: Option<&FactorSplitContext<'_>>,
+        noise: Option<SplitNoise>,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<Option<SplitCandidate>> {
         if let Some(ctx) = factor_context {
             validate_factor_split_context(ctx)?;
         }
         Ok(alloygbm_engine::time_tree_stage(
             alloygbm_engine::TreeStage::SplitFind,
             || {
-                Self::best_split_with_options_internal(
+                Self::best_split_with_options_internal_masked(
                     histograms,
                     options,
                     feature_weights,
                     categorical_features,
                     factor_context,
                     noise,
+                    allowed_features,
                 )
             },
         ))
@@ -291,6 +338,27 @@ impl BackendOps for CpuBackend {
         era_context: &EraSplitContext<'_>,
         noise: Option<SplitNoise>,
     ) -> EngineResult<Option<SplitCandidate>> {
+        self.best_split_era_with_mask(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            era_context,
+            noise,
+            None,
+        )
+    }
+
+    fn best_split_era_with_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        era_context: &EraSplitContext<'_>,
+        noise: Option<SplitNoise>,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<Option<SplitCandidate>> {
         alloygbm_engine::time_tree_stage(alloygbm_engine::TreeStage::SplitFind, || {
             crate::era_split::best_split_era_cpu(
                 histograms,
@@ -299,6 +367,7 @@ impl BackendOps for CpuBackend {
                 categorical_features,
                 era_context,
                 noise,
+                allowed_features,
             )
         })
     }
@@ -311,12 +380,13 @@ impl BackendOps for CpuBackend {
         categorical_features: &[CategoricalFeatureInfo],
         morph: &MorphContext,
     ) -> EngineResult<Option<SplitCandidate>> {
-        self.best_split_morph_with_factor_context(
+        self.best_split_morph_with_factor_context_and_mask(
             histograms,
             options,
             feature_weights,
             categorical_features,
             morph,
+            None,
             None,
         )
     }
@@ -330,17 +400,39 @@ impl BackendOps for CpuBackend {
         morph: &MorphContext,
         factor_context: Option<&FactorSplitContext<'_>>,
     ) -> EngineResult<Option<SplitCandidate>> {
+        self.best_split_morph_with_factor_context_and_mask(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            morph,
+            factor_context,
+            None,
+        )
+    }
+
+    fn best_split_morph_with_factor_context_and_mask(
+        &self,
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        morph: &MorphContext,
+        factor_context: Option<&FactorSplitContext<'_>>,
+        allowed_features: Option<&[bool]>,
+    ) -> EngineResult<Option<SplitCandidate>> {
         if let Some(ctx) = factor_context {
             validate_factor_split_context(ctx)?;
         }
         if morph_can_use_standard_scanner(morph, &options, factor_context.is_some()) {
-            return Ok(Self::best_split_with_options_internal(
+            return Ok(Self::best_split_with_options_internal_masked(
                 histograms,
                 options,
                 feature_weights,
                 categorical_features,
                 None,
                 None,
+                allowed_features,
             ));
         }
         let find_best_for = |fh: HistogramFeatureView<'_>,
@@ -348,6 +440,11 @@ impl BackendOps for CpuBackend {
                              floor: f32|
          -> Option<SplitCandidate> {
             let fi = fh.feature_index() as usize;
+            if let Some(mask) = allowed_features
+                && !mask.get(fi).copied().unwrap_or(false)
+            {
+                return None;
+            }
             if let Some(cat_info) = categorical_features.iter().find(|c| c.feature_index == fi) {
                 Self::best_split_morph_categorical_feature_with_floor(
                     fh,
@@ -393,6 +490,7 @@ impl BackendOps for CpuBackend {
                 histograms,
                 feature_weights,
                 None,
+                allowed_features,
                 bound_for,
                 |fh, floor| find_best_for(fh, factor_context, floor),
             ));

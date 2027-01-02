@@ -5,7 +5,7 @@ use crate::artifact_format::{
     MODEL_BINARY_MAGIC, MODEL_FORMAT_V1, MODEL_SECTION_DESCRIPTOR_LEN, ModelIoContractV1,
     ModelMetadata,
 };
-use crate::binned::{BinStorage, BinnedMatrix};
+use crate::binned::{BinStorage, BinnedMatrix, MISSING_BIN_U8};
 use crate::config::{
     BoostingMode, EraSplitMode, LeafModelKind, LeafSolverKind, TrainParams, TreeGrowth,
 };
@@ -53,6 +53,30 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         ));
     }
 
+    if !(0.0..=1.0).contains(&params.colsample_bylevel) || params.colsample_bylevel == 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "colsample_bylevel must be in (0.0, 1.0]".to_string(),
+        ));
+    }
+
+    if !params.cat_l2.is_finite() || params.cat_l2 < 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "cat_l2 must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if !params.cat_smooth.is_finite() || params.cat_smooth < 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "cat_smooth must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if params.min_data_per_group == 0 {
+        return Err(CoreError::InvalidConfig(
+            "min_data_per_group must be >= 1".to_string(),
+        ));
+    }
+
     if let Some(strength) = params.split_noise_strength
         && !(strength.is_finite() && strength >= 0.0)
     {
@@ -97,6 +121,24 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
     if !params.lambda_l2.is_finite() || params.lambda_l2 < 0.0 {
         return Err(CoreError::InvalidConfig(
             "lambda_l2 must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if !params.path_smooth.is_finite() || params.path_smooth < 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "path_smooth must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if params.path_smooth > 0.0 && params.leaf_model != LeafModelKind::Constant {
+        return Err(CoreError::InvalidConfig(
+            "path_smooth requires leaf_model='constant'".to_string(),
+        ));
+    }
+
+    if !params.huber_delta.is_finite() || params.huber_delta <= 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "huber_delta must be finite and > 0".to_string(),
         ));
     }
 
@@ -152,9 +194,45 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         ));
     }
 
+    if params.tree_growth == TreeGrowth::Symmetric
+        && (params.extra_trees
+            || params.cat_l2 != 0.0
+            || params.cat_smooth != 0.0
+            || params.min_data_per_group != 1
+            || params.max_cat_to_onehot != 0)
+    {
+        return Err(CoreError::InvalidConfig(
+            "symmetric growth does not support extra_trees or categorical split regularization"
+                .to_string(),
+        ));
+    }
+    if params.extra_trees
+        && (params.morph_config.is_some()
+            || (params.leaf_model == LeafModelKind::Linear && params.pl_split_candidates > 0))
+    {
+        return Err(CoreError::InvalidConfig(
+            "extra_trees is not supported with MorphBoost or linear-leaf split rescoring"
+                .to_string(),
+        ));
+    }
+
     if let Some(cfg) = params.era_split_config
         && cfg.mode != EraSplitMode::None
     {
+        if params.extra_trees {
+            return Err(CoreError::InvalidConfig(
+                "extra_trees is not supported with era splitting".to_string(),
+            ));
+        }
+        if params.cat_l2 != 0.0
+            || params.cat_smooth != 0.0
+            || params.min_data_per_group != 1
+            || params.max_cat_to_onehot != 0
+        {
+            return Err(CoreError::InvalidConfig(
+                "categorical split regularization is not supported with era splitting".to_string(),
+            ));
+        }
         if !(1..=256).contains(&cfg.max_buckets) {
             return Err(CoreError::InvalidConfig(format!(
                 "era_split_buckets must be in 1..=256 (got {})",
@@ -174,6 +252,13 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         if !cfg.directional_power.is_finite() || cfg.directional_power <= 0.0 {
             return Err(CoreError::InvalidConfig(
                 "era_split_directional_power must be finite and > 0".to_string(),
+            ));
+        }
+        if let Some(q) = cfg.screen_top_q
+            && q < 1
+        {
+            return Err(CoreError::InvalidConfig(
+                "era_screen_top_q must be >= 1".to_string(),
             ));
         }
         if params.leaf_model == LeafModelKind::Linear {
@@ -280,6 +365,42 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         return Err(CoreError::InvalidConfig(
             "tree_growth='leaf' requires max_leaves to be set".to_string(),
         ));
+    }
+
+    if params.tree_growth == TreeGrowth::Symmetric {
+        if params.monotone_constraints.iter().any(|&c| c != 0) {
+            return Err(CoreError::InvalidConfig(
+                "tree_growth='symmetric' is not supported with active monotone_constraints"
+                    .to_string(),
+            ));
+        }
+        if !params.interaction_constraints.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "tree_growth='symmetric' is not supported with interaction_constraints".to_string(),
+            ));
+        }
+        if params.leaf_model == LeafModelKind::Linear {
+            return Err(CoreError::InvalidConfig(
+                "tree_growth='symmetric' is not supported with leaf_model='linear'".to_string(),
+            ));
+        }
+        if params
+            .era_split_config
+            .is_some_and(|c| c.mode != EraSplitMode::None)
+        {
+            return Err(CoreError::InvalidConfig(
+                "tree_growth='symmetric' is not supported with era_split_mode".to_string(),
+            ));
+        }
+        if params
+            .neutralization_config
+            .is_some_and(|c| c.kind == NeutralizationKind::SplitPenalty)
+        {
+            return Err(CoreError::InvalidConfig(
+                "tree_growth='symmetric' is not supported with neutralization='split_penalty'"
+                    .to_string(),
+            ));
+        }
     }
 
     if let Some(config) = params.neutralization_config {
@@ -434,6 +555,15 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
             {
                 return Err(CoreError::InvalidConfig(format!(
                     "boosting_mode='mvs' requires mvs_reg >= 0 and finite, got {r}"
+                )));
+            }
+        }
+        BoostingMode::BayesianBootstrap {
+            bagging_temperature,
+        } => {
+            if !bagging_temperature.is_finite() || bagging_temperature < 0.0 {
+                return Err(CoreError::InvalidConfig(format!(
+                    "boosting_mode='bayesian_bootstrap' requires bagging_temperature >= 0 and finite, got {bagging_temperature}"
                 )));
             }
         }
@@ -647,6 +777,23 @@ pub fn validate_binned_matrix(matrix: &BinnedMatrix) -> CoreResult<()> {
         return Err(CoreError::Validation(
             "storage_max_bin must be greater than 0".to_string(),
         ));
+    }
+    // `quantization.rs` and `backend_cpu` set `max_bin == nan_bin_index` when
+    // NaN rows are present so uniform histograms (`max_bin + 1`) cover the
+    // missing slot; reject only values exceeding `nan_bin_index`.
+    if matrix.max_bin > matrix.nan_bin_index || matrix.storage_max_bin > matrix.nan_bin_index {
+        return Err(CoreError::Validation(format!(
+            "max_bin ({}) and storage_max_bin ({}) must be <= nan_bin_index ({})",
+            matrix.max_bin, matrix.storage_max_bin, matrix.nan_bin_index
+        )));
+    }
+    if matches!(matrix.bins_col_adaptive, BinStorage::U8(_))
+        && matrix.nan_bin_index != u16::from(MISSING_BIN_U8)
+    {
+        return Err(CoreError::Validation(format!(
+            "U8 binned matrix nan_bin_index ({}) must equal MISSING_BIN_U8 ({MISSING_BIN_U8})",
+            matrix.nan_bin_index
+        )));
     }
     if let Some(map) = &matrix.feature_bundle_map
         && (map.original_feature_count() != matrix.feature_count

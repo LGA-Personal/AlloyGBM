@@ -145,7 +145,7 @@ pub fn build_linear_histograms_cpu(
         ));
     }
 
-    let bin_count = binned_matrix.max_bin as usize + 2; // include missing bin
+    let bin_count = binned_matrix.max_bin.max(binned_matrix.missing_bin()) as usize + 1;
 
     // Collect all split feature indices from the tiles.
     let split_features: Vec<u32> = feature_tiles
@@ -736,7 +736,7 @@ mod tests {
         use alloygbm_core::pl_matrix_index;
 
         let d = regressor_features.len();
-        let bin_count = binned_matrix.max_bin as usize + 2;
+        let bin_count = binned_matrix.max_bin.max(binned_matrix.missing_bin()) as usize + 1;
         let split_features: Vec<u32> = feature_tiles
             .iter()
             .flat_map(|tile| tile.start_feature..tile.end_feature)
@@ -911,5 +911,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn build_linear_histograms_handles_missing_bin_with_small_max_bin() {
+        let bins = vec![0_u8, 15, alloygbm_core::MISSING_BIN_U8, 7];
+        let matrix = BinnedMatrix::new(4, 1, 15, bins).expect("valid binned matrix");
+        let raw = vec![0.0_f32, 1.0, f32::NAN, 0.5];
+        let gradients = vec![
+            GradientPair {
+                grad: 1.0,
+                hess: 1.0,
+            },
+            GradientPair {
+                grad: -1.0,
+                hess: 2.0,
+            },
+            GradientPair {
+                grad: 0.5,
+                hess: 3.0,
+            },
+            GradientPair {
+                grad: -0.5,
+                hess: 1.0,
+            },
+        ];
+        let node = NodeSlice::new(0, vec![0, 1, 2, 3]).expect("node");
+        let scaler = LinearFeatureScaler::from_raw_matrix(&raw, 4, 1);
+        let bundle = build_linear_histograms_cpu(
+            &matrix,
+            &gradients,
+            &node,
+            &[FeatureTile::new(0, 1).expect("tile")],
+            &[0],
+            &scaler,
+            &raw,
+            4,
+            1,
+        )
+        .expect("PL histogram should not panic on MISSING_BIN_U8");
+        let hist = &bundle.feature_histograms[0];
+        let missing_bin = &hist.bins[usize::from(alloygbm_core::MISSING_BIN_U8)];
+        assert_eq!(missing_bin.count, 1);
+        assert!((missing_bin.hess_sum - 3.0).abs() < 1e-6);
     }
 }

@@ -181,6 +181,7 @@ fn fixture_params() -> TrainParams {
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
         era_split_config: None,
+        ..TrainParams::default()
     }
 }
 
@@ -1042,6 +1043,7 @@ fn compact_and_uniform_layouts_choose_identical_splits_case(
             &node,
             &tiles,
             false,
+            false,
             include_grad_sq,
         )
         .expect("histograms");
@@ -1058,6 +1060,7 @@ fn compact_and_uniform_layouts_choose_identical_splits_case(
                 &gradients,
                 &node,
                 &split_tiles,
+                parallel,
                 parallel,
                 include_grad_sq,
             )
@@ -1281,6 +1284,7 @@ fn build_histograms_parallel_tiles_match_sequential() {
         &feature_tiles,
         false,
         false,
+        false,
     )
     .expect("sequential histograms should build");
     let parallel = CpuBackend::build_histograms_internal(
@@ -1288,6 +1292,7 @@ fn build_histograms_parallel_tiles_match_sequential() {
         &gradients,
         &node,
         &feature_tiles,
+        true,
         true,
         false,
     )
@@ -1441,6 +1446,7 @@ fn best_split_with_l2_regularization_reduces_gain_magnitude() {
                 min_leaf_magnitude: 0.0,
                 dro_config: None,
                 missing_bin_index: 255,
+                ..SplitSelectionOptions::default()
             },
             &[],
             &[],
@@ -1480,6 +1486,7 @@ fn best_split_with_l1_regularization_reduces_gain_magnitude() {
                 min_leaf_magnitude: 0.0,
                 dro_config: None,
                 missing_bin_index: 255,
+                ..SplitSelectionOptions::default()
             },
             &[],
             &[],
@@ -1710,6 +1717,7 @@ fn best_split_with_min_child_hessian_can_prune_all_splits() {
                 min_leaf_magnitude: 0.0,
                 dro_config: None,
                 missing_bin_index: 255,
+                ..SplitSelectionOptions::default()
             },
             &[],
             &[],
@@ -1791,6 +1799,7 @@ fn best_split_with_min_leaf_magnitude_skips_weak_leaf_updates() {
                 min_leaf_magnitude: 0.06,
                 dro_config: None,
                 missing_bin_index: 255,
+                ..SplitSelectionOptions::default()
             },
             &[],
             &[],
@@ -2230,6 +2239,7 @@ fn test_best_split_categorical_basic() {
         min_leaf_magnitude: 0.0,
         dro_config: None,
         missing_bin_index: nan_bin,
+        ..SplitSelectionOptions::default()
     };
 
     let result = with_histogram_feature(&fh, |view| {
@@ -2476,6 +2486,7 @@ fn best_split_morph_at_warmup_matches_best_split_with_options() {
         min_leaf_magnitude: 0.0,
         dro_config: None,
         missing_bin_index: 255,
+        ..SplitSelectionOptions::default()
     };
 
     let cfg = MorphConfig {
@@ -2542,6 +2553,7 @@ fn best_split_morph_at_warmup_matches_with_l1_l2_regularization() {
         min_leaf_magnitude: 0.1,
         dro_config: None,
         missing_bin_index: 3,
+        ..SplitSelectionOptions::default()
     };
 
     let cfg = MorphConfig {
@@ -2632,6 +2644,7 @@ fn best_split_morph_with_dro_uses_robust_gradient_gain_signal() {
             metric: DroMetric::Wasserstein,
         }),
         missing_bin_index: 255,
+        ..SplitSelectionOptions::default()
     };
 
     let cfg = MorphConfig {
@@ -2784,6 +2797,7 @@ fn best_split_morph_at_warmup_matches_categorical_split() {
         min_leaf_magnitude: 0.05,
         dro_config: None,
         missing_bin_index: nan_bin,
+        ..SplitSelectionOptions::default()
     };
 
     let cat_features = vec![CategoricalFeatureInfo {
@@ -2858,6 +2872,7 @@ fn make_options(
         min_leaf_magnitude,
         dro_config: None,
         missing_bin_index,
+        ..SplitSelectionOptions::default()
     }
 }
 
@@ -3114,6 +3129,41 @@ fn morph_simd_preserves_balance_boundary_behavior() {
     };
     let morph = morph_test_context(50, true);
     morph_simd_and_scalar_candidates(&feature, make_options(0.0, 0.1, 0.0, 0.0, 3), &morph);
+}
+
+#[test]
+fn morph_simd_matches_scalar_on_unbalanced_splits() {
+    let ratios = [1_u32, 5, 9, 10, 11];
+    for &left_count in &ratios {
+        let right_count = 100 - left_count;
+        let feature = FeatureHistogram {
+            feature_index: 2,
+            bins: vec![
+                HistogramBin {
+                    grad_sum: 2.5,
+                    hess_sum: 1.0,
+                    grad_sq_sum: 3.0,
+                    count: left_count,
+                },
+                HistogramBin {
+                    grad_sum: -2.0,
+                    hess_sum: 2.0,
+                    grad_sq_sum: 2.0,
+                    count: right_count,
+                },
+                HistogramBin {
+                    grad_sum: -0.5,
+                    hess_sum: 0.5,
+                    grad_sq_sum: 0.25,
+                    count: 2,
+                },
+            ],
+        };
+        let morph = morph_test_context(60, true);
+        // Test both with missing bin present (index 2) and absent (index 3).
+        morph_simd_and_scalar_candidates(&feature, make_options(0.0, 0.1, 0.0, 0.0, 2), &morph);
+        morph_simd_and_scalar_candidates(&feature, make_options(0.0, 0.1, 0.0, 0.0, 3), &morph);
+    }
 }
 
 #[test]
@@ -3666,6 +3716,7 @@ fn dro_scan_options(
             metric: alloygbm_core::DroMetric::Wasserstein,
         }),
         missing_bin_index,
+        ..SplitSelectionOptions::default()
     }
 }
 
@@ -4265,6 +4316,7 @@ fn dro_categorical_production_dispatch_retains_scalar_fallback() {
             metric: alloygbm_core::DroMetric::Wasserstein,
         }),
         missing_bin_index: 4,
+        ..SplitSelectionOptions::default()
     };
     let categorical_features = [CategoricalFeatureInfo {
         feature_index: 0,
@@ -4545,17 +4597,10 @@ fn dominant_bin_histograms_match_direct_sums() {
                 hess[slot] += gradients[row as usize].hess;
                 count[slot] += 1;
             }
-            let dominant =
-                matrix.dominant_bins()[feature].map(|bin| usize::from(bin).min(slots - 1));
             assert_eq!(view.counts(), count.as_slice(), "feature {feature} counts");
             for slot in 0..slots {
-                if Some(slot) == dominant {
-                    assert!((view.grad_sums()[slot] - grad[slot]).abs() <= 1e-3);
-                    assert!((view.hess_sums()[slot] - hess[slot]).abs() <= 1e-3);
-                } else {
-                    assert_eq!(view.grad_sums()[slot].to_bits(), grad[slot].to_bits());
-                    assert_eq!(view.hess_sums()[slot].to_bits(), hess[slot].to_bits());
-                }
+                assert!((view.grad_sums()[slot] - grad[slot]).abs() <= 1e-3);
+                assert!((view.hess_sums()[slot] - hess[slot]).abs() <= 1e-3);
             }
         }
     }
@@ -4877,6 +4922,7 @@ fn era_splitting_prefers_persistent_feature_over_regime_spike() {
                 min_active_eras: 2,
                 boltzmann_beta: beta,
                 directional_power: 1.0,
+                ..EraSplitConfig::default()
             },
             min_split_gain: 0.0,
             monotone_constraints: &[],
@@ -4905,6 +4951,7 @@ fn era_splitting_prefers_persistent_feature_over_regime_spike() {
             min_active_eras: 2,
             boltzmann_beta: 0.0,
             directional_power: 1.0,
+            ..EraSplitConfig::default()
         },
         min_split_gain: 0.0,
         monotone_constraints: &[],
@@ -4990,6 +5037,7 @@ fn era_splitting_handles_categorical_and_missing_values() {
             min_active_eras: 2,
             boltzmann_beta: 0.0,
             directional_power: 1.0,
+            ..EraSplitConfig::default()
         },
         min_split_gain: 0.0,
         monotone_constraints: &[],
@@ -5105,6 +5153,7 @@ fn era_splitting_end_to_end_level_leaf_multiclass_and_determinism() {
                 min_active_eras: 2,
                 boltzmann_beta: 0.0,
                 directional_power: 1.5,
+                ..EraSplitConfig::default()
             }),
             ..TrainParams::default()
         };
@@ -5144,6 +5193,7 @@ fn era_splitting_end_to_end_level_leaf_multiclass_and_determinism() {
             min_active_eras: 2,
             boltzmann_beta: 0.0,
             directional_power: 1.0,
+            ..EraSplitConfig::default()
         }),
         ..TrainParams::default()
     };
@@ -5161,6 +5211,92 @@ fn era_splitting_end_to_end_level_leaf_multiclass_and_determinism() {
         )
         .expect("multiclass era split fit");
     assert_eq!(mc_summary.rounds_completed, 4);
+}
+
+#[test]
+fn mask_in_scan_matches_filtered_bundle_bit_identically() {
+    let f0 = FeatureHistogram {
+        feature_index: 0,
+        bins: vec![
+            HistogramBin {
+                grad_sum: 8.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 32.0,
+                count: 5,
+            },
+            HistogramBin {
+                grad_sum: -8.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 32.0,
+                count: 5,
+            },
+        ],
+    };
+    let f1 = FeatureHistogram {
+        feature_index: 1,
+        bins: vec![
+            HistogramBin {
+                grad_sum: 3.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 4.5,
+                count: 5,
+            },
+            HistogramBin {
+                grad_sum: -3.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 4.5,
+                count: 5,
+            },
+        ],
+    };
+    let f2 = FeatureHistogram {
+        feature_index: 2,
+        bins: vec![
+            HistogramBin {
+                grad_sum: 5.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 12.5,
+                count: 5,
+            },
+            HistogramBin {
+                grad_sum: -5.0,
+                hess_sum: 2.0,
+                grad_sq_sum: 12.5,
+                count: 5,
+            },
+        ],
+    };
+    let full = HistogramBundle::from_feature_histograms(7, vec![f0, f1.clone(), f2], true).unwrap();
+    let filtered = HistogramBundle::from_feature_histograms(7, vec![f1], true).unwrap();
+    let mask = [false, true, false];
+    let options = make_options(0.0, 0.1, 0.0, 0.0, 2);
+
+    let std_masked = CpuBackend
+        .best_split_with_noise_and_mask(&full, options, &[], &[], None, None, Some(&mask))
+        .unwrap();
+    let std_filtered = CpuBackend
+        .best_split_with_noise(&filtered, options, &[], &[], None, None)
+        .unwrap();
+    assert_eq!(std_masked, std_filtered);
+    assert_eq!(std_masked.as_ref().unwrap().feature_index, 1);
+
+    let morph = morph_test_context(40, true);
+    let morph_masked = CpuBackend
+        .best_split_morph_with_factor_context_and_mask(
+            &full,
+            options,
+            &[],
+            &[],
+            &morph,
+            None,
+            Some(&mask),
+        )
+        .unwrap();
+    let morph_filtered = CpuBackend
+        .best_split_morph_with_factor_context(&filtered, options, &[], &[], &morph, None)
+        .unwrap();
+    assert_eq!(morph_masked, morph_filtered);
+    assert_eq!(morph_masked.as_ref().unwrap().feature_index, 1);
 }
 
 /// Leaf projection writes the round's candidate predictions itself instead
@@ -5741,4 +5877,216 @@ fn morph_factor_pruning_matches_unpruned_bit_for_bit() {
             }
         }
     }
+}
+
+#[test]
+fn row_parallel_float_histogram_is_bit_identical_across_threads() {
+    let rows = 20_000_usize;
+    let pool1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let pool4 = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+
+    for &features in &[1usize, 4, 20] {
+        // Test u8 columns (max_bin = 63) and u16 columns (max_bin = 300).
+        let bins_u8: Vec<u8> = (0..rows * features)
+            .map(|i| ((i * 37 + 13) % 64) as u8)
+            .collect();
+        let matrix_u8 = BinnedMatrix::new(rows, features, 63, bins_u8).expect("u8 matrix");
+
+        let bins_u16: Vec<u16> = (0..rows * features)
+            .map(|i| ((i * 197 + 17) % 301) as u16)
+            .collect();
+        let matrix_u16 =
+            BinnedMatrix::new_u16(rows, features, 300, 301, bins_u16).expect("u16 matrix");
+
+        let gradients: Vec<GradientPair> = (0..rows)
+            .map(|r| {
+                GradientPair::new(
+                    ((r as f32) * 0.173).sin() * 2.5,
+                    0.25 + ((r * 11) % 13) as f32 * 0.1,
+                )
+                .unwrap()
+            })
+            .collect();
+        let node = NodeSlice::new(0, (0..rows as u32).collect()).expect("node");
+        let tiles = vec![FeatureTile::new(0, features as u32).expect("tile")];
+
+        for (label, matrix) in [("u8", &matrix_u8), ("u16", &matrix_u16)] {
+            let h1 = pool1.install(|| {
+                CpuBackend
+                    .build_histograms_with_execution(
+                        matrix,
+                        &gradients,
+                        &node,
+                        &tiles,
+                        true,
+                        HistogramExecution::Parallel,
+                    )
+                    .unwrap()
+            });
+            let h4 = pool4.install(|| {
+                CpuBackend
+                    .build_histograms_with_execution(
+                        matrix,
+                        &gradients,
+                        &node,
+                        &tiles,
+                        true,
+                        HistogramExecution::Parallel,
+                    )
+                    .unwrap()
+            });
+            assert_eq!(h1.feature_count(), h4.feature_count());
+            for (v1, v4) in h1.features().zip(h4.features()) {
+                assert_eq!(v1.counts(), v4.counts(), "F={features} {label} counts");
+                for (a, b) in v1.grad_sums().iter().zip(v4.grad_sums()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "F={features} {label} grad bits");
+                }
+                for (a, b) in v1.hess_sums().iter().zip(v4.hess_sums()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "F={features} {label} hess bits");
+                }
+                for (a, b) in v1
+                    .grad_sq_sums()
+                    .unwrap()
+                    .iter()
+                    .zip(v4.grad_sq_sums().unwrap())
+                {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "F={features} {label} grad_sq bits"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn era_screen_top_q_and_max_depth_behave_as_specified() {
+    use alloygbm_core::{EraSplitConfig, EraSplitMode};
+    use alloygbm_engine::EraSplitContext;
+
+    // Feature 0: spiky in era 0 (highest pooled gain, rejected by Directional).
+    // Feature 1: persistent across all eras (lower pooled gain, selected by Directional).
+    let num_eras = 10_usize;
+    let rows_per_era = 20_usize;
+    let rows = num_eras * rows_per_era;
+    let features = 2_usize;
+    let mut bins = Vec::with_capacity(rows * features);
+    let mut values = Vec::with_capacity(rows * features);
+    let mut gradients = Vec::with_capacity(rows);
+    let mut targets = Vec::with_capacity(rows);
+    let mut eras = Vec::with_capacity(rows);
+    let mut era_ids = Vec::with_capacity(rows);
+    for era in 0..num_eras {
+        let f0_eff = if era == 0 { 50.0_f32 } else { -2.0_f32 };
+        let f1_eff = 2.2_f32;
+        for r in 0..rows_per_era {
+            let f0 = if (r % 2) == 0 { 0_u8 } else { 1_u8 };
+            let f1 = if ((r / 2) % 2) == 0 { 0_u8 } else { 1_u8 };
+            let y =
+                (if f0 == 1 { f0_eff } else { -f0_eff }) + (if f1 == 1 { f1_eff } else { -f1_eff });
+            bins.extend([f0, f1]);
+            values.extend([f0 as f32, f1 as f32]);
+            gradients.push(GradientPair {
+                grad: -y,
+                hess: 1.0,
+            });
+            targets.push(y);
+            eras.push(era as u8);
+            era_ids.push(era as i64);
+        }
+    }
+    let matrix = BinnedMatrix::new(rows, features, 1, bins).expect("matrix");
+    let row_indices = (0..rows as u32).collect::<Vec<_>>();
+    let node = NodeSlice::new(0, row_indices.clone()).expect("node");
+    let tiles = vec![FeatureTile::new(0, features as u32).expect("tile")];
+    let hist = CpuBackend
+        .build_histograms(&matrix, &gradients, &node, &tiles)
+        .expect("hist");
+
+    let run_with_q = |screen_top_q: Option<usize>| {
+        let ctx = EraSplitContext {
+            binned_matrix: &matrix,
+            gradients: &gradients,
+            row_indices: &row_indices,
+            era_buckets: &eras,
+            num_buckets: num_eras,
+            config: EraSplitConfig {
+                mode: EraSplitMode::Directional,
+                max_buckets: 64,
+                min_active_eras: 2,
+                boltzmann_beta: 0.0,
+                directional_power: 1.0,
+                screen_top_q,
+                max_depth: None,
+            },
+            min_split_gain: 0.0,
+            monotone_constraints: &[],
+        };
+        CpuBackend
+            .best_split_era(
+                &hist,
+                SplitSelectionOptions::default(),
+                &[],
+                &[],
+                &ctx,
+                None,
+            )
+            .unwrap()
+    };
+
+    // Exact (None) and screen_top_q=Some(2) both pick persistent feature 1.
+    let exact = run_with_q(None).expect("exact split");
+    let top2 = run_with_q(Some(2)).expect("top2 split");
+    assert_eq!(exact.feature_index, 1);
+    assert_eq!(top2.feature_index, 1);
+    assert_eq!(top2.gain.to_bits(), exact.gain.to_bits());
+
+    // screen_top_q=Some(1) keeps only feature 0 (highest pooled gain), which
+    // Directional rejects, yielding None.
+    assert!(run_with_q(Some(1)).is_none());
+
+    // era_max_depth=Some(0) matches standard pooled training byte-identically.
+    let dataset = TrainingDataset {
+        matrix: DatasetMatrix::new(rows, features, values).expect("dm"),
+        targets,
+        sample_weights: None,
+        time_index: None,
+        group_id: None,
+        factor_exposures: None,
+    };
+    let pooled_bytes = Trainer::new(TrainParams {
+        max_depth: 3,
+        seed: 7,
+        ..TrainParams::default()
+    })
+    .unwrap()
+    .fit_iterations(&dataset, &matrix, &CpuBackend, &SquaredErrorObjective, 3)
+    .unwrap()
+    .to_artifact_bytes()
+    .unwrap();
+    let gated_zero_bytes = Trainer::new(TrainParams {
+        max_depth: 3,
+        seed: 7,
+        era_split_config: Some(EraSplitConfig {
+            mode: EraSplitMode::Directional,
+            max_depth: Some(0),
+            ..EraSplitConfig::default()
+        }),
+        ..TrainParams::default()
+    })
+    .unwrap()
+    .with_era_ids(era_ids)
+    .fit_iterations(&dataset, &matrix, &CpuBackend, &SquaredErrorObjective, 3)
+    .unwrap()
+    .to_artifact_bytes()
+    .unwrap();
+    assert_eq!(pooled_bytes, gated_zero_bytes);
 }

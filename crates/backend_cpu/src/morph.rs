@@ -117,7 +117,7 @@ fn balance_adjustment(inputs: &MorphGainInputs) -> f32 {
     if balance_ratio >= 0.1 {
         return 0.0;
     }
-    -0.5 * (1.0 - (-10.0 * balance_ratio).exp())
+    -0.5 * (1.0 - (-10.0 * (0.1 - balance_ratio)).exp())
 }
 
 #[cfg(test)]
@@ -366,6 +366,37 @@ mod tests {
         let with_pen = compute_morph_gain(balanced, &cfg, &pre);
         let no_pen = compute_morph_gain(balanced, &cfg_no_balance, &pre_nb);
         assert!((with_pen - no_pen).abs() < 1e-6);
+    }
+
+    #[test]
+    fn balance_adjustment_monotonic_and_continuous_at_threshold() {
+        let make_ratio = |left_count: u32| MorphGainInputs {
+            parent: side(0.0, 0.0, 2.0, 1000),
+            left: side(1.0, 1.0, 1.0, left_count),
+            right: side(-1.0, -1.0, 1.0, 1000 - left_count),
+            iteration: 10,
+            total_iterations: 100,
+            grad_mean: 0.0,
+            grad_std: 1.0,
+            lambda_l2: 1.0,
+        };
+        let b00 = balance_adjustment(&make_ratio(0));
+        let b01 = balance_adjustment(&make_ratio(10));
+        let b05 = balance_adjustment(&make_ratio(50));
+        let b09 = balance_adjustment(&make_ratio(90));
+        let b0999 = balance_adjustment(&make_ratio(99));
+        let b10 = balance_adjustment(&make_ratio(100));
+
+        assert!((b00 - (-0.5 * (1.0 - (-1.0_f32).exp()))).abs() < 1e-6);
+        assert!(
+            b00 < b01 && b01 < b05 && b05 < b09 && b09 < b0999 && b0999 < b10,
+            "expected strictly increasing balance adjustment: {b00}, {b01}, {b05}, {b09}, {b0999}, {b10}"
+        );
+        assert_eq!(b10, 0.0);
+        assert!(
+            b0999.abs() < 0.01,
+            "expected continuity near 0.1, got {b0999}"
+        );
     }
 
     #[test]

@@ -4,10 +4,42 @@
 
 ### Changed
 
+- Correct MorphBoost's imbalance penalty and initialize its gradient EMA from
+  the first valid round. Newly fitted MorphBoost models can differ from 1.2.0,
+  including when `balance_penalty=False`, which still uses the corrected EMA.
+
 - Ranking validation uses its own query boundaries even when the training
   and validation sets contain the same number of rows. Ranking objectives now
   support sample weights. Pairwise objectives average the two document weights
   for each pair, and listwise metrics weight queries by their mean row weight.
+
+- Batch prediction can use QuickScorer on eligible trees within a mixed
+  ensemble while preserving the original tree summation order. Compaction
+  of piecewise-linear leaf terms can change the last bits of their predictions.
+
+- Add `tree_growth="symmetric"` for sharing a split feature and threshold
+  across eligible nodes at each depth. The sum of their gains is compared
+  with `min_split_gain`. A numeric split that saw no missing values routes
+  unseen missing values to its own larger child.
+
+- Add opt-in Era Split feature screening with `era_screen_top_q` and
+  `era_split_max_depth` for capping the depth of era-aware scoring. Screening
+  can skip the feature that would win the full era scan, or miss a valid split.
+- Add experimental float histogram kernels behind
+  `ALLOYGBM_EXPERIMENT_FLOAT_HISTOGRAMS=1`. Their summation order can change
+  fitted models, and throughput depends on the data shape and thread count.
+
+- Add Huber, pseudo-Huber, and absolute-error regression objectives.
+- Add `path_smooth` to shrink constant child leaf outputs toward their
+  parent's output after choosing a split. Shrinkage is Hessian-weighted.
+- Add deterministic `boosting_mode="bayesian_bootstrap"` for single-output
+  and multiclass fits. The joint multi-label trainer rejects this mode.
+
+- Add external initial margins (`init_score`, `eval_init_score`) and record
+  in the model artifact when prediction needs the external margin.
+- Add `colsample_bylevel`, `extra_trees`, and native categorical split
+  regularization. `cat_l2` affects split selection. Leaf outputs still use
+  the model's `lambda_l2`.
 
 - **Faster benchmark-orthogonal boosting and split-penalty search, same models.**
   With `benchmark_mode="leaf"` or `"both"`, the leaf projection writes the
@@ -64,7 +96,6 @@ metric's value instead of the built-in validation loss (see *Fixed*).
   heavily regularized trees for every library. Results are in
   `docs/benchmarks/numerai_scale_v1.md`.
 
-### Changed
 
 - **A missing value that a node never saw in training goes to its larger
   child.** The split scan learns where missing values go from the node's own
@@ -1954,7 +1985,6 @@ when the new features are not opted into.
   RNG-driven dropouts are intentionally not persisted; new rounds
   start fresh dropout bookkeeping (matching the v0.10.0 binary path).
 
-### Changed
 
 - **`MultiLabelGBMRanker.__init__` accepts `multi_label_mode`.**
   Defaults to `"independent"`; `"joint"` opts into the new shared

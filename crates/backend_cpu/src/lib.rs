@@ -10,6 +10,7 @@ use alloygbm_engine::{
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod arena;
@@ -63,6 +64,26 @@ thread_local! {
 /// node's rows when there are fewer than `1 / SPARSE_WALK_COST` as many: each
 /// costs a membership lookup on top of the work a node row costs.
 const SPARSE_WALK_COST: usize = 3;
+
+/// Number of interleaved bin copies used by the float histogram kernel to break
+/// same-bin FP store-to-load latency on large nodes.
+const FLOAT_INTERLEAVE_COPIES: usize = 4;
+const FLOAT_INTERLEAVE_MIN_ROWS: usize = 1_024;
+const FLOAT_INTERLEAVE_MIN_ROWS_PER_BIN: usize = 32;
+const FLOAT_INTERLEAVE_MAX_BINS: usize = 1_024;
+
+/// Fixed chunking parameters for deterministic row-parallel histogram builds.
+/// Chunk boundaries are independent of thread count so results are bit-identical
+/// across `n_jobs`.
+const ROW_PARALLEL_MIN_ROWS: usize = 16_384;
+const ROW_PARALLEL_CHUNK_ROWS: usize = 8_192;
+const ROW_PARALLEL_MAX_FEATURES: usize = 8;
+
+fn experimental_float_histograms_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("ALLOYGBM_EXPERIMENT_FLOAT_HISTOGRAMS").as_deref() == Ok("1"))
+}
 
 /// Identifies one histogram build, so a thread's [`RowPositions`] knows
 /// whether it already holds that node's rows. Starts at 1: 0 marks a row
@@ -291,6 +312,54 @@ impl CpuBackend {
         }
     }
 
+    /// Accumulate into [`FLOAT_INTERLEAVE_COPIES`] copies of the feature's bins
+    /// to break same-bin FP store-to-load latency, then sum copies in fixed
+    /// order (`0 + 1 + 2 + 3`) into `scratch[..feature_bins]` for determinism.
+    #[inline(always)]
+    fn accumulate_column_interleaved<T: Copy + Into<usize>, const INCLUDE_GRAD_SQ: bool>(
+        column: &[T],
+        node_gradients: &[GradientPair],
+        row_indices: &[u32],
+        scratch: &mut [BinAccumulator],
+        feature_bins: usize,
+        slot_cap: usize,
+    ) {
+        let (copy0, rest) =
+            scratch[..feature_bins * FLOAT_INTERLEAVE_COPIES].split_at_mut(feature_bins);
+        let (copy1, rest) = rest.split_at_mut(feature_bins);
+        let (copy2, copy3) = rest.split_at_mut(feature_bins);
+        let mut rows = row_indices.chunks_exact(FLOAT_INTERLEAVE_COPIES);
+        let mut grads = node_gradients.chunks_exact(FLOAT_INTERLEAVE_COPIES);
+        for (r, g) in (&mut rows).zip(&mut grads) {
+            let b0 = column[r[0] as usize].into().min(slot_cap);
+            let b1 = column[r[1] as usize].into().min(slot_cap);
+            let b2 = column[r[2] as usize].into().min(slot_cap);
+            let b3 = column[r[3] as usize].into().min(slot_cap);
+            Self::accumulate_slot::<INCLUDE_GRAD_SQ>(&mut copy0[b0], g[0]);
+            Self::accumulate_slot::<INCLUDE_GRAD_SQ>(&mut copy1[b1], g[1]);
+            Self::accumulate_slot::<INCLUDE_GRAD_SQ>(&mut copy2[b2], g[2]);
+            Self::accumulate_slot::<INCLUDE_GRAD_SQ>(&mut copy3[b3], g[3]);
+        }
+        Self::accumulate_column::<T, INCLUDE_GRAD_SQ>(
+            column,
+            grads.remainder(),
+            rows.remainder(),
+            copy0,
+            slot_cap,
+        );
+        for bin in 0..feature_bins {
+            let dst = &mut copy0[bin];
+            for src in [&copy1[bin], &copy2[bin], &copy3[bin]] {
+                dst.grad += src.grad;
+                dst.hess += src.hess;
+                if INCLUDE_GRAD_SQ {
+                    dst.grad_sq += src.grad_sq;
+                }
+                dst.count += src.count;
+            }
+        }
+    }
+
     /// [`Self::accumulate_column`] for a feature with a dominant bin: rows in
     /// `skip_slot` are left out, so that slot stays empty here and is filled
     /// in from the node totals afterwards.
@@ -495,22 +564,64 @@ impl CpuBackend {
                             );
                         }
                         (Some(BinColumn::U8(column)), None) => {
-                            Self::accumulate_column::<u8, INCLUDE_GRAD_SQ>(
-                                column,
-                                node_gradients,
-                                &node.row_indices,
-                                &mut arena.scratch,
-                                slot_cap,
-                            )
+                            if experimental_float_histograms_enabled()
+                                && node.row_indices.len() >= FLOAT_INTERLEAVE_MIN_ROWS
+                                && node.row_indices.len()
+                                    >= feature_bins * FLOAT_INTERLEAVE_MIN_ROWS_PER_BIN
+                                && feature_bins <= FLOAT_INTERLEAVE_MAX_BINS
+                            {
+                                let needed = feature_bins * FLOAT_INTERLEAVE_COPIES;
+                                if arena.scratch.len() < needed {
+                                    arena.scratch.resize(needed, BinAccumulator::default());
+                                }
+                                arena.scratch[feature_bins..needed].fill(BinAccumulator::default());
+                                Self::accumulate_column_interleaved::<u8, INCLUDE_GRAD_SQ>(
+                                    column,
+                                    node_gradients,
+                                    &node.row_indices,
+                                    &mut arena.scratch,
+                                    feature_bins,
+                                    slot_cap,
+                                );
+                            } else {
+                                Self::accumulate_column::<u8, INCLUDE_GRAD_SQ>(
+                                    column,
+                                    node_gradients,
+                                    &node.row_indices,
+                                    &mut arena.scratch,
+                                    slot_cap,
+                                );
+                            }
                         }
                         (Some(BinColumn::U16(column)), None) => {
-                            Self::accumulate_column::<u16, INCLUDE_GRAD_SQ>(
-                                column,
-                                node_gradients,
-                                &node.row_indices,
-                                &mut arena.scratch,
-                                slot_cap,
-                            )
+                            if experimental_float_histograms_enabled()
+                                && node.row_indices.len() >= FLOAT_INTERLEAVE_MIN_ROWS
+                                && node.row_indices.len()
+                                    >= feature_bins * FLOAT_INTERLEAVE_MIN_ROWS_PER_BIN
+                                && feature_bins <= FLOAT_INTERLEAVE_MAX_BINS
+                            {
+                                let needed = feature_bins * FLOAT_INTERLEAVE_COPIES;
+                                if arena.scratch.len() < needed {
+                                    arena.scratch.resize(needed, BinAccumulator::default());
+                                }
+                                arena.scratch[feature_bins..needed].fill(BinAccumulator::default());
+                                Self::accumulate_column_interleaved::<u16, INCLUDE_GRAD_SQ>(
+                                    column,
+                                    node_gradients,
+                                    &node.row_indices,
+                                    &mut arena.scratch,
+                                    feature_bins,
+                                    slot_cap,
+                                );
+                            } else {
+                                Self::accumulate_column::<u16, INCLUDE_GRAD_SQ>(
+                                    column,
+                                    node_gradients,
+                                    &node.row_indices,
+                                    &mut arena.scratch,
+                                    slot_cap,
+                                );
+                            }
                         }
                         (None, _) => {
                             for (position, &row_index) in node.row_indices.iter().enumerate() {
@@ -858,6 +969,7 @@ impl CpuBackend {
         node: &NodeSlice,
         feature_tiles: &[FeatureTile],
         parallel_tiles: bool,
+        allow_parallel_rows: bool,
         include_grad_sq: bool,
     ) -> EngineResult<HistogramBundle> {
         if gradients.len() != binned_matrix.row_count {
@@ -883,6 +995,7 @@ impl CpuBackend {
             node,
             feature_tiles,
             parallel_tiles,
+            allow_parallel_rows,
             include_grad_sq,
         )
     }
@@ -895,6 +1008,7 @@ impl CpuBackend {
         node: &NodeSlice,
         feature_tiles: &[FeatureTile],
         parallel_tiles: bool,
+        allow_parallel_rows: bool,
         include_grad_sq: bool,
     ) -> EngineResult<HistogramBundle> {
         let bin_count = binned_matrix.max_bin as usize + 1;
@@ -916,6 +1030,128 @@ impl CpuBackend {
             });
         let sparse_node = sparse_node.as_ref();
         let total_bins = Self::node_bundle_bins(binned_matrix, feature_tiles, bin_count);
+
+        // Deterministic fixed-chunk row splitting for large dense col-major nodes.
+        // The same chunk boundaries and chunk reduction order are used whether
+        // executing in parallel or sequentially, so histograms are bit-identical
+        // across n_jobs and tile counts.
+        let selected_features: usize = feature_tiles
+            .iter()
+            .map(|tile| (tile.end_feature - tile.start_feature) as usize)
+            .sum();
+        let use_row_chunks = experimental_float_histograms_enabled()
+            && node.row_indices.len() >= ROW_PARALLEL_MIN_ROWS
+            && (selected_features <= ROW_PARALLEL_MAX_FEATURES || bin_count > 256)
+            && binned_matrix.feature_bundle_map().is_none()
+            && binned_matrix.has_col_major()
+            && sparse_node.is_none();
+        if use_row_chunks {
+            let num_threads = rayon::current_num_threads();
+            let parallel_rows =
+                allow_parallel_rows && num_threads > 1 && feature_tiles.len() < num_threads;
+            let row_chunks: Vec<(&[u32], &[GradientPair])> = node
+                .row_indices
+                .chunks(ROW_PARALLEL_CHUNK_ROWS)
+                .zip(node_gradients.chunks(ROW_PARALLEL_CHUNK_ROWS))
+                .collect();
+            if parallel_rows {
+                let mut chunk_bundles = row_chunks
+                    .par_iter()
+                    .map(|&(chunk_rows, chunk_grads)| {
+                        let chunk_node = NodeSlice {
+                            node_id: node.node_id,
+                            row_indices: chunk_rows.to_vec(),
+                        };
+                        let mut bundle: Option<HistogramBundle> = None;
+                        for tile in feature_tiles {
+                            Self::build_tile_then(
+                                binned_matrix,
+                                chunk_grads,
+                                &chunk_node,
+                                tile,
+                                bin_count,
+                                include_grad_sq,
+                                None,
+                                |arena, start_feature| {
+                                    match &mut bundle {
+                                        Some(existing) => {
+                                            arena.append_onto(existing, start_feature)?
+                                        }
+                                        None => {
+                                            let mut created =
+                                                arena.to_bundle(node.node_id, start_feature)?;
+                                            created.reserve_bins(
+                                                total_bins
+                                                    .saturating_sub(created.total_bin_count()),
+                                            );
+                                            bundle = Some(created);
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                        }
+                        Ok(bundle.expect("feature tiles are non-empty"))
+                    })
+                    .collect::<EngineResult<Vec<_>>>()?;
+                let mut acc = chunk_bundles
+                    .drain(..1)
+                    .next()
+                    .expect("row chunks are non-empty");
+                for chunk in &chunk_bundles {
+                    acc.add_in_place(chunk).map_err(EngineError::from)?;
+                }
+                return Ok(acc);
+            }
+            let build_tile_chunked = |tile: &FeatureTile| -> EngineResult<HistogramBundle> {
+                let mut acc: Option<HistogramBundle> = None;
+                for &(chunk_rows, chunk_grads) in &row_chunks {
+                    let chunk_node = NodeSlice {
+                        node_id: node.node_id,
+                        row_indices: chunk_rows.to_vec(),
+                    };
+                    let chunk_bundle = Self::build_feature_histograms_for_tile(
+                        binned_matrix,
+                        chunk_grads,
+                        &chunk_node,
+                        tile,
+                        bin_count,
+                        include_grad_sq,
+                        None,
+                    )?;
+                    match &mut acc {
+                        Some(existing) => existing
+                            .add_in_place(&chunk_bundle)
+                            .map_err(EngineError::from)?,
+                        None => acc = Some(chunk_bundle),
+                    }
+                }
+                Ok(acc.expect("row chunks are non-empty"))
+            };
+            let mut per_tile_histograms = if parallel_tiles {
+                feature_tiles
+                    .par_iter()
+                    .map(build_tile_chunked)
+                    .collect::<Vec<_>>()
+            } else {
+                feature_tiles
+                    .iter()
+                    .map(build_tile_chunked)
+                    .collect::<Vec<_>>()
+            };
+            let mut histograms = per_tile_histograms
+                .drain(..1)
+                .next()
+                .expect("feature tiles are non-empty")?;
+            histograms.reserve_bins(total_bins.saturating_sub(histograms.total_bin_count()));
+            for tile_histograms in per_tile_histograms {
+                histograms
+                    .append(tile_histograms?)
+                    .map_err(EngineError::from)?;
+            }
+            return Ok(histograms);
+        }
+
         if parallel_tiles {
             let mut per_tile_histograms = feature_tiles
                 .par_iter()
@@ -1143,7 +1379,7 @@ impl CpuBackend {
         options: SplitSelectionOptions,
         factor_context: Option<&FactorSplitContext<'_>>,
     ) -> Option<SplitCandidate> {
-        if factor_context.is_some() {
+        if factor_context.is_some() || options.extra_trees_seed.is_some() {
             return Self::best_split_for_feature_inner(
                 feature_histogram,
                 node_id,
@@ -1662,6 +1898,35 @@ impl CpuBackend {
         // Scan only non-missing bins (0..min(num_bins-1, MISSING_BIN-1)).
         let scan_limit = feature_histogram.len().min(missing_bin_idx);
         let edge_limit = feature_histogram.edge_scan_limit(scan_limit);
+
+        // When extra_trees is enabled, pick one deterministic random threshold
+        // between the first and last populated non-missing bin for this
+        // (seed, node_id, feature_index).
+        let extra_trees_target_bin: Option<usize> = options.extra_trees_seed.and_then(|et_seed| {
+            let mut first_non_empty: Option<usize> = None;
+            let mut last_non_empty: Option<usize> = None;
+            for (idx, bin) in feature_histogram.bins().enumerate().take(scan_limit) {
+                if bin.count > 0 {
+                    if first_non_empty.is_none() {
+                        first_non_empty = Some(idx);
+                    }
+                    last_non_empty = Some(idx);
+                }
+            }
+            let (first, last) = (first_non_empty?, last_non_empty?);
+            if first >= last {
+                return Some(first);
+            }
+            let span = (last - first) as u64;
+            let mut z = et_seed
+                ^ (node_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (feature_histogram.feature_index() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            Some(first + (z % span) as usize)
+        });
+
         for (threshold_bin, bin) in feature_histogram.bins().enumerate().take(scan_limit) {
             left_grad += bin.grad_sum;
             left_hess += bin.hess_sum;
@@ -1669,6 +1934,12 @@ impl CpuBackend {
             left_count += bin.count;
             if let Some(scratch) = factor_scratch.as_deref_mut() {
                 scratch.add_numeric_threshold_bin_to_left(threshold_bin);
+            }
+
+            if let Some(target_bin) = extra_trees_target_bin
+                && threshold_bin != target_bin
+            {
+                continue;
             }
 
             // Skip if this isn't a valid split point (need at least the
@@ -2010,12 +2281,13 @@ impl CpuBackend {
         let mut nm_total_grad_sq = 0.0_f32;
         let mut nm_total_count = 0_u32;
 
+        let min_cat_count = options.min_data_per_group.max(1);
         let scan_limit = num_categories
             .min(feature_histogram.len())
             .min(missing_bin_idx);
         for bin_id in 0..scan_limit {
             let bin = feature_histogram.bin(bin_id).expect("bounded bin");
-            if bin.count > 0 {
+            if bin.count as usize >= min_cat_count {
                 categories.push((
                     bin_id as u16,
                     bin.grad_sum,
@@ -2030,7 +2302,13 @@ impl CpuBackend {
             nm_total_count += bin.count;
         }
 
-        if categories.len() < 2 {
+        let eligible_count = categories.iter().map(|category| category.4).sum::<u32>();
+        let prefix_count = if eligible_count < nm_total_count {
+            categories.len()
+        } else {
+            categories.len().saturating_sub(1)
+        };
+        if prefix_count == 0 {
             return None;
         }
 
@@ -2042,9 +2320,19 @@ impl CpuBackend {
             return None;
         }
 
+        let cat_options = SplitSelectionOptions {
+            l2_lambda: options.l2_lambda + options.cat_l2,
+            ..options
+        };
+
         let total_count = nm_total_count + missing_count;
-        let parent_gain_term =
-            split_gain_term(total_grad, total_hess, total_grad_sq, total_count, &options);
+        let parent_gain_term = split_gain_term(
+            total_grad,
+            total_hess,
+            total_grad_sq,
+            total_count,
+            &cat_options,
+        );
         let parent_grad_for_morph = if matches!(&strategy, GainStrategy::Morph(_)) {
             leaf_effective_gradient(
                 total_grad,
@@ -2062,6 +2350,7 @@ impl CpuBackend {
         // ordering. For DRO mode, the robust effective gradient can reorder
         // categories when gradient dispersion changes the leaf signal.
         let dro_sort_config = options.dro_config.filter(|config| config.radius > 0.0);
+        let sort_reg = cat_options.l2_lambda + options.cat_smooth + EPSILON;
         categories.sort_by(|a, b| {
             let grad_a = if dro_sort_config.is_some() {
                 leaf_effective_gradient(a.1, a.3, a.4, options.l1_alpha, dro_sort_config.as_ref())
@@ -2073,8 +2362,8 @@ impl CpuBackend {
             } else {
                 b.1
             };
-            let score_a = grad_a / (a.2 + options.l2_lambda + EPSILON);
-            let score_b = grad_b / (b.2 + options.l2_lambda + EPSILON);
+            let score_a = grad_a / (a.2 + sort_reg);
+            let score_b = grad_b / (b.2 + sort_reg);
             score_a
                 .partial_cmp(&score_b)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -2098,8 +2387,9 @@ impl CpuBackend {
             );
         }
 
-        // Try splits: first k categories go left, rest go right (k = 1..len-1).
-        for k in 0..categories.len() - 1 {
+        // Rare categories stay on the right, including when the prefix contains
+        // every eligible category.
+        for k in 0..prefix_count {
             let (_, g, h, q, c) = categories[k];
             left_grad += g;
             left_hess += h;
@@ -2180,8 +2470,8 @@ impl CpuBackend {
                     options.l1_alpha,
                     options.dro_config.as_ref(),
                 );
-                let left_denom = left.hess + options.l2_lambda + EPSILON;
-                let right_denom = right.hess + options.l2_lambda + EPSILON;
+                let left_denom = left.hess + cat_options.l2_lambda + EPSILON;
+                let right_denom = right.hess + cat_options.l2_lambda + EPSILON;
 
                 // Apply min_leaf_magnitude filter uniformly.
                 if options.min_leaf_magnitude > 0.0 {
@@ -2196,15 +2486,19 @@ impl CpuBackend {
 
                 let mut gain = match &strategy {
                     GainStrategy::Standard => {
-                        split_gain_term(left.grad, left.hess, left.grad_sq, left.count, &options)
-                            + split_gain_term(
-                                right.grad,
-                                right.hess,
-                                right.grad_sq,
-                                right.count,
-                                &options,
-                            )
-                            - parent_gain_term
+                        split_gain_term(
+                            left.grad,
+                            left.hess,
+                            left.grad_sq,
+                            left.count,
+                            &cat_options,
+                        ) + split_gain_term(
+                            right.grad,
+                            right.hess,
+                            right.grad_sq,
+                            right.count,
+                            &cat_options,
+                        ) - parent_gain_term
                     }
                     GainStrategy::Morph(morph) => {
                         use crate::morph::{MorphGainInputs, SplitSideStats, compute_morph_gain};
@@ -2231,7 +2525,7 @@ impl CpuBackend {
                             total_iterations: morph.total_iterations.max(1),
                             grad_mean: morph.grad_mean,
                             grad_std: morph.grad_std,
-                            lambda_l2: options.l2_lambda,
+                            lambda_l2: cat_options.l2_lambda,
                         };
                         compute_morph_gain(inputs, &morph.config, &morph.precomputed)
                     }
@@ -2250,7 +2544,7 @@ impl CpuBackend {
                     let benchmark = ctx.benchmark.map(|terms| {
                         // The parent's own Newton value over both children.
                         let parent_leaf_value = -(left_grad_for_gain + right_grad_for_gain)
-                            / (left.hess + right.hess + options.l2_lambda + EPSILON);
+                            / (left.hess + right.hess + cat_options.l2_lambda + EPSILON);
                         (terms, parent_leaf_value)
                     });
                     gain -= scratch.categorical_prefix_penalty(
@@ -2299,6 +2593,170 @@ impl CpuBackend {
             }
         }
 
+        // One-vs-rest single-category splits for low-cardinality categoricals
+        // when `max_cat_to_onehot > 0 && num_categories <= max_cat_to_onehot`.
+        if options.max_cat_to_onehot > 0
+            && num_categories <= options.max_cat_to_onehot
+            && factor_context.is_none()
+        {
+            let bitset_bytes = num_categories.div_ceil(8).max(1);
+            for &(cat_bin, g, h, q, c) in &categories {
+                let right_grad = nm_total_grad - g;
+                let right_hess = nm_total_hess - h;
+                let right_grad_sq = nm_total_grad_sq - q;
+                let right_count = nm_total_count.saturating_sub(c);
+
+                let candidates = [
+                    MissingDirectionCandidate {
+                        left: ScalarSideStats {
+                            grad: g + missing_grad,
+                            hess: h + missing_hess,
+                            grad_sq: q + missing_grad_sq,
+                            count: c + missing_count,
+                        },
+                        right: ScalarSideStats {
+                            grad: right_grad,
+                            hess: right_hess,
+                            grad_sq: right_grad_sq,
+                            count: right_count,
+                        },
+                        default_left: true,
+                    },
+                    MissingDirectionCandidate {
+                        left: ScalarSideStats {
+                            grad: g,
+                            hess: h,
+                            grad_sq: q,
+                            count: c,
+                        },
+                        right: ScalarSideStats {
+                            grad: right_grad + missing_grad,
+                            hess: right_hess + missing_hess,
+                            grad_sq: right_grad_sq + missing_grad_sq,
+                            count: right_count + missing_count,
+                        },
+                        default_left: false,
+                    },
+                ];
+
+                for candidate in candidates {
+                    let left = candidate.left;
+                    let right = candidate.right;
+                    let min_rows = options.min_rows_per_leaf as u32;
+                    if left.count < min_rows
+                        || right.count < min_rows
+                        || left.hess <= options.min_child_hessian
+                        || right.hess <= options.min_child_hessian
+                    {
+                        continue;
+                    }
+                    let left_grad_for_gain = leaf_effective_gradient(
+                        left.grad,
+                        left.grad_sq,
+                        left.count,
+                        options.l1_alpha,
+                        options.dro_config.as_ref(),
+                    );
+                    let right_grad_for_gain = leaf_effective_gradient(
+                        right.grad,
+                        right.grad_sq,
+                        right.count,
+                        options.l1_alpha,
+                        options.dro_config.as_ref(),
+                    );
+                    let left_denom = left.hess + cat_options.l2_lambda + EPSILON;
+                    let right_denom = right.hess + cat_options.l2_lambda + EPSILON;
+                    if options.min_leaf_magnitude > 0.0 {
+                        let left_mag = left_grad_for_gain.abs() / left_denom;
+                        let right_mag = right_grad_for_gain.abs() / right_denom;
+                        if left_mag < options.min_leaf_magnitude
+                            && right_mag < options.min_leaf_magnitude
+                        {
+                            continue;
+                        }
+                    }
+                    let gain = match &strategy {
+                        GainStrategy::Standard => {
+                            split_gain_term(
+                                left.grad,
+                                left.hess,
+                                left.grad_sq,
+                                left.count,
+                                &cat_options,
+                            ) + split_gain_term(
+                                right.grad,
+                                right.hess,
+                                right.grad_sq,
+                                right.count,
+                                &cat_options,
+                            ) - parent_gain_term
+                        }
+                        GainStrategy::Morph(morph) => {
+                            use crate::morph::{
+                                MorphGainInputs, SplitSideStats, compute_morph_gain,
+                            };
+                            let inputs = MorphGainInputs {
+                                parent: SplitSideStats {
+                                    gain_gradient_sum: parent_grad_for_morph,
+                                    info_gradient_sum: parent_grad_for_morph,
+                                    hessian_sum: total_hess,
+                                    count: total_count,
+                                },
+                                left: SplitSideStats {
+                                    gain_gradient_sum: left_grad_for_gain,
+                                    info_gradient_sum: left_grad_for_gain,
+                                    hessian_sum: left.hess,
+                                    count: left.count,
+                                },
+                                right: SplitSideStats {
+                                    gain_gradient_sum: right_grad_for_gain,
+                                    info_gradient_sum: right_grad_for_gain,
+                                    hessian_sum: right.hess,
+                                    count: right.count,
+                                },
+                                iteration: morph.iteration,
+                                total_iterations: morph.total_iterations.max(1),
+                                grad_mean: morph.grad_mean,
+                                grad_std: morph.grad_std,
+                                lambda_l2: cat_options.l2_lambda,
+                            };
+                            compute_morph_gain(inputs, &morph.config, &morph.precomputed)
+                        }
+                    };
+                    if !gain.is_finite() {
+                        continue;
+                    }
+                    if gain_materially_exceeds(gain, best_gain) {
+                        let mut bitset = vec![0u8; bitset_bytes];
+                        let idx = cat_bin as usize;
+                        bitset[idx / 8] |= 1u8 << (idx % 8);
+                        best_gain = gain;
+                        best_candidate = Some(SplitCandidate {
+                            node_id,
+                            feature_index: feature_histogram.feature_index(),
+                            threshold_bin: 0,
+                            gain,
+                            default_left: candidate.default_left,
+                            is_categorical: true,
+                            categorical_bitset: Some(bitset),
+                            left_stats: NodeStats {
+                                grad_sum: left.grad,
+                                hess_sum: left.hess,
+                                grad_sq_sum: left.grad_sq,
+                                row_count: left.count,
+                            },
+                            right_stats: NodeStats {
+                                grad_sum: right.grad,
+                                hess_sum: right.hess,
+                                grad_sq_sum: right.grad_sq,
+                                row_count: right.count,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
         best_candidate
     }
 
@@ -2306,10 +2764,20 @@ impl CpuBackend {
         histograms: &HistogramBundle,
         feature_weights: &[f32],
         noise: Option<SplitNoise>,
+        allowed_features: Option<&[bool]>,
         find_unpenalized: impl Fn(HistogramFeatureView<'_>) -> Option<SplitCandidate>,
         find_penalized: impl Fn(HistogramFeatureView<'_>, f32) -> Option<SplitCandidate>,
     ) -> Option<SplitCandidate> {
-        let features: Vec<HistogramFeatureView<'_>> = histograms.features().collect();
+        let features: Vec<HistogramFeatureView<'_>> = histograms
+            .features()
+            .filter(|fh| {
+                allowed_features.is_none_or(|mask| {
+                    mask.get(fh.feature_index() as usize)
+                        .copied()
+                        .unwrap_or(false)
+                })
+            })
+            .collect();
         if features.is_empty() {
             return None;
         }
@@ -2499,11 +2967,36 @@ impl CpuBackend {
         factor_context: Option<&FactorSplitContext<'_>>,
         noise: Option<SplitNoise>,
     ) -> Option<SplitCandidate> {
+        Self::best_split_with_options_internal_masked(
+            histograms,
+            options,
+            feature_weights,
+            categorical_features,
+            factor_context,
+            noise,
+            None,
+        )
+    }
+
+    pub(crate) fn best_split_with_options_internal_masked(
+        histograms: &HistogramBundle,
+        options: SplitSelectionOptions,
+        feature_weights: &[f32],
+        categorical_features: &[CategoricalFeatureInfo],
+        factor_context: Option<&FactorSplitContext<'_>>,
+        noise: Option<SplitNoise>,
+        allowed_features: Option<&[bool]>,
+    ) -> Option<SplitCandidate> {
         let find_best_for = |fh: HistogramFeatureView<'_>,
                              ctx: Option<&FactorSplitContext<'_>>,
                              floor: f32|
          -> Option<SplitCandidate> {
             let fi = fh.feature_index() as usize;
+            if let Some(mask) = allowed_features
+                && !mask.get(fi).copied().unwrap_or(false)
+            {
+                return None;
+            }
             if let Some(cat_info) = categorical_features.iter().find(|c| c.feature_index == fi) {
                 Self::best_split_for_categorical_feature_inner_with_floor(
                     fh,
@@ -2551,6 +3044,7 @@ impl CpuBackend {
                 histograms,
                 feature_weights,
                 noise,
+                allowed_features,
                 bound_for,
                 |fh, floor| find_best_for(fh, factor_context, floor),
             );

@@ -115,6 +115,8 @@ pub struct GradientEmaStats {
     pub std: f32,
     /// Decay rate (0.05 per the paper).
     pub alpha: f32,
+    /// Whether `mean` and `std` have been seeded from at least one valid round.
+    pub initialized: bool,
 }
 
 impl Default for GradientEmaStats {
@@ -123,12 +125,16 @@ impl Default for GradientEmaStats {
             mean: 0.0,
             std: 1.0,
             alpha: 0.05,
+            initialized: false,
         }
     }
 }
 
 impl GradientEmaStats {
     /// Update EMA in place from a new round's gradient slice.
+    ///
+    /// On the first valid update, seeds `mean` and `std` directly so round 0
+    /// is not biased toward `(0.0, 1.0)`.
     ///
     /// Non-finite inputs (NaN, Inf) are silently skipped so the running stats
     /// don't get permanently poisoned by transient numerical issues in
@@ -156,8 +162,14 @@ impl GradientEmaStats {
             return;
         }
         let std = var.sqrt();
-        self.mean = (1.0 - self.alpha) * self.mean + self.alpha * mean;
-        self.std = (1.0 - self.alpha) * self.std + self.alpha * std;
+        if !self.initialized {
+            self.mean = mean;
+            self.std = std;
+            self.initialized = true;
+        } else {
+            self.mean = (1.0 - self.alpha) * self.mean + self.alpha * mean;
+            self.std = (1.0 - self.alpha) * self.std + self.alpha * std;
+        }
     }
 
     #[cfg(test)]
@@ -180,7 +192,13 @@ impl GradientEmaStats {
             return;
         }
         let std = var.sqrt();
-        self.mean = (1.0 - self.alpha) * self.mean + self.alpha * mean;
-        self.std = (1.0 - self.alpha) * self.std + self.alpha * std;
+        if !self.initialized {
+            self.mean = mean;
+            self.std = std;
+            self.initialized = true;
+        } else {
+            self.mean = (1.0 - self.alpha) * self.mean + self.alpha * mean;
+            self.std = (1.0 - self.alpha) * self.std + self.alpha * std;
+        }
     }
 }

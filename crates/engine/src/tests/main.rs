@@ -2427,6 +2427,7 @@ fn monotone_contract_compliant_warm_start_prefix_is_unchanged() {
     let prior_stumps = prior.stumps.clone();
     let prior_rounds_completed = prior.rounds_completed();
     let warm_start = WarmStartState {
+        requires_init_score: false,
         baseline_prediction: prior.baseline_prediction,
         stumps: prior.stumps,
         initial_rounds_completed: prior_rounds_completed,
@@ -2501,6 +2502,7 @@ fn monotone_contract_compliant_warm_start_accepts_phantom_rounds() {
             &SquaredErrorObjective,
             controls,
             WarmStartState {
+                requires_init_score: false,
                 baseline_prediction: 0.0,
                 stumps: vec![compliant_tree_after_phantom],
                 initial_rounds_completed: 2,
@@ -2556,6 +2558,7 @@ fn monotone_contract_rejects_retained_native_categorical_split_without_current_m
             &SquaredErrorObjective,
             controls,
             WarmStartState {
+                requires_init_score: false,
                 baseline_prediction: 0.0,
                 stumps: vec![categorical_stump],
                 initial_rounds_completed: 1,
@@ -2614,6 +2617,7 @@ fn monotone_contract_rejects_retained_non_unit_dart_weights() {
             &SquaredErrorObjective,
             controls,
             WarmStartState {
+                requires_init_score: false,
                 baseline_prediction: 0.0,
                 stumps: vec![weighted_stump],
                 initial_rounds_completed: 1,
@@ -2673,6 +2677,7 @@ fn monotone_contract_violating_legacy_warm_start_is_rejected() {
             &SquaredErrorObjective,
             controls,
             WarmStartState {
+                requires_init_score: false,
                 baseline_prediction: 0.0,
                 stumps: vec![violating_stump],
                 initial_rounds_completed: 1,
@@ -3239,6 +3244,7 @@ fn warm_start_neutralization_requires_factor_exposures_to_be_supplied() {
         ..TrainParams::default()
     };
     let warm_start = WarmStartState {
+        requires_init_score: false,
         baseline_prediction: 0.0,
         stumps: Vec::new(),
         initial_rounds_completed: 1,
@@ -3346,6 +3352,7 @@ fn multiclass_warm_start_neutralization_requires_factor_exposures_to_be_supplied
         ..TrainParams::default()
     };
     let warm_start = MultiClassWarmStartState {
+        requires_init_score: false,
         baseline_predictions: vec![0.0, 0.0],
         class_stumps: vec![Vec::new(), Vec::new()],
         initial_rounds_completed: 1,
@@ -3911,6 +3918,7 @@ fn dart_boosting_mode_supports_warm_start() {
         .fit_iterations(&dataset, &binned, &backend, &SquaredErrorObjective, 2)
         .expect("cold fit");
     let warm_start = WarmStartState {
+        requires_init_score: false,
         baseline_prediction: cold_model.baseline_prediction,
         stumps: cold_model.stumps.clone(),
         initial_rounds_completed: 2,
@@ -3969,6 +3977,7 @@ fn warm_start_early_stopping_truncates_against_new_round_counts() {
     );
 
     let warm_start = WarmStartState {
+        requires_init_score: false,
         baseline_prediction: cold_model.baseline_prediction,
         stumps: cold_model.stumps.clone(),
         initial_rounds_completed: 3,
@@ -5070,6 +5079,7 @@ fn sampled_builder_deltas_plus_excluded_replay(
             None,
             None,
             None,
+            None,
         )?
     } else {
         build_tree_level_wise(
@@ -5088,6 +5098,7 @@ fn sampled_builder_deltas_plus_excluded_replay(
             None,
             None,
             raw_features,
+            None,
             None,
             None,
             None,
@@ -5828,6 +5839,7 @@ fn sampled_prediction_delta_weighted_goss_warm_start_validation_matches_retained
             .expect("weighted GOSS prior fit succeeds");
         let prior_stumps = prior.model.stumps.clone();
         let warm_start = WarmStartState {
+            requires_init_score: false,
             baseline_prediction: prior.model.baseline_prediction,
             stumps: prior.model.stumps.clone(),
             initial_rounds_completed: prior.rounds_completed,
@@ -6906,6 +6918,7 @@ fn fit_iterations_summary_allows_bounded_weak_improvement_rounds() {
 #[test]
 fn predict_row_applies_non_root_nodes_only_when_path_matches() {
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.0,
         feature_count: 1,
         stumps: vec![
@@ -7326,6 +7339,7 @@ fn fit_iterations_with_single_target_encoded_feature_attaches_categorical_state(
 fn trained_model_artifact_accepts_legacy_trees_only_payload() {
     let model = sample_trained_model();
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: (0..model.feature_count)
             .map(|index| format!("f{index}"))
@@ -7352,6 +7366,7 @@ fn trained_model_artifact_accepts_legacy_trees_only_payload() {
 fn strict_mode_rejects_legacy_trees_only_payload() {
     let model = sample_trained_model();
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: (0..model.feature_count)
             .map(|index| format!("f{index}"))
@@ -7712,6 +7727,7 @@ fn artifact_compatibility_report_classifies_dual_section_payload() {
 fn artifact_compatibility_report_classifies_legacy_trees_only_payload() {
     let model = sample_trained_model();
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: (0..model.feature_count)
             .map(|index| format!("f{index}"))
@@ -7953,6 +7969,7 @@ fn histogram_bundle_new_zeroed_creates_correct_structure() {
 fn artifact_compatibility_report_marks_malformed_required_sections_incompatible() {
     let model = sample_trained_model();
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: (0..model.feature_count)
             .map(|index| format!("f{index}"))
@@ -8001,6 +8018,7 @@ fn from_artifact_bytes_auto_selects_strict_for_dual_section_payload() {
 fn from_artifact_bytes_auto_selects_legacy_for_trees_only_payload() {
     let model = sample_trained_model();
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: (0..model.feature_count)
             .map(|index| format!("f{index}"))
@@ -8031,6 +8049,7 @@ fn from_artifact_bytes_auto_selects_legacy_for_trees_only_payload() {
 fn from_artifact_bytes_auto_rejects_malformed_required_section_layouts() {
     let model = sample_trained_model();
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: (0..model.feature_count)
             .map(|index| format!("f{index}"))
@@ -8071,6 +8090,7 @@ fn from_artifact_bytes_auto_rejects_malformed_required_section_layouts() {
 fn trained_model_artifact_rejects_missing_required_sections() {
     let model = sample_trained_model();
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: (0..model.feature_count)
             .map(|index| format!("f{index}"))
@@ -8110,6 +8130,7 @@ fn trained_model_artifact_rejects_missing_required_sections() {
 fn trained_model_artifact_rejects_duplicate_required_sections() {
     let model = sample_trained_model();
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: (0..model.feature_count)
             .map(|index| format!("f{index}"))
@@ -8818,6 +8839,7 @@ fn multiclass_warm_start_validation_baseline_replays_the_prior_model() {
         .with_validation_early_stopping(1, prior_improvement * 0.5)
         .expect("validation controls");
     let warm_start = MultiClassWarmStartState {
+        requires_init_score: false,
         baseline_predictions: prior.model.baseline_predictions.clone(),
         class_stumps: prior.model.class_stumps.clone(),
         initial_rounds_completed: prior.rounds_completed,
@@ -9253,6 +9275,7 @@ fn multiclass_dart_empty_morph_warmup_plateau_truncates_dense_logical_rounds() {
 fn test_multiclass_trained_model_artifact_roundtrip() {
     // Create a minimal model manually
     let model = MultiClassTrainedModel {
+        requires_init_score: false,
         num_classes: 3,
         baseline_predictions: vec![0.0, 0.0, 0.0],
         feature_count: 2,
@@ -9355,6 +9378,7 @@ fn test_multiclass_trained_model_artifact_roundtrip() {
 #[test]
 fn multiclass_artifact_rejects_metadata_class_count_mismatch() {
     let model = MultiClassTrainedModel {
+        requires_init_score: false,
         num_classes: 2,
         baseline_predictions: vec![0.0, 0.0],
         feature_count: 1,
@@ -9385,6 +9409,7 @@ fn multiclass_artifact_rejects_metadata_class_count_mismatch() {
 #[test]
 fn multiclass_artifact_rejects_non_multiclass_objective() {
     let model = MultiClassTrainedModel {
+        requires_init_score: false,
         num_classes: 2,
         baseline_predictions: vec![0.0, 0.0],
         feature_count: 1,
@@ -9413,6 +9438,7 @@ fn multiclass_artifact_rejects_non_multiclass_objective() {
 #[test]
 fn multiclass_serialization_rejects_non_multiclass_objective() {
     let model = MultiClassTrainedModel {
+        requires_init_score: false,
         num_classes: 2,
         baseline_predictions: vec![0.0, 0.0],
         feature_count: 1,
@@ -9440,6 +9466,7 @@ fn multiclass_dart_artifact_roundtrip_preserves_class_major_stump_weights() {
     let mut class_1_root = multiclass_dart_bookkeeping_stump(3);
     class_1_root.tree_weight = 0.75;
     let model = MultiClassTrainedModel {
+        requires_init_score: false,
         num_classes: 2,
         baseline_predictions: vec![0.0, 0.0],
         feature_count: 1,
@@ -9484,6 +9511,7 @@ fn multiclass_artifact_roundtrip_preserves_native_categorical_bitsets() {
     class_1_root.split.is_categorical = true;
     class_1_root.split.categorical_bitset = Some(vec![0b0000_0010]);
     let model = MultiClassTrainedModel {
+        requires_init_score: false,
         num_classes: 2,
         baseline_predictions: vec![0.0, 0.0],
         feature_count: 2,
@@ -9524,6 +9552,7 @@ fn multiclass_artifact_roundtrip_preserves_native_categorical_bitsets() {
 #[test]
 fn test_multiclass_trained_model_rounds_completed() {
     let model = MultiClassTrainedModel {
+        requires_init_score: false,
         num_classes: 2,
         baseline_predictions: vec![0.0, 0.0],
         feature_count: 1,
@@ -9869,6 +9898,7 @@ fn test_custom_metric_plateau_stop_reason() {
 fn test_trained_model_categorical_roundtrip() {
     // Build a TrainedModel with one categorical stump and one continuous stump.
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.5,
         feature_count: 2,
         stumps: vec![
@@ -9969,6 +9999,7 @@ fn test_trained_model_categorical_roundtrip() {
 fn test_trained_model_categorical_backward_compat() {
     // Build a model WITHOUT any categorical stumps (old-style).
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 1.0,
         feature_count: 1,
         stumps: vec![TrainedStump {
@@ -10420,6 +10451,7 @@ fn trained_model_roundtrips_neutralization_metadata_when_some() {
         FactorNeutralizationConfig, NeutralizationKind, NeutralizationMetadataPayload,
     };
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.0,
         feature_count: 1,
         stumps: Vec::new(),
@@ -10453,6 +10485,7 @@ fn trained_model_omits_neutralization_metadata_section_when_none() {
     // Build a model with neutralization_metadata = None, parse its raw
     // sections, and confirm no NeutralizationMetadata section is present.
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.0,
         feature_count: 1,
         stumps: Vec::new(),
@@ -10970,21 +11003,25 @@ fn colsample_bynode_is_deterministic_for_fixed_seed() {
 #[test]
 fn colsample_bynode_keeps_feature_empty_draw_falls_back() {
     // Direct unit test of the predicate + fallback: with a tiny rate the raw
-    // per-node draw can keep zero features; filter_histograms_for_node must
-    // not return an empty candidate set.
+    // per-node draw can keep zero features; the fallback must consider at least
+    // one feature when no level or interaction constraints are active.
     let four_feature_bundle = || HistogramBundle::new_zeroed(&[0, 1, 2, 3], 2);
     for node_id in 0..64u64 {
-        let filtered = crate::colsample::filter_histograms_for_node(
+        let mask = crate::colsample::allowed_features_for_node(
             &four_feature_bundle(),
+            4,
             None,
             None,
             Some(crate::colsample::ColsampleBynode {
                 rate: 0.01,
+                bylevel_rate: 1.0,
                 seed: 3,
+                round_index: 0,
             }),
             node_id,
+            0,
         );
-        let kept = filtered.map(|b| b.feature_count()).unwrap_or(4);
+        let kept = mask.map_or(4, |mask| mask.into_iter().filter(|&keep| keep).count());
         assert!(
             kept >= 1,
             "node {node_id} ended with zero candidate features"
@@ -12453,4 +12490,241 @@ fn round_observer_sees_and_stops_multiclass_rounds() {
     assert_eq!(stopped.stop_reason, IterationStopReason::CallbackRequested);
     assert_eq!(stopped.rounds_completed, 2);
     assert_eq!(stopper.events().len(), 2);
+}
+
+#[test]
+fn multiclass_colsample_bynode_matches_default_at_one_and_changes_trees_below_one() {
+    struct FirstFeatureBackend;
+
+    impl BackendOps for FirstFeatureBackend {
+        fn build_histograms(
+            &self,
+            binned_matrix: &BinnedMatrix,
+            _gradients: &[GradientPair],
+            node: &NodeSlice,
+            feature_tiles: &[FeatureTile],
+        ) -> EngineResult<HistogramBundle> {
+            let features: Vec<u32> = feature_tiles
+                .iter()
+                .flat_map(|t| t.start_feature..t.end_feature)
+                .collect();
+            let bin_count = binned_matrix.max_bin as usize + 1;
+            let len = features.len() * bin_count;
+            HistogramBundle::from_soa(
+                node.node_id,
+                features,
+                bin_count,
+                vec![0.0; len],
+                vec![0.0; len],
+                None,
+                vec![0; len],
+            )
+            .map_err(EngineError::Core)
+        }
+
+        fn best_split(&self, histograms: &HistogramBundle) -> EngineResult<Option<SplitCandidate>> {
+            let Some(feature) = histograms.features().next() else {
+                return Ok(None);
+            };
+            Ok(Some(SplitCandidate {
+                node_id: histograms.node_id,
+                feature_index: feature.feature_index(),
+                threshold_bin: 1,
+                gain: 3.0,
+                default_left: false,
+                is_categorical: false,
+                categorical_bitset: None,
+                left_stats: NodeStats {
+                    grad_sum: 0.0,
+                    hess_sum: 0.0,
+                    grad_sq_sum: 0.0,
+                    row_count: 0,
+                },
+                right_stats: NodeStats {
+                    grad_sum: 0.0,
+                    hess_sum: 0.0,
+                    grad_sq_sum: 0.0,
+                    row_count: 0,
+                },
+            }))
+        }
+
+        fn apply_split(
+            &self,
+            binned_matrix: &BinnedMatrix,
+            node: &NodeSlice,
+            split: &SplitCandidate,
+        ) -> EngineResult<PartitionResult> {
+            MockBackend.apply_split(binned_matrix, node, split)
+        }
+
+        fn reduce_sums(
+            &self,
+            gradients: &[GradientPair],
+            row_indices: &[u32],
+        ) -> EngineResult<NodeStats> {
+            MockBackend.reduce_sums(gradients, row_indices)
+        }
+    }
+
+    let row_count = 24;
+    let feature_count = 16;
+    let mut values = Vec::with_capacity(row_count * feature_count);
+    let mut bins = Vec::with_capacity(row_count * feature_count);
+    let mut targets = Vec::with_capacity(row_count);
+    for r in 0..row_count {
+        let label = r % 3;
+        for f in 0..feature_count {
+            let b = ((r * (f + 1) + label * 3) % 4) as u8;
+            values.push(f32::from(b));
+            bins.push(b);
+        }
+        targets.push(label as f32);
+    }
+    let dataset = TrainingDataset {
+        matrix: alloygbm_core::DatasetMatrix::new(row_count, feature_count, values)
+            .expect("matrix"),
+        targets,
+        sample_weights: None,
+        time_index: None,
+        group_id: None,
+        factor_exposures: None,
+    };
+    let binned = BinnedMatrix::new(row_count, feature_count, 3, bins).expect("binned");
+    let objective = MultiClassSoftmaxObjective::new(3).expect("objective");
+    let controls = IterationControls::new(4, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("controls");
+
+    let fit = |colsample_bynode: f32| {
+        Trainer::new(TrainParams {
+            seed: 13,
+            deterministic: true,
+            max_depth: 3,
+            min_data_in_leaf: 1,
+            lambda_l2: 0.0,
+            colsample_bynode,
+            ..TrainParams::default()
+        })
+        .expect("params")
+        .fit_multiclass_iterations_with_summary(
+            &dataset,
+            &binned,
+            &FirstFeatureBackend,
+            &objective,
+            controls,
+        )
+        .expect("multiclass fit")
+    };
+
+    let default = Trainer::new(TrainParams {
+        seed: 13,
+        deterministic: true,
+        max_depth: 3,
+        min_data_in_leaf: 1,
+        lambda_l2: 0.0,
+        ..TrainParams::default()
+    })
+    .expect("params")
+    .fit_multiclass_iterations_with_summary(
+        &dataset,
+        &binned,
+        &FirstFeatureBackend,
+        &objective,
+        controls,
+    )
+    .expect("multiclass fit");
+    let full = fit(1.0);
+    let sub = fit(0.2);
+    assert_eq!(default.model.class_stumps, full.model.class_stumps);
+    assert_eq!(full.model.class_stumps.len(), sub.model.class_stumps.len());
+    assert_ne!(
+        full.model.class_stumps, sub.model.class_stumps,
+        "colsample_bynode=0.2 should alter multiclass trees vs 1.0"
+    );
+}
+
+#[test]
+fn quantile_leaf_refinement_skipped_for_dro_and_per_round_gradient_neutralization() {
+    // Targets have a sharp outlier on the left side so empirical median
+    // refinement yields a different leaf value than the raw Newton step.
+    // MockBackend splits root at threshold_bin = 1, so bins 0 and 2 partition 3/3.
+    let values = vec![0.0_f32, 0.0, 0.0, 2.0, 2.0, 2.0];
+    let bins = vec![0_u8, 0, 0, 2, 2, 2];
+    let targets = vec![0.0_f32, 0.0, 100.0, 10.0, 10.0, 10.0];
+    let exposures =
+        FactorExposureMatrix::new(6, 1, vec![1.0, 1.0, 1.0, -1.0, -1.0, -1.0]).expect("exposures");
+    let base_dataset = TrainingDataset {
+        matrix: alloygbm_core::DatasetMatrix::new(6, 1, values).expect("matrix"),
+        targets,
+        sample_weights: None,
+        time_index: None,
+        group_id: None,
+        factor_exposures: None,
+    };
+    let mut neut_dataset = base_dataset.clone();
+    neut_dataset.factor_exposures = Some(exposures);
+    let binned = BinnedMatrix::new(6, 1, 2, bins).expect("binned");
+    let obj = QuantileObjective { alpha: 0.5 };
+    let base_params = TrainParams {
+        learning_rate: 0.5,
+        max_depth: 1,
+        min_data_in_leaf: 1,
+        min_child_hessian: 0.0,
+        min_split_gain: 0.0,
+        lambda_l2: 0.0,
+        ..TrainParams::default()
+    };
+    let mut controls =
+        IterationControls::new(1, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("controls");
+    controls.requested_policy_mode = TrainingPolicyMode::Manual;
+
+    let std_model = Trainer::new(base_params.clone())
+        .expect("params")
+        .fit_iterations_with_summary(&base_dataset, &binned, &MockBackend, &obj, controls)
+        .expect("std quantile fit")
+        .model;
+
+    let dro_model = Trainer::new(TrainParams {
+        leaf_solver: LeafSolverKind::Dro,
+        dro_config: Some(DroConfig {
+            radius: 0.0,
+            metric: alloygbm_core::DroMetric::Wasserstein,
+        }),
+        ..base_params.clone()
+    })
+    .expect("params")
+    .fit_iterations_with_summary(&base_dataset, &binned, &MockBackend, &obj, controls)
+    .expect("dro quantile fit")
+    .model;
+
+    let neut_model = Trainer::new(TrainParams {
+        neutralization_config: Some(alloygbm_core::FactorNeutralizationConfig {
+            kind: NeutralizationKind::PerRoundGradient,
+            ridge_lambda: 1e-6,
+            split_penalty: 0.0,
+        }),
+        ..base_params
+    })
+    .expect("params")
+    .fit_iterations_with_summary(&neut_dataset, &binned, &MockBackend, &obj, controls)
+    .expect("neutralized quantile fit")
+    .model;
+
+    assert!(!std_model.stumps.is_empty());
+    assert!(!dro_model.stumps.is_empty());
+    // Standard quantile refines to empirical median residual; DRO preserves Newton step.
+    assert_ne!(
+        std_model.stumps[0].left_leaf_value.as_scalar(),
+        dro_model.stumps[0].left_leaf_value.as_scalar(),
+        "DRO quantile must not be overwritten by empirical quantile leaf refinement"
+    );
+    // PerRoundGradient projects gradients orthogonal to exposures; if refinement ran,
+    // raw residuals would produce identical leaves to std_model (or non-empty split
+    // would be overwritten). Either empty (no orthogonal split) or distinct from std_model.
+    if let Some(neut_stump) = neut_model.stumps.first() {
+        assert_ne!(
+            std_model.stumps[0].left_leaf_value.as_scalar(),
+            neut_stump.left_leaf_value.as_scalar(),
+            "neutralized quantile must not be overwritten by empirical quantile leaf refinement"
+        );
+    }
 }

@@ -114,12 +114,28 @@ class _PersistenceMixin:
             self.era_split_beta = 0.0
         if not hasattr(self, "era_split_directional_power"):
             self.era_split_directional_power = 1.0
+        if not hasattr(self, "era_screen_top_q"):
+            self.era_screen_top_q = None
+        if not hasattr(self, "era_max_depth"):
+            self.era_max_depth = None
         if not hasattr(self, "benchmark_mode"):
             self.benchmark_mode = "none"
         if not hasattr(self, "benchmark_budget"):
             self.benchmark_budget = 0.0
         if not hasattr(self, "benchmark_split_penalty"):
             self.benchmark_split_penalty = 0.0
+        if not hasattr(self, "colsample_bylevel"):
+            self.colsample_bylevel = 1.0
+        if not hasattr(self, "extra_trees"):
+            self.extra_trees = False
+        if not hasattr(self, "cat_l2"):
+            self.cat_l2 = 0.0
+        if not hasattr(self, "cat_smooth"):
+            self.cat_smooth = 0.0
+        if not hasattr(self, "min_data_per_group"):
+            self.min_data_per_group = 1
+        if not hasattr(self, "max_cat_to_onehot"):
+            self.max_cat_to_onehot = 0
         if not hasattr(self, "categorical_encoding_folds"):
             # Models saved before out-of-fold encoding refit as they trained.
             self.categorical_encoding_folds = 0
@@ -142,6 +158,12 @@ class _PersistenceMixin:
         ):
             if not hasattr(self, _alias_attr):
                 setattr(self, _alias_attr, None)
+        if not hasattr(self, "bagging_temperature"):
+            self.bagging_temperature = 1.0
+        if not hasattr(self, "huber_delta"):
+            self.huber_delta = 1.0
+        if not hasattr(self, "path_smooth"):
+            self.path_smooth = 0.0
         if not hasattr(self, "feature_bundling"):
             self.feature_bundling = "off"
         if not hasattr(self, "tail_bin_fraction"):

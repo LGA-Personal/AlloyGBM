@@ -142,6 +142,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         time_limit: float | None = None,
         callbacks: object | None = None,
         benchmark: object | None = None,
+        init_score: object | None = None,
+        eval_init_score: object | None = None,
     ) -> "GBMClassifier":
         """Fit the classifier.
 
@@ -235,6 +237,11 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
                     "or set colsample_bynode=1.0."
                 )
 
+            if self._is_multiclass and self.colsample_bylevel < 1.0:
+                raise ValueError(
+                    "colsample_bylevel is not supported for multiclass classification"
+                )
+
             # v0.10.1: multiclass GOSS (per-row score `s_i = sum_k |g_{i,k}|`,
             # LightGBM convention) and multiclass DART (per-class dropout
             # bookkeeping across the K-stumps-per-round pool) are now both
@@ -280,6 +287,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
                 time_limit=remaining,
                 callbacks=callbacks,
                 benchmark=benchmark,
+                init_score=init_score,
+                eval_init_score=eval_init_score,
             )
             self.classes_ = np.asarray(sorted_classes)
             self.n_classes_ = n_classes
@@ -741,6 +750,11 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             if candidate is not None:
                 arr = np.ascontiguousarray(candidate, dtype=np.float32)
                 self._check_prediction_feature_count(arr.shape[1])
+                predict_array_fn = getattr(
+                    handle, "predict_multiclass_numpy_array", None
+                )
+                if callable(predict_array_fn):
+                    return predict_array_fn(arr).astype(np.float64, copy=False)
                 predict_fn = getattr(handle, "predict_numpy_multiclass", None)
                 if callable(predict_fn):
                     flat = predict_fn(arr)
@@ -886,6 +900,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
             f"era_split_min_eras={self.era_split_min_eras}, "
             f"era_split_beta={self.era_split_beta}, "
             f"era_split_directional_power={self.era_split_directional_power}, "
+            f"era_screen_top_q={self.era_screen_top_q}, "
+            f"era_max_depth={self.era_max_depth}, "
             f"categorical_encoding_folds={self.categorical_encoding_folds}, "
             f"benchmark_mode='{self.benchmark_mode}', "
             f"benchmark_budget={self.benchmark_budget!r}, "

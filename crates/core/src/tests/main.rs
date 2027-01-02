@@ -2,6 +2,7 @@ use crate::*;
 
 fn sample_metadata() -> ModelMetadata {
     ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: vec!["feature_0".to_string(), "ticker\"id".to_string()],
         trained_device: Device::Cpu,
@@ -509,6 +510,7 @@ fn metadata_json_decodes_fields_independent_of_key_order() {
     assert_eq!(
         decoded,
         ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string(), "f1".to_string()],
             trained_device: Device::Cpu,
@@ -684,6 +686,7 @@ fn metadata_json_ignores_unknown_future_fields() {
     assert_eq!(
         decoded,
         ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string()],
             trained_device: Device::Cpu,
@@ -758,6 +761,7 @@ fn model_contract_rejects_overlapping_sections() {
             },
         ],
         metadata: ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string()],
             trained_device: Device::Cpu,
@@ -781,6 +785,7 @@ fn model_contract_rejects_section_offset_before_payload_start() {
             length: 4,
         }],
         metadata: ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string()],
             trained_device: Device::Cpu,
@@ -812,6 +817,7 @@ fn model_contract_rejects_non_contiguous_section_offsets() {
             },
         ],
         metadata: ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string()],
             trained_device: Device::Cpu,
@@ -921,26 +927,32 @@ fn model_artifact_deserialize_rejects_excessive_metadata_before_json_decode() {
 fn model_metadata_rejects_invalid_resource_and_class_contracts() {
     let cases = [
         ModelMetadata {
+            requires_init_score: false,
             feature_names: Vec::new(),
             ..sample_metadata()
         },
         ModelMetadata {
+            requires_init_score: false,
             feature_names: vec!["x".repeat(MAX_MODEL_FEATURE_NAME_BYTES + 1)],
             ..sample_metadata()
         },
         ModelMetadata {
+            requires_init_score: false,
             objective: String::new(),
             ..sample_metadata()
         },
         ModelMetadata {
+            requires_init_score: false,
             objective: "x".repeat(MAX_MODEL_OBJECTIVE_BYTES + 1),
             ..sample_metadata()
         },
         ModelMetadata {
+            requires_init_score: false,
             num_classes: Some(1),
             ..sample_metadata()
         },
         ModelMetadata {
+            requires_init_score: false,
             objective: "multiclass_softmax".to_string(),
             num_classes: None,
             ..sample_metadata()
@@ -1199,6 +1211,7 @@ fn strict_compatibility_ignores_optional_node_debug_stats_section() {
 #[test]
 fn test_metadata_json_num_classes_roundtrip() {
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: vec!["f0".to_string(), "f1".to_string()],
         trained_device: Device::Cpu,
@@ -1214,6 +1227,7 @@ fn test_metadata_json_num_classes_roundtrip() {
 #[test]
 fn test_metadata_json_backward_compat_no_num_classes() {
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: vec!["f0".to_string()],
         trained_device: Device::Cpu,
@@ -1382,16 +1396,19 @@ fn morph_metadata_round_trip_with_ema_state() {
                 mean: 0.012,
                 std: 0.85,
                 alpha: 0.05,
+                initialized: true,
             },
             GradientEmaStats {
                 mean: -0.003,
                 std: 1.12,
                 alpha: 0.05,
+                initialized: true,
             },
             GradientEmaStats {
                 mean: 0.007,
                 std: 0.93,
                 alpha: 0.05,
+                initialized: true,
             },
         ],
     };
@@ -1576,6 +1593,46 @@ fn gradient_ema_simd_matches_scalar_for_large_input() {
     assert!(new_path.mean.is_finite());
     assert!(new_path.std.is_finite());
     assert!(new_path.std >= 0.0);
+}
+
+#[test]
+fn gradient_ema_first_update_is_unbiased_and_subsequent_updates_blend() {
+    let mut stats = GradientEmaStats {
+        alpha: 0.25,
+        ..Default::default()
+    };
+    assert!(!stats.initialized);
+
+    // Invalid inputs must not flip `initialized`.
+    stats.update(&[]);
+    stats.update(&[f32::NAN, 1.0]);
+    assert!(!stats.initialized);
+
+    // First valid update seeds mean/std directly (no bias toward default 0.0 / 1.0).
+    let round0 = [10.0_f32, 14.0]; // mean = 12.0, std = 2.0
+    stats.update(&round0);
+    assert!(stats.initialized);
+    assert!((stats.mean - 12.0).abs() < 1e-6);
+    assert!((stats.std - 2.0).abs() < 1e-6);
+
+    // Subsequent valid update uses EMA blending.
+    let round1 = [0.0_f32, 8.0]; // mean = 4.0, std = 4.0
+    stats.update(&round1);
+    assert!((stats.mean - (0.75 * 12.0 + 0.25 * 4.0)).abs() < 1e-6);
+    assert!((stats.std - (0.75 * 2.0 + 0.25 * 4.0)).abs() < 1e-6);
+
+    // Legacy two-pass path matches.
+    let mut legacy = GradientEmaStats {
+        alpha: 0.25,
+        ..Default::default()
+    };
+    legacy.update_two_pass_legacy(&round0);
+    assert!(legacy.initialized);
+    assert!((legacy.mean - 12.0).abs() < 1e-6);
+    assert!((legacy.std - 2.0).abs() < 1e-6);
+    legacy.update_two_pass_legacy(&round1);
+    assert!((legacy.mean - stats.mean).abs() < 1e-6);
+    assert!((legacy.std - stats.std).abs() < 1e-6);
 }
 
 #[test]
@@ -2089,7 +2146,7 @@ fn exact_feature_bundles_decline_exhausted_u16_storage() {
         4,
         2,
         u16::MAX,
-        u16::MAX - 1,
+        u16::MAX,
         vec![1, 0, 0, 0, 0, 1, 0, 0],
     )
     .expect("matrix");
@@ -2507,4 +2564,29 @@ fn tree_depth_limit_caps_max_depth_at_the_node_id_capacity() {
         };
         assert_eq!(params.tree_depth_limit(), expected, "max_depth {max_depth}");
     }
+}
+
+#[test]
+fn validate_binned_matrix_enforces_missing_bin_invariant() {
+    // Equality is allowed because quantization.rs includes MISSING_BIN_U8 /
+    // nan_bin in max_bin whenever NaNs are present.
+    let mut matrix = BinnedMatrix::new(2, 1, 15, vec![0_u8, 15]).expect("valid u8 matrix");
+    matrix.max_bin = MISSING_BIN_U8 as u16;
+    assert!(validate_binned_matrix(&matrix).is_ok());
+
+    let mut matrix = BinnedMatrix::new(2, 1, 15, vec![0_u8, 15]).expect("valid u8 matrix");
+    matrix.max_bin = MISSING_BIN_U8 as u16 + 1;
+    assert!(validate_binned_matrix(&matrix).is_err());
+
+    let mut matrix = BinnedMatrix::new(2, 1, 15, vec![0_u8, 15]).expect("valid u8 matrix");
+    matrix.storage_max_bin = MISSING_BIN_U8 as u16 + 1;
+    assert!(validate_binned_matrix(&matrix).is_err());
+
+    let mut matrix = BinnedMatrix::new(2, 1, 15, vec![0_u8, 15]).expect("valid u8 matrix");
+    matrix.nan_bin_index = 20;
+    assert!(validate_binned_matrix(&matrix).is_err());
+
+    assert!(BinnedMatrix::new_u16(2, 1, 301, 300, vec![0_u16, 300]).is_err());
+    assert!(BinnedMatrix::new_u16(2, 1, 300, 300, vec![0_u16, 300]).is_ok());
+    assert!(BinnedMatrix::new_u16(2, 1, 300, 301, vec![0_u16, 300]).is_ok());
 }

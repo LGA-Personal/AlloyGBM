@@ -32,13 +32,14 @@ use alloygbm_core::{
     discover_exact_feature_bundles,
 };
 use alloygbm_engine::{
-    BinaryCrossEntropyObjective, CategoricalFeatureInfo, CategoricalTargetEncodingSpec,
-    EngineError, GammaObjective, IterationRunSummary, LambdaMARTObjective,
-    MultiClassIterationRunSummary, MultiClassSoftmaxObjective, MultiClassTrainedModel,
-    MultiClassWarmStartState, ObjectiveFamily, PairwiseRankingObjective, PerRoundMetricCallback,
-    PoissonObjective, QuantileObjective, QueryRMSEObjective, SmoothedNdcgObjective,
-    SquaredErrorObjective, TrainedModel, Trainer, TrainingPolicyMode, TweedieObjective,
-    WarmStartState, XeNDCGObjective, YETIRANK_DEFAULT_PERMUTATIONS, YetiRankObjective,
+    AbsoluteErrorObjective, BinaryCrossEntropyObjective, CategoricalFeatureInfo,
+    CategoricalTargetEncodingSpec, EngineError, GammaObjective, HuberObjective,
+    IterationRunSummary, LambdaMARTObjective, MultiClassIterationRunSummary,
+    MultiClassSoftmaxObjective, MultiClassTrainedModel, MultiClassWarmStartState, ObjectiveFamily,
+    PairwiseRankingObjective, PerRoundMetricCallback, PoissonObjective, PseudoHuberObjective,
+    QuantileObjective, QueryRMSEObjective, SmoothedNdcgObjective, SquaredErrorObjective,
+    TrainedModel, Trainer, TrainingPolicyMode, TweedieObjective, WarmStartState, XeNDCGObjective,
+    YETIRANK_DEFAULT_PERMUTATIONS, YetiRankObjective,
 };
 use numpy::{PyArray2, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -227,6 +228,8 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     eras: Option<Vec<i64>>,
     benchmark: Option<alloygbm_engine::BenchmarkOrthogonalConfig>,
     round_observer: Option<std::sync::Arc<dyn alloygbm_engine::RoundObserver>>,
+    init_score: Option<Vec<f32>>,
+    eval_init_score: Option<Vec<f32>>,
 ) -> Result<NativeTrainingResult, EngineError> {
     if !matches!(feature_bundling, "off" | "exact") {
         return Err(EngineError::InvalidConfig(format!(
@@ -572,6 +575,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                 None
             };
             Some(WarmStartState {
+                requires_init_score: init_model.requires_init_score,
                 baseline_prediction: init_model.baseline_prediction,
                 stumps: init_model.stumps,
                 initial_rounds_completed: initial_rounds,
@@ -591,6 +595,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     let poisson_max_delta_step = params.poisson_max_delta_step;
     let glm_hessian = params.glm_hessian;
     let quantile_alpha = params.quantile_alpha;
+    let huber_delta = params.huber_delta;
     let remaining = max_fit_seconds.map(|limit| limit - bridge_start.elapsed().as_secs_f64());
     if remaining.is_some_and(|limit| limit <= 0.0) {
         return Err(EngineError::TimeLimitExceeded);
@@ -608,7 +613,8 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
         .with_categorical_features(native_cat_infos.clone())
         .with_neutralization_skip_cols(neutralization_skip_cols)
         .with_fit_time_limit_seconds(remaining)?
-        .with_round_observer(round_observer);
+        .with_round_observer(round_observer)
+        .with_init_scores(init_score, eval_init_score)?;
     if let Some(era_values) = eras {
         trainer = trainer.with_era_ids(era_values);
     }
@@ -716,6 +722,15 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
             let obj = TweedieObjective::new(tweedie_variance_power)?.with_glm_hessian(glm_hessian);
             run_training!(&obj)
         }
+        "huber" => {
+            let obj = HuberObjective::new(huber_delta)?;
+            run_training!(&obj)
+        }
+        "pseudo_huber" => {
+            let obj = PseudoHuberObjective::new(huber_delta)?;
+            run_training!(&obj)
+        }
+        "absolute_error" | "l1" | "mae" => run_training!(&AbsoluteErrorObjective),
         "queryrmse" | "rank_pairwise" | "rank_ndcg" | "rank_xendcg" | "rank_ndcg_smoothed"
         | "yetirank" => {
             let group_id = prepared.dataset.group_id.as_ref().ok_or_else(|| {
@@ -844,6 +859,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                 // phantom logical rounds and retain the neutral 1.0 weight.
                 let initial_dart_tree_weights = multiclass_warm_start_dart_weights(&init_mc_model)?;
                 Some(MultiClassWarmStartState {
+                    requires_init_score: init_mc_model.requires_init_score,
                     baseline_predictions: init_mc_model.baseline_predictions,
                     class_stumps: init_mc_model.class_stumps,
                     initial_rounds_completed: initial_rounds,
@@ -1059,6 +1075,8 @@ fn target_encoding_unknown_bins_for_python(
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
+    era_screen_top_q=None,
+    era_max_depth=None,
     eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1124,6 +1142,8 @@ pub(crate) fn train_regression_artifact(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
     eras: Option<Vec<i64>>,
 ) -> PyResult<Vec<u8>> {
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
@@ -1159,6 +1179,7 @@ pub(crate) fn train_regression_artifact(
         dart_sample_type,
         dart_skip_drop,
         mvs_reg,
+        None,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -1199,6 +1220,8 @@ pub(crate) fn train_regression_artifact(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
 
     let categorical_spec = resolve_categorical_spec(
@@ -1259,6 +1282,8 @@ pub(crate) fn train_regression_artifact(
                 eras,
                 None, // benchmark
                 None, // round_observer
+                None, // init_score
+                None, // eval_init_score
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -1329,6 +1354,8 @@ pub(crate) fn train_regression_artifact(
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
+    era_screen_top_q=None,
+    era_max_depth=None,
     eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1396,6 +1423,8 @@ pub(crate) fn train_regression_artifact_dense(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
     eras: Option<Vec<i64>>,
 ) -> PyResult<Vec<u8>> {
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
@@ -1431,6 +1460,7 @@ pub(crate) fn train_regression_artifact_dense(
         dart_sample_type,
         dart_skip_drop,
         mvs_reg,
+        None,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -1471,6 +1501,8 @@ pub(crate) fn train_regression_artifact_dense(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
     let categorical_spec = resolve_categorical_spec(
         categorical_feature_index,
@@ -1527,6 +1559,8 @@ pub(crate) fn train_regression_artifact_dense(
                 eras,
                 None, // benchmark
                 None, // round_observer
+                None, // init_score
+                None, // eval_init_score
             )
             .map_err(engine_error_to_pyerr)
         })
@@ -1612,9 +1646,12 @@ pub(crate) fn train_regression_artifact_dense(
     dart_sample_type=None,
     dart_skip_drop=None,
     mvs_reg=None,
+    bagging_temperature=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
+    huber_delta=None,
+    path_smooth=0.0,
     ranking_sigma=1.0,
     lambdarank_truncation_level=None::<usize>,
     lambdarank_normalize=false,
@@ -1635,6 +1672,8 @@ pub(crate) fn train_regression_artifact_dense(
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
+    era_screen_top_q=None,
+    era_max_depth=None,
     eras=None::<Vec<i64>>,
     benchmark_values=None::<Vec<f32>>,
     benchmark_column_count=0,
@@ -1643,7 +1682,15 @@ pub(crate) fn train_regression_artifact_dense(
     benchmark_budget=None::<Vec<f32>>,
     benchmark_target_corr=None::<f32>,
     benchmark_split_penalty=None::<Vec<f32>>,
-    round_callback=None::<Py<PyAny>>
+    round_callback=None::<Py<PyAny>>,
+    colsample_bylevel=1.0,
+    extra_trees=false,
+    cat_l2=0.0,
+    cat_smooth=0.0,
+    min_data_per_group=1,
+    max_cat_to_onehot=0,
+    init_score=None::<Vec<f32>>,
+    eval_init_score=None::<Vec<f32>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_with_summary(
@@ -1725,9 +1772,12 @@ pub(crate) fn train_regression_artifact_with_summary(
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
     mvs_reg: Option<f32>,
+    bagging_temperature: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    huber_delta: Option<f32>,
+    path_smooth: f32,
     ranking_sigma: f32,
     lambdarank_truncation_level: Option<usize>,
     lambdarank_normalize: bool,
@@ -1748,6 +1798,8 @@ pub(crate) fn train_regression_artifact_with_summary(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
     eras: Option<Vec<i64>>,
     benchmark_values: Option<Vec<f32>>,
     benchmark_column_count: usize,
@@ -1757,6 +1809,14 @@ pub(crate) fn train_regression_artifact_with_summary(
     benchmark_target_corr: Option<f32>,
     benchmark_split_penalty: Option<Vec<f32>>,
     round_callback: Option<Py<PyAny>>,
+    colsample_bylevel: f32,
+    extra_trees: bool,
+    cat_l2: f32,
+    cat_smooth: f32,
+    min_data_per_group: usize,
+    max_cat_to_onehot: usize,
+    init_score: Option<Vec<f32>>,
+    eval_init_score: Option<Vec<f32>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
     let benchmark_config = parse_benchmark_config(
@@ -1804,6 +1864,7 @@ pub(crate) fn train_regression_artifact_with_summary(
         dart_sample_type,
         dart_skip_drop,
         mvs_reg,
+        bagging_temperature,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -1838,6 +1899,8 @@ pub(crate) fn train_regression_artifact_with_summary(
         colsample_bynode,
     );
     params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
+    params.huber_delta = huber_delta.unwrap_or(1.0);
+    params.path_smooth = path_smooth;
     params.split_noise_strength = split_noise_strength;
     params.multiclass_strategy =
         parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
@@ -1860,7 +1923,15 @@ pub(crate) fn train_regression_artifact_with_summary(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
+    params.colsample_bylevel = colsample_bylevel;
+    params.extra_trees = extra_trees;
+    params.cat_l2 = cat_l2;
+    params.cat_smooth = cat_smooth;
+    params.min_data_per_group = min_data_per_group;
+    params.max_cat_to_onehot = max_cat_to_onehot;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -1940,6 +2011,8 @@ pub(crate) fn train_regression_artifact_with_summary(
                 eras,
                 benchmark_config,
                 engine_round_observer,
+                init_score,
+                eval_init_score,
             )
             .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
         })
@@ -1981,6 +2054,7 @@ mod tests {
     #[test]
     fn multiclass_warm_start_weights_follow_encoded_tree_ids_with_phantom_gaps() {
         let model = MultiClassTrainedModel {
+            requires_init_score: false,
             num_classes: 2,
             baseline_predictions: vec![0.0, 0.0],
             feature_count: 1,
@@ -2096,9 +2170,12 @@ mod tests {
     dart_sample_type=None,
     dart_skip_drop=None,
     mvs_reg=None,
+    bagging_temperature=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
+    huber_delta=None,
+    path_smooth=0.0,
     ranking_sigma=1.0,
     lambdarank_truncation_level=None::<usize>,
     lambdarank_normalize=false,
@@ -2119,6 +2196,8 @@ mod tests {
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
+    era_screen_top_q=None,
+    era_max_depth=None,
     eras=None::<Vec<i64>>,
     benchmark_values=None::<Vec<f32>>,
     benchmark_column_count=0,
@@ -2127,7 +2206,15 @@ mod tests {
     benchmark_budget=None::<Vec<f32>>,
     benchmark_target_corr=None::<f32>,
     benchmark_split_penalty=None::<Vec<f32>>,
-    round_callback=None::<Py<PyAny>>
+    round_callback=None::<Py<PyAny>>,
+    colsample_bylevel=1.0,
+    extra_trees=false,
+    cat_l2=0.0,
+    cat_smooth=0.0,
+    min_data_per_group=1,
+    max_cat_to_onehot=0,
+    init_score=None::<Vec<f32>>,
+    eval_init_score=None::<Vec<f32>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense_with_summary(
@@ -2212,9 +2299,12 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
     mvs_reg: Option<f32>,
+    bagging_temperature: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    huber_delta: Option<f32>,
+    path_smooth: f32,
     ranking_sigma: f32,
     lambdarank_truncation_level: Option<usize>,
     lambdarank_normalize: bool,
@@ -2235,6 +2325,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
     eras: Option<Vec<i64>>,
     benchmark_values: Option<Vec<f32>>,
     benchmark_column_count: usize,
@@ -2244,6 +2336,14 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     benchmark_target_corr: Option<f32>,
     benchmark_split_penalty: Option<Vec<f32>>,
     round_callback: Option<Py<PyAny>>,
+    colsample_bylevel: f32,
+    extra_trees: bool,
+    cat_l2: f32,
+    cat_smooth: f32,
+    min_data_per_group: usize,
+    max_cat_to_onehot: usize,
+    init_score: Option<Vec<f32>>,
+    eval_init_score: Option<Vec<f32>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
     let benchmark_config = parse_benchmark_config(
@@ -2291,6 +2391,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         dart_sample_type,
         dart_skip_drop,
         mvs_reg,
+        bagging_temperature,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -2325,6 +2426,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         colsample_bynode,
     );
     params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
+    params.huber_delta = huber_delta.unwrap_or(1.0);
+    params.path_smooth = path_smooth;
     params.split_noise_strength = split_noise_strength;
     params.multiclass_strategy =
         parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
@@ -2347,7 +2450,15 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
+    params.colsample_bylevel = colsample_bylevel;
+    params.extra_trees = extra_trees;
+    params.cat_l2 = cat_l2;
+    params.cat_smooth = cat_smooth;
+    params.min_data_per_group = min_data_per_group;
+    params.max_cat_to_onehot = max_cat_to_onehot;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -2408,6 +2519,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
                 eras,
                 benchmark_config,
                 engine_round_observer,
+                init_score,
+                eval_init_score,
             )
             .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
         })
@@ -2524,9 +2637,12 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     dart_sample_type=None,
     dart_skip_drop=None,
     mvs_reg=None,
+    bagging_temperature=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
+    huber_delta=None,
+    path_smooth=0.0,
     ranking_sigma=1.0,
     lambdarank_truncation_level=None::<usize>,
     lambdarank_normalize=false,
@@ -2547,6 +2663,8 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
+    era_screen_top_q=None,
+    era_max_depth=None,
     eras=None::<Vec<i64>>,
     benchmark_values=None::<Vec<f32>>,
     benchmark_column_count=0,
@@ -2555,7 +2673,15 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     benchmark_budget=None::<Vec<f32>>,
     benchmark_target_corr=None::<f32>,
     benchmark_split_penalty=None::<Vec<f32>>,
-    round_callback=None::<Py<PyAny>>
+    round_callback=None::<Py<PyAny>>,
+    colsample_bylevel=1.0,
+    extra_trees=false,
+    cat_l2=0.0,
+    cat_smooth=0.0,
+    min_data_per_group=1,
+    max_cat_to_onehot=0,
+    init_score=None::<Vec<f32>>,
+    eval_init_score=None::<Vec<f32>>
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
@@ -2640,9 +2766,12 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
     mvs_reg: Option<f32>,
+    bagging_temperature: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    huber_delta: Option<f32>,
+    path_smooth: f32,
     ranking_sigma: f32,
     lambdarank_truncation_level: Option<usize>,
     lambdarank_normalize: bool,
@@ -2663,6 +2792,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
     eras: Option<Vec<i64>>,
     benchmark_values: Option<Vec<f32>>,
     benchmark_column_count: usize,
@@ -2672,6 +2803,14 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     benchmark_target_corr: Option<f32>,
     benchmark_split_penalty: Option<Vec<f32>>,
     round_callback: Option<Py<PyAny>>,
+    colsample_bylevel: f32,
+    extra_trees: bool,
+    cat_l2: f32,
+    cat_smooth: f32,
+    min_data_per_group: usize,
+    max_cat_to_onehot: usize,
+    init_score: Option<Vec<f32>>,
+    eval_init_score: Option<Vec<f32>>,
 ) -> PyResult<NativeTrainingResult> {
     let fit_entry = Instant::now();
     let benchmark_config = parse_benchmark_config(
@@ -2725,6 +2864,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         dart_sample_type,
         dart_skip_drop,
         mvs_reg,
+        bagging_temperature,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -2759,6 +2899,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         colsample_bynode,
     );
     params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
+    params.huber_delta = huber_delta.unwrap_or(1.0);
+    params.path_smooth = path_smooth;
     params.split_noise_strength = split_noise_strength;
     params.multiclass_strategy =
         parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
@@ -2781,7 +2923,15 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
+    params.colsample_bylevel = colsample_bylevel;
+    params.extra_trees = extra_trees;
+    params.cat_l2 = cat_l2;
+    params.cat_smooth = cat_smooth;
+    params.min_data_per_group = min_data_per_group;
+    params.max_cat_to_onehot = max_cat_to_onehot;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
             categorical_feature_index,
@@ -2842,6 +2992,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
                 eras,
                 benchmark_config,
                 engine_round_observer,
+                init_score,
+                eval_init_score,
             )
             .map_err(|err| PythonRoundObserver::resolve_error(round_observer.as_ref(), err))
         })
@@ -2876,6 +3028,8 @@ fn apply_era_split_params(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
 ) -> PyResult<()> {
     params.era_split_config = parse_era_split_config(
         era_split_mode,
@@ -2883,6 +3037,8 @@ fn apply_era_split_params(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
     Ok(())
 }

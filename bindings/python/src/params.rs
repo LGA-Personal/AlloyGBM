@@ -23,8 +23,9 @@ pub(crate) fn parse_tree_growth(value: &str) -> Result<TreeGrowth, EngineError> 
     match value {
         "level" => Ok(TreeGrowth::Level),
         "leaf" => Ok(TreeGrowth::Leaf),
+        "symmetric" => Ok(TreeGrowth::Symmetric),
         other => Err(EngineError::InvalidConfig(format!(
-            "tree_growth must be 'level' or 'leaf', received '{other}'"
+            "tree_growth must be 'level', 'leaf', or 'symmetric', received '{other}'"
         ))),
     }
 }
@@ -211,6 +212,7 @@ pub(crate) fn build_train_params(
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
         era_split_config: None,
+        ..TrainParams::default()
     }
 }
 
@@ -238,6 +240,7 @@ pub(crate) fn parse_boosting_mode(
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
     mvs_reg: Option<f32>,
+    bagging_temperature: Option<f32>,
 ) -> PyResult<BoostingMode> {
     match boosting_mode {
         "standard" => Ok(alloygbm_core::BoostingMode::Standard),
@@ -293,8 +296,11 @@ pub(crate) fn parse_boosting_mode(
             })
         }
         "mvs" => Ok(alloygbm_core::BoostingMode::Mvs { reg: mvs_reg }),
+        "bayesian_bootstrap" => Ok(alloygbm_core::BoostingMode::BayesianBootstrap {
+            bagging_temperature: bagging_temperature.unwrap_or(1.0),
+        }),
         other => Err(PyValueError::new_err(format!(
-            "boosting_mode must be 'standard', 'goss', 'dart', or 'mvs', got {other:?}"
+            "boosting_mode must be 'standard', 'goss', 'dart', 'mvs', or 'bayesian_bootstrap', got {other:?}"
         ))),
     }
 }
@@ -510,6 +516,8 @@ pub(crate) fn parse_era_split_config(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
 ) -> PyResult<Option<EraSplitConfig>> {
     let mode = EraSplitMode::parse(era_split_mode)
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
@@ -522,5 +530,7 @@ pub(crate) fn parse_era_split_config(
         min_active_eras: era_split_min_eras,
         boltzmann_beta: era_split_beta,
         directional_power: era_split_directional_power,
+        screen_top_q: era_screen_top_q,
+        max_depth: era_max_depth,
     }))
 }

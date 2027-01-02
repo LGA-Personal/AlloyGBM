@@ -1269,6 +1269,12 @@ pub(crate) fn validate_vector_leaf_support(
              use multiclass_strategy='per_class_trees'"
         )))
     };
+    if params.path_smooth > 0.0 {
+        return unsupported("path_smooth");
+    }
+    if params.extra_trees {
+        return unsupported("extra_trees");
+    }
     if params.morph_config.is_some() {
         return unsupported("training_mode='morph'");
     }
@@ -1289,6 +1295,9 @@ pub(crate) fn validate_vector_leaf_support(
     }
     if !categorical_features.is_empty() {
         return unsupported("native categorical splits (max_cat_threshold > 0)");
+    }
+    if params.tree_growth == alloygbm_core::TreeGrowth::Symmetric {
+        return unsupported("tree_growth='symmetric'");
     }
     if params
         .era_split_config

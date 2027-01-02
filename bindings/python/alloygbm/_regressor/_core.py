@@ -112,7 +112,19 @@ AUTO_MAX_DEPTH = "auto"
 AUTO_MAX_DEPTH_REGRESSION = 4
 DEFAULT_MAX_DEPTH = 6
 _REGRESSION_FAMILY_OBJECTIVES = frozenset(
-    {"squared_error", "poisson", "gamma", "tweedie", "quantile", "custom"}
+    {
+        "squared_error",
+        "poisson",
+        "gamma",
+        "tweedie",
+        "quantile",
+        "huber",
+        "pseudo_huber",
+        "absolute_error",
+        "l1",
+        "mae",
+        "custom",
+    }
 )
 
 
@@ -188,6 +200,45 @@ def _validate_mvs_reg(value: object) -> float | None:
     if not math.isfinite(reg) or reg < 0.0:
         raise ValueError(message)
     return reg
+
+
+def _validate_bagging_temperature(value: object) -> float:
+    message = "bagging_temperature must be a finite float >= 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        temp = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(temp) or temp < 0.0:
+        raise ValueError(message)
+    return temp
+
+
+def _validate_huber_delta(value: object) -> float:
+    message = "huber_delta must be a finite float > 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        delta = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(delta) or delta <= 0.0:
+        raise ValueError(message)
+    return delta
+
+
+def _validate_path_smooth(value: object) -> float:
+    message = "path_smooth must be a finite float >= 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        smooth = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(smooth) or smooth < 0.0:
+        raise ValueError(message)
+    return smooth
 
 
 def _validate_grn_form(value: object) -> str:
@@ -448,6 +499,22 @@ def _validate_era_split_directional_power(value: object) -> float:
     return power
 
 
+def _validate_era_screen_top_q(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or int(value) < 1:
+        raise ValueError("era_screen_top_q must be None or an integer >= 1")
+    return int(value)
+
+
+def _validate_era_max_depth(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or int(value) < 0:
+        raise ValueError("era_max_depth must be None or an integer >= 0")
+    return int(value)
+
+
 def _validate_n_jobs(value: object) -> int | None:
     if value is None:
         return None
@@ -561,9 +628,12 @@ class _GBMEstimatorCore(
         dart_sample_type: str = "uniform",
         dart_skip_drop: float = 0.5,
         mvs_reg: float | None = None,
+        bagging_temperature: float = 1.0,
         tweedie_variance_power: float = 1.5,
         poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
+        huber_delta: float = 1.0,
+        path_smooth: float = 0.0,
         n_jobs: int | None = None,
         random_strength: float | None = None,
         multiclass_strategy: str = "auto",
@@ -580,6 +650,8 @@ class _GBMEstimatorCore(
         era_split_min_eras: int = 2,
         era_split_beta: float = 0.0,
         era_split_directional_power: float = 1.0,
+        era_screen_top_q: int | None = None,
+        era_max_depth: int | None = None,
         categorical_encoding_folds: int = 5,
         benchmark_mode: str = "none",
         benchmark_budget: object = 0.0,
@@ -591,6 +663,12 @@ class _GBMEstimatorCore(
         reg_lambda: float | None = None,
         random_state: object = None,
         max_bins: int | None = None,
+        colsample_bylevel: float = 1.0,
+        extra_trees: bool = False,
+        cat_l2: float = 0.0,
+        cat_smooth: float = 0.0,
+        min_data_per_group: int = 1,
+        max_cat_to_onehot: int = 0,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
         max_depth = _validate_max_depth(max_depth)
@@ -725,7 +803,7 @@ class _GBMEstimatorCore(
                 raise ValueError(
                     "max_leaves must be >= 2 when set"
                 )
-        _VALID_TREE_GROWTH = {"level", "leaf"}
+        _VALID_TREE_GROWTH = {"level", "leaf", "symmetric"}
         if tree_growth not in _VALID_TREE_GROWTH:
             raise ValueError(
                 "tree_growth must be one of: " + ", ".join(sorted(_VALID_TREE_GROWTH))
@@ -979,9 +1057,12 @@ class _GBMEstimatorCore(
         self.dart_sample_type = str(dart_sample_type)
         self.dart_skip_drop = float(dart_skip_drop)
         self.mvs_reg = _validate_mvs_reg(mvs_reg)
+        self.bagging_temperature = _validate_bagging_temperature(bagging_temperature)
         self.tweedie_variance_power = float(tweedie_variance_power)
         self.poisson_max_delta_step = float(poisson_max_delta_step)
         self.quantile_alpha = float(quantile_alpha)
+        self.huber_delta = _validate_huber_delta(huber_delta)
+        self.path_smooth = _validate_path_smooth(path_smooth)
         self.n_jobs = _validate_n_jobs(n_jobs)
         self.random_strength = _validate_random_strength(random_strength)
         self.multiclass_strategy = _validate_multiclass_strategy(multiclass_strategy)
@@ -1000,6 +1081,8 @@ class _GBMEstimatorCore(
         self.era_split_directional_power = _validate_era_split_directional_power(
             era_split_directional_power
         )
+        self.era_screen_top_q = _validate_era_screen_top_q(era_screen_top_q)
+        self.era_max_depth = _validate_era_max_depth(era_max_depth)
         self.categorical_encoding_folds = _validate_categorical_encoding_folds(
             categorical_encoding_folds
         )
@@ -1015,6 +1098,24 @@ class _GBMEstimatorCore(
         self.reg_lambda = reg_lambda
         self.random_state = random_state
         self.max_bins = max_bins
+        if not (isinstance(colsample_bylevel, (int, float)) and not isinstance(colsample_bylevel, bool) and np.isfinite(colsample_bylevel) and 0.0 < float(colsample_bylevel) <= 1.0):
+            raise ValueError("colsample_bylevel must be in (0.0, 1.0]")
+        self.colsample_bylevel = float(colsample_bylevel)
+        if not isinstance(extra_trees, (bool, np.bool_)):
+            raise ValueError("extra_trees must be a bool")
+        self.extra_trees = bool(extra_trees)
+        if not (isinstance(cat_l2, (int, float)) and not isinstance(cat_l2, bool) and np.isfinite(cat_l2) and float(cat_l2) >= 0.0):
+            raise ValueError("cat_l2 must be finite and >= 0.0")
+        self.cat_l2 = float(cat_l2)
+        if not (isinstance(cat_smooth, (int, float)) and not isinstance(cat_smooth, bool) and np.isfinite(cat_smooth) and float(cat_smooth) >= 0.0):
+            raise ValueError("cat_smooth must be finite and >= 0.0")
+        self.cat_smooth = float(cat_smooth)
+        if isinstance(min_data_per_group, bool) or not isinstance(min_data_per_group, (int, np.integer)) or int(min_data_per_group) < 1:
+            raise ValueError("min_data_per_group must be an integer >= 1")
+        self.min_data_per_group = int(min_data_per_group)
+        if isinstance(max_cat_to_onehot, bool) or not isinstance(max_cat_to_onehot, (int, np.integer)) or int(max_cat_to_onehot) < 0:
+            raise ValueError("max_cat_to_onehot must be an integer >= 0")
+        self.max_cat_to_onehot = int(max_cat_to_onehot)
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -1099,9 +1200,12 @@ class _GBMEstimatorCore(
         dart_sample_type: str = "uniform",
         dart_skip_drop: float = 0.5,
         mvs_reg: float | None = None,
+        bagging_temperature: float = 1.0,
         tweedie_variance_power: float = 1.5,
         poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
+        huber_delta: float = 1.0,
+        path_smooth: float = 0.0,
         n_jobs: int | None = None,
         random_strength: float | None = None,
         multiclass_strategy: str = "auto",
@@ -1118,6 +1222,8 @@ class _GBMEstimatorCore(
         era_split_min_eras: int = 2,
         era_split_beta: float = 0.0,
         era_split_directional_power: float = 1.0,
+        era_screen_top_q: int | None = None,
+        era_max_depth: int | None = None,
         categorical_encoding_folds: int = 5,
         benchmark_mode: str = "none",
         benchmark_budget: object = 0.0,
@@ -1129,6 +1235,12 @@ class _GBMEstimatorCore(
         reg_lambda: float | None = None,
         random_state: object = None,
         max_bins: int | None = None,
+        colsample_bylevel: float = 1.0,
+        extra_trees: bool = False,
+        cat_l2: float = 0.0,
+        cat_smooth: float = 0.0,
+        min_data_per_group: int = 1,
+        max_cat_to_onehot: int = 0,
     ) -> None:
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -1193,9 +1305,12 @@ class _GBMEstimatorCore(
         self.dart_sample_type = dart_sample_type
         self.dart_skip_drop = dart_skip_drop
         self.mvs_reg = mvs_reg
+        self.bagging_temperature = bagging_temperature
         self.tweedie_variance_power = tweedie_variance_power
         self.poisson_max_delta_step = poisson_max_delta_step
         self.quantile_alpha = quantile_alpha
+        self.huber_delta = huber_delta
+        self.path_smooth = path_smooth
         self.n_jobs = n_jobs
         self.random_strength = random_strength
         self.multiclass_strategy = multiclass_strategy
@@ -1212,6 +1327,8 @@ class _GBMEstimatorCore(
         self.era_split_min_eras = era_split_min_eras
         self.era_split_beta = era_split_beta
         self.era_split_directional_power = era_split_directional_power
+        self.era_screen_top_q = era_screen_top_q
+        self.era_max_depth = era_max_depth
         self.categorical_encoding_folds = categorical_encoding_folds
         self.benchmark_mode = benchmark_mode
         self.benchmark_budget = benchmark_budget
@@ -1223,6 +1340,12 @@ class _GBMEstimatorCore(
         self.reg_lambda = reg_lambda
         self.random_state = random_state
         self.max_bins = max_bins
+        self.colsample_bylevel = colsample_bylevel
+        self.extra_trees = extra_trees
+        self.cat_l2 = cat_l2
+        self.cat_smooth = cat_smooth
+        self.min_data_per_group = min_data_per_group
+        self.max_cat_to_onehot = max_cat_to_onehot
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -1307,8 +1430,11 @@ class _GBMEstimatorCore(
             f"dart_sample_type='{self.dart_sample_type}', "
             f"dart_skip_drop={self.dart_skip_drop}, "
             f"mvs_reg={self.mvs_reg}, "
+            f"bagging_temperature={self.bagging_temperature}, "
             f"poisson_max_delta_step={self.poisson_max_delta_step}, "
             f"quantile_alpha={self.quantile_alpha}, "
+            f"huber_delta={self.huber_delta}, "
+            f"path_smooth={self.path_smooth}, "
             f"n_jobs={self.n_jobs}, "
             f"random_strength={self.random_strength}, "
             f"multiclass_strategy='{self.multiclass_strategy}', "
@@ -1325,10 +1451,18 @@ class _GBMEstimatorCore(
             f"era_split_min_eras={self.era_split_min_eras}, "
             f"era_split_beta={self.era_split_beta}, "
             f"era_split_directional_power={self.era_split_directional_power}, "
+            f"era_screen_top_q={self.era_screen_top_q}, "
+            f"era_max_depth={self.era_max_depth}, "
             f"categorical_encoding_folds={self.categorical_encoding_folds}, "
             f"benchmark_mode='{self.benchmark_mode}', "
             f"benchmark_budget={self.benchmark_budget!r}, "
-            f"benchmark_split_penalty={self.benchmark_split_penalty!r}"
+            f"benchmark_split_penalty={self.benchmark_split_penalty!r}, "
+            f"colsample_bylevel={self.colsample_bylevel}, "
+            f"extra_trees={self.extra_trees}, "
+            f"cat_l2={self.cat_l2}, "
+            f"cat_smooth={self.cat_smooth}, "
+            f"min_data_per_group={self.min_data_per_group}, "
+            f"max_cat_to_onehot={self.max_cat_to_onehot}"
             ")"
         )
 
@@ -1399,9 +1533,12 @@ class _GBMEstimatorCore(
             "dart_sample_type": self.dart_sample_type,
             "dart_skip_drop": self.dart_skip_drop,
             "mvs_reg": self.mvs_reg,
+            "bagging_temperature": self.bagging_temperature,
             "tweedie_variance_power": self.tweedie_variance_power,
             "poisson_max_delta_step": self.poisson_max_delta_step,
             "quantile_alpha": self.quantile_alpha,
+            "huber_delta": self.huber_delta,
+            "path_smooth": self.path_smooth,
             "n_jobs": self.n_jobs,
             "random_strength": self.random_strength,
             "multiclass_strategy": self.multiclass_strategy,
@@ -1418,6 +1555,8 @@ class _GBMEstimatorCore(
             "era_split_min_eras": self.era_split_min_eras,
             "era_split_beta": self.era_split_beta,
             "era_split_directional_power": self.era_split_directional_power,
+            "era_screen_top_q": self.era_screen_top_q,
+            "era_max_depth": self.era_max_depth,
             "categorical_encoding_folds": self.categorical_encoding_folds,
             "benchmark_mode": self.benchmark_mode,
             "benchmark_budget": self.benchmark_budget,
@@ -1429,6 +1568,12 @@ class _GBMEstimatorCore(
             "reg_lambda": self.reg_lambda,
             "random_state": self.random_state,
             "max_bins": self.max_bins,
+            "colsample_bylevel": self.colsample_bylevel,
+            "extra_trees": self.extra_trees,
+            "cat_l2": self.cat_l2,
+            "cat_smooth": self.cat_smooth,
+            "min_data_per_group": self.min_data_per_group,
+            "max_cat_to_onehot": self.max_cat_to_onehot,
         }
 
     def _validate_parameter_updates(self, **params: object) -> "_GBMEstimatorCore":
@@ -1497,9 +1642,12 @@ class _GBMEstimatorCore(
             "dart_sample_type",
             "dart_skip_drop",
             "mvs_reg",
+            "bagging_temperature",
             "tweedie_variance_power",
             "poisson_max_delta_step",
             "quantile_alpha",
+            "huber_delta",
+            "path_smooth",
             "n_jobs",
             "random_strength",
             "multiclass_strategy",
@@ -1516,6 +1664,8 @@ class _GBMEstimatorCore(
             "era_split_min_eras",
             "era_split_beta",
             "era_split_directional_power",
+            "era_screen_top_q",
+            "era_max_depth",
             "categorical_encoding_folds",
             "benchmark_mode",
             "benchmark_budget",
@@ -1527,6 +1677,12 @@ class _GBMEstimatorCore(
             "reg_lambda",
             "random_state",
             "max_bins",
+            "colsample_bylevel",
+            "extra_trees",
+            "cat_l2",
+            "cat_smooth",
+            "min_data_per_group",
+            "max_cat_to_onehot",
         }
         unknown = sorted(set(params) - allowed)
         if unknown:
@@ -1656,6 +1812,12 @@ class _GBMEstimatorCore(
             self.era_split_directional_power = _validate_era_split_directional_power(
                 params["era_split_directional_power"]
             )
+        if "era_screen_top_q" in params:
+            self.era_screen_top_q = _validate_era_screen_top_q(
+                params["era_screen_top_q"]
+            )
+        if "era_max_depth" in params:
+            self.era_max_depth = _validate_era_max_depth(params["era_max_depth"])
         if "categorical_encoding_folds" in params:
             self.categorical_encoding_folds = _validate_categorical_encoding_folds(
                 params["categorical_encoding_folds"]
@@ -1697,6 +1859,35 @@ class _GBMEstimatorCore(
             if not (0.0 < colsample_bynode <= 1.0):
                 raise ValueError("colsample_bynode must be in (0.0, 1.0]")
             self.colsample_bynode = colsample_bynode
+        if "colsample_bylevel" in params:
+            colsample_bylevel = float(params["colsample_bylevel"])
+            if not (np.isfinite(colsample_bylevel) and 0.0 < colsample_bylevel <= 1.0):
+                raise ValueError("colsample_bylevel must be in (0.0, 1.0]")
+            self.colsample_bylevel = colsample_bylevel
+        if "extra_trees" in params:
+            if not isinstance(params["extra_trees"], (bool, np.bool_)):
+                raise ValueError("extra_trees must be a bool")
+            self.extra_trees = bool(params["extra_trees"])
+        if "cat_l2" in params:
+            cat_l2 = float(params["cat_l2"])
+            if not (np.isfinite(cat_l2) and cat_l2 >= 0.0):
+                raise ValueError("cat_l2 must be finite and >= 0.0")
+            self.cat_l2 = cat_l2
+        if "cat_smooth" in params:
+            cat_smooth = float(params["cat_smooth"])
+            if not (np.isfinite(cat_smooth) and cat_smooth >= 0.0):
+                raise ValueError("cat_smooth must be finite and >= 0.0")
+            self.cat_smooth = cat_smooth
+        if "min_data_per_group" in params:
+            v = params["min_data_per_group"]
+            if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) < 1:
+                raise ValueError("min_data_per_group must be an integer >= 1")
+            self.min_data_per_group = int(v)
+        if "max_cat_to_onehot" in params:
+            v = params["max_cat_to_onehot"]
+            if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) < 0:
+                raise ValueError("max_cat_to_onehot must be an integer >= 0")
+            self.max_cat_to_onehot = int(v)
 
         if "early_stopping_rounds" in params:
             if params["early_stopping_rounds"] is None:
@@ -1936,8 +2127,8 @@ class _GBMEstimatorCore(
 
         if "tree_growth" in params:
             tg = str(params["tree_growth"])
-            if tg not in {"level", "leaf"}:
-                raise ValueError("tree_growth must be 'level' or 'leaf'")
+            if tg not in {"level", "leaf", "symmetric"}:
+                raise ValueError("tree_growth must be 'level', 'leaf', or 'symmetric'")
             self.tree_growth = tg
 
         if "warm_start" in params:
@@ -2122,6 +2313,10 @@ class _GBMEstimatorCore(
             self.dart_skip_drop = value
         if "mvs_reg" in params:
             self.mvs_reg = _validate_mvs_reg(params["mvs_reg"])
+        if "bagging_temperature" in params:
+            self.bagging_temperature = _validate_bagging_temperature(
+                params["bagging_temperature"]
+            )
         if "tweedie_variance_power" in params:
             v = float(params["tweedie_variance_power"])
             self.tweedie_variance_power = v
@@ -2134,6 +2329,10 @@ class _GBMEstimatorCore(
             qa = float(params["quantile_alpha"])
             _validate_quantile_alpha(qa)
             self.quantile_alpha = qa
+        if "huber_delta" in params:
+            self.huber_delta = _validate_huber_delta(params["huber_delta"])
+        if "path_smooth" in params:
+            self.path_smooth = _validate_path_smooth(params["path_smooth"])
         # Cross-field validation for goss top+other rates.
         if self.boosting_mode == "goss" and (
             self.goss_top_rate + self.goss_other_rate > 1.0
@@ -2162,6 +2361,29 @@ class _GBMEstimatorCore(
         # Cross-field validation: leaf growth requires max_leaves
         if self.tree_growth == "leaf" and self.max_leaves is None:
             raise ValueError("max_leaves must be set when tree_growth='leaf'")
+        if self.tree_growth == "symmetric":
+            if self.monotone_constraints and any(
+                int(c) != 0 for c in self.monotone_constraints
+            ):
+                raise ValueError(
+                    "tree_growth='symmetric' is not supported with active monotone_constraints"
+                )
+            if self.interaction_constraints:
+                raise ValueError(
+                    "tree_growth='symmetric' is not supported with interaction_constraints"
+                )
+            if self.leaf_model == "linear":
+                raise ValueError(
+                    "tree_growth='symmetric' is not supported with leaf_model='linear'"
+                )
+            if self.era_split_mode != "none":
+                raise ValueError(
+                    "tree_growth='symmetric' is not supported with era_split_mode"
+                )
+            if self.neutralization == "split_penalty":
+                raise ValueError(
+                    "tree_growth='symmetric' is not supported with neutralization='split_penalty'"
+                )
 
         # Cross-field validation: lr_warmup_frac is only meaningful with
         # lr_schedule="warmup_cosine". Reject any non-default value with a
@@ -2213,6 +2435,8 @@ class _GBMEstimatorCore(
             "era_split_min_eras",
             "era_split_beta",
             "era_split_directional_power",
+            "era_screen_top_q",
+            "era_max_depth",
         }
         for full_name, value in params.items():
             name, delimiter, nested_name = full_name.partition("__")
@@ -2319,6 +2543,8 @@ class _GBMEstimatorCore(
         time_limit: float | None = None,
         callbacks: object | None = None,
         benchmark: object | None = None,
+        init_score: object | None = None,
+        eval_init_score: object | None = None,
     ) -> "GBMRegressor":
         """Fit with an optional positive wall-clock budget in seconds.
 
@@ -2340,7 +2566,19 @@ class _GBMEstimatorCore(
         periods taken from ``eras``, falling back to ``time_index``, or a
         single period if both are omitted). Controlled by ``benchmark_budget``
         and ``benchmark_split_penalty``. Not needed at prediction time.
+
+        ``init_score`` supplies external raw margins, one per row for
+        single-output models or shape ``(n_rows, n_classes)`` for multiclass.
+        Supply corresponding ``eval_init_score`` margins with ``eval_set``.
+        Predictions contain the learned contribution; add the external margin
+        before applying the objective's inverse link. Warm starts are unsupported
+        with external margins. Automatic rounds without ``eval_set`` use the
+        fixed-round fallback when initial margins are supplied.
         """
+        if eval_init_score is not None and eval_set is None:
+            raise ValueError("eval_init_score requires eval_set to be provided")
+        if eval_set is not None and (init_score is None) != (eval_init_score is None):
+            raise ValueError("init_score and eval_init_score must both be supplied with eval_set")
         callbacks = validate_callbacks(callbacks)
         X = self._coerce_sparse_matrix(X)
         if eval_set is not None:
@@ -2363,7 +2601,9 @@ class _GBMEstimatorCore(
                     init_model=init_model,
                     eval_metric=eval_metric,
                     factor_exposures=factor_exposures,
-                    benchmark=benchmark
+                    benchmark=benchmark,
+                    init_score=init_score,
+                    eval_init_score=eval_init_score,
                 )
             except TimeoutError:
                 self._reset_fitted_state()
@@ -2394,6 +2634,8 @@ class _GBMEstimatorCore(
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
         benchmark: object | None = None,
+        init_score: object | None = None,
+        eval_init_score: object | None = None,
     ) -> "GBMRegressor":
         """Fit native-backed regression model artifact state.
 
@@ -2439,6 +2681,8 @@ class _GBMEstimatorCore(
             "eval_metric": eval_metric,
             "factor_exposures": factor_exposures,
             "benchmark": benchmark,
+            "init_score": init_score,
+            "eval_init_score": eval_init_score,
         }
         targets = (
             np.asarray(self._validate_targets(y))
@@ -2525,6 +2769,7 @@ class _GBMEstimatorCore(
         holdout_unsupported = (
             self.neutralization != "none"
             or fit_kwargs["factor_exposures"] is not None
+            or fit_kwargs.get("init_score") is not None
             or self.categorical_time_aware
             or len(targets) < _auto_rounds.AUTO_MIN_ROWS
         )
@@ -2697,6 +2942,8 @@ class _GBMEstimatorCore(
             return self.multiclass_strategy
         supported = not (
             self.training_mode == "morph"
+            or self.path_smooth > 0.0
+            or self.extra_trees
             or self.leaf_model == "linear"
             or self.leaf_solver == "dro"
             or self.neutralization == "split_penalty"
@@ -2789,6 +3036,8 @@ class _GBMEstimatorCore(
             "era_split_min_eras": int(self.era_split_min_eras),
             "era_split_beta": float(self.era_split_beta),
             "era_split_directional_power": float(self.era_split_directional_power),
+            "era_screen_top_q": self.era_screen_top_q,
+            "era_max_depth": self.era_max_depth,
             "eras": effective_eras,
         }
 
@@ -2905,6 +3154,11 @@ class _GBMEstimatorCore(
                     raise ValueError(
                         "benchmark_split_penalty > 0 is not supported with quantized "
                         "gradients"
+                    )
+                if self.tree_growth == "symmetric":
+                    raise ValueError(
+                        "benchmark_split_penalty > 0 is not supported with "
+                        "tree_growth='symmetric'"
                     )
                 kwargs["benchmark_split_penalty"] = penalty
         return kwargs
@@ -3079,6 +3333,8 @@ class _GBMEstimatorCore(
         factor_exposures: object | None = None,
         eval_categorical_feature_values_list: object | None = None,
         benchmark: object | None = None,
+        init_score: object | None = None,
+        eval_init_score: object | None = None,
     ) -> "GBMRegressor":
         """One native fit with concrete ``n_estimators`` and ``learning_rate``.
 
@@ -3398,6 +3654,36 @@ class _GBMEstimatorCore(
                 benchmark, row_count, validated_eras, validated_time_index
             )
         )
+        if float(self.colsample_bylevel) < 1.0:
+            era_split_kwargs["colsample_bylevel"] = float(self.colsample_bylevel)
+        if bool(self.extra_trees):
+            era_split_kwargs["extra_trees"] = True
+        if float(self.cat_l2) > 0.0:
+            era_split_kwargs["cat_l2"] = float(self.cat_l2)
+        if float(self.cat_smooth) > 0.0:
+            era_split_kwargs["cat_smooth"] = float(self.cat_smooth)
+        if int(self.min_data_per_group) > 1:
+            era_split_kwargs["min_data_per_group"] = int(self.min_data_per_group)
+        if int(self.max_cat_to_onehot) > 0:
+            era_split_kwargs["max_cat_to_onehot"] = int(self.max_cat_to_onehot)
+        score_classes = getattr(self, "_num_classes_for_training", None)
+        if score_classes is not None and score_classes < 3:
+            score_classes = None
+        for name, scores, rows in (
+            ("init_score", init_score, row_count),
+            ("eval_init_score", eval_init_score, len(eval_set[1]) if eval_set else 0),
+        ):
+            if scores is None:
+                continue
+            import numpy as offset_np
+
+            score_array = offset_np.asarray(scores, dtype=offset_np.float32)
+            expected = (rows,) if score_classes is None else (rows, score_classes)
+            if score_array.shape != expected:
+                raise ValueError(f"{name} must have shape {expected}")
+            if not offset_np.all(offset_np.isfinite(score_array)):
+                raise ValueError(f"{name} must contain only finite values")
+            era_split_kwargs[name] = score_array.ravel().tolist()
 
         validation_X: object | None = None
         validation_targets: list[float] | None = None
@@ -3701,6 +3987,11 @@ class _GBMEstimatorCore(
                     mvs_reg=(
                         self.mvs_reg if self.boosting_mode == "mvs" else None
                     ),
+                    bagging_temperature=(
+                        _validate_bagging_temperature(self.bagging_temperature)
+                        if self.boosting_mode == "bayesian_bootstrap"
+                        else None
+                    ),
                     tweedie_variance_power=(
                         self.tweedie_variance_power
                         if self._objective_name() == "tweedie"
@@ -3716,6 +4007,12 @@ class _GBMEstimatorCore(
                         if self._objective_name() == "quantile"
                         else None
                     ),
+                    huber_delta=(
+                        _validate_huber_delta(self.huber_delta)
+                        if self._objective_name() in ("huber", "pseudo_huber")
+                        else None
+                    ),
+                    path_smooth=_validate_path_smooth(self.path_smooth),
                     n_jobs=self.n_jobs,
                     **self._early_stopping_relative_kwargs(),
                 **native_budget_kwargs(),
@@ -3884,6 +4181,11 @@ class _GBMEstimatorCore(
                 mvs_reg=(
                     self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
+                bagging_temperature=(
+                    _validate_bagging_temperature(self.bagging_temperature)
+                    if self.boosting_mode == "bayesian_bootstrap"
+                    else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
@@ -3899,6 +4201,12 @@ class _GBMEstimatorCore(
                     if self._objective_name() == "quantile"
                     else None
                 ),
+                huber_delta=(
+                    _validate_huber_delta(self.huber_delta)
+                    if self._objective_name() in ("huber", "pseudo_huber")
+                    else None
+                ),
+                path_smooth=_validate_path_smooth(self.path_smooth),
                 n_jobs=self.n_jobs,
                 **self._early_stopping_relative_kwargs(),
                 **native_budget_kwargs(),
@@ -4011,6 +4319,11 @@ class _GBMEstimatorCore(
                 mvs_reg=(
                     self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
+                bagging_temperature=(
+                    _validate_bagging_temperature(self.bagging_temperature)
+                    if self.boosting_mode == "bayesian_bootstrap"
+                    else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
@@ -4026,6 +4339,12 @@ class _GBMEstimatorCore(
                     if self._objective_name() == "quantile"
                     else None
                 ),
+                huber_delta=(
+                    _validate_huber_delta(self.huber_delta)
+                    if self._objective_name() in ("huber", "pseudo_huber")
+                    else None
+                ),
+                path_smooth=_validate_path_smooth(self.path_smooth),
                 n_jobs=self.n_jobs,
                 **self._early_stopping_relative_kwargs(),
                 **native_budget_kwargs(),
@@ -4852,6 +5171,11 @@ class _GBMEstimatorCore(
                 if candidate is not None:
                     arr = _np.ascontiguousarray(candidate, dtype=_np.float32)
                     self._check_prediction_feature_count(arr.shape[1])
+                    predict_numpy_array = getattr(
+                        self._native_predictor_handle, "predict_numpy_array", None
+                    )
+                    if callable(predict_numpy_array):
+                        return self._prediction_array(predict_numpy_array(arr))
                     predict_numpy = getattr(
                         self._native_predictor_handle, "predict_numpy", None
                     )

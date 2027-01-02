@@ -440,6 +440,7 @@ pub(crate) fn best_split_era_cpu(
     categorical_features: &[CategoricalFeatureInfo],
     era_context: &EraSplitContext<'_>,
     noise: Option<SplitNoise>,
+    allowed_features: Option<&[bool]>,
 ) -> EngineResult<Option<SplitCandidate>> {
     let num_buckets = era_context.num_buckets;
     if num_buckets == 0 || era_context.row_indices.is_empty() {
@@ -527,24 +528,12 @@ pub(crate) fn best_split_era_cpu(
 
     let missing_bin = bm.missing_bin() as usize;
     let compact_layout = bm.compact_histogram_layout();
-    let mut scratch = EraScratch::new(num_buckets);
-    let mut best: Option<BestEraCandidate> = None;
 
-    for fh in histograms.features() {
-        let feature_index = fh.feature_index() as usize;
-        let fw = match feature_weights.get(feature_index).copied() {
-            Some(weight) if weight <= 0.0 => continue,
-            Some(weight) => f64::from(weight),
-            None => 1.0,
-        };
-        let noise_mult = noise.map_or(1.0, |n| {
-            f64::from(n.gain_multiplier(histograms.node_id, feature_index as u32))
-        });
-        let score_scale = fw * noise_mult;
-
-        let cat_info = categorical_features
-            .iter()
-            .find(|info| info.feature_index == feature_index);
+    // Helper closure: count non-empty bins (data + missing) and resolve pooled slot layout.
+    let resolve_feature_layout = |feature_index: usize,
+                                  fh: alloygbm_core::HistogramFeatureView<'_>,
+                                  cat_info: Option<&CategoricalFeatureInfo>|
+     -> (usize, usize, usize) {
         let mut data_bins = if bm.feature_bundle_map().is_some() {
             missing_bin
         } else if let Some(layout) = compact_layout {
@@ -556,6 +545,235 @@ pub(crate) fn best_split_era_cpu(
             data_bins = data_bins.max(info.num_categories.min(missing_bin));
         }
         let miss_slot = data_bins;
+        let pool_miss_slot = fh.missing_index(missing_bin);
+        (data_bins, miss_slot, pool_miss_slot)
+    };
+
+    // Fast pooled gain estimate using only the already-built HistogramBundle.
+    let pooled_feature_best_gain = |feature_index: usize,
+                                    fh: alloygbm_core::HistogramFeatureView<'_>,
+                                    cat_info: Option<&CategoricalFeatureInfo>,
+                                    score_scale: f64|
+     -> Option<f64> {
+        let grad_sums = fh.grad_sums();
+        let hess_sums = fh.hess_sums();
+        let counts = fh.counts();
+        let (data_bins, _miss_slot, pool_miss_slot) =
+            resolve_feature_layout(feature_index, fh, cat_info);
+        let pool_miss_g = f64::from(grad_sums.get(pool_miss_slot).copied().unwrap_or(0.0));
+        let pool_miss_h = f64::from(hess_sums.get(pool_miss_slot).copied().unwrap_or(0.0));
+        let pool_miss_c = counts.get(pool_miss_slot).copied().unwrap_or(0);
+        let pool_nm_total_c = node_c.saturating_sub(pool_miss_c);
+        let directions: &[bool] = if pool_miss_c > 0 {
+            &[true, false]
+        } else {
+            &[true]
+        };
+        let min_rows = options.min_rows_per_leaf as u32;
+        let min_child_hess = f64::from(options.min_child_hessian);
+        let min_gain = f64::from(era_context.min_split_gain);
+
+        let eval_gain = |default_left: bool, nm_lg: f64, nm_lh: f64, nm_lc: u32, mono: i8| {
+            let (lg, lh, lc) = if default_left {
+                (
+                    nm_lg + pool_miss_g,
+                    nm_lh + pool_miss_h,
+                    nm_lc + pool_miss_c,
+                )
+            } else {
+                (nm_lg, nm_lh, nm_lc)
+            };
+            let rg = node_g - lg;
+            let rh = node_h - lh;
+            let rc = node_c.saturating_sub(lc);
+            if lc < min_rows
+                || rc < min_rows
+                || lh <= 0.0
+                || rh <= 0.0
+                || lh <= min_child_hess
+                || rh <= min_child_hess
+            {
+                return None;
+            }
+            let gain = leaf_gain(lg, lh, l1, l2) + leaf_gain(rg, rh, l1, l2) - node_parent_gain;
+            if !gain.is_finite() || gain <= 0.0 || gain <= min_gain {
+                return None;
+            }
+            let lout = leaf_output(lg, lh, l1, l2);
+            let rout = leaf_output(rg, rh, l1, l2);
+            if options.min_leaf_magnitude > 0.0 {
+                let min_mag = f64::from(options.min_leaf_magnitude);
+                if lout.abs() < min_mag && rout.abs() < min_mag {
+                    return None;
+                }
+            }
+            if (mono > 0 && lout > rout) || (mono < 0 && lout < rout) {
+                return None;
+            }
+            let scaled = gain * score_scale;
+            scaled.is_finite().then_some(scaled)
+        };
+
+        let mut best_gain: Option<f64> = None;
+        if let Some(info) = cat_info {
+            if info.num_categories < 2 {
+                return None;
+            }
+            let cat_limit = info.num_categories.min(data_bins).min(pool_miss_slot);
+            let mut categories = Vec::new();
+            for bin_id in 0..cat_limit {
+                let c = counts[bin_id];
+                if c > 0 {
+                    categories.push((
+                        bin_id as u16,
+                        f64::from(grad_sums[bin_id]),
+                        f64::from(hess_sums[bin_id]),
+                        c,
+                    ));
+                }
+            }
+            if categories.len() < 2 {
+                return None;
+            }
+            categories.sort_by(|a, b| {
+                let sa = a.1 / (a.2 + l2 + FISHER_EPS);
+                let sb = b.1 / (b.2 + l2 + FISHER_EPS);
+                sa.total_cmp(&sb).then_with(|| a.0.cmp(&b.0))
+            });
+            let (mut nm_lg, mut nm_lh, mut nm_lc) = (0.0_f64, 0.0_f64, 0_u32);
+            for &(_, g, h, c) in &categories[..categories.len() - 1] {
+                nm_lg += g;
+                nm_lh += h;
+                nm_lc += c;
+                for &default_left in directions {
+                    if let Some(g) = eval_gain(default_left, nm_lg, nm_lh, nm_lc, 0) {
+                        best_gain = Some(best_gain.map_or(g, |cur| cur.max(g)));
+                    }
+                }
+            }
+        } else {
+            let mono = era_context
+                .monotone_constraints
+                .get(feature_index)
+                .copied()
+                .unwrap_or(0);
+            let scan_limit = data_bins.min(pool_miss_slot);
+            let (mut nm_lg, mut nm_lh, mut nm_lc) = (0.0_f64, 0.0_f64, 0_u32);
+            for threshold_bin in 0..scan_limit {
+                let bin_c = counts[threshold_bin];
+                if bin_c == 0 {
+                    continue;
+                }
+                nm_lg += f64::from(grad_sums[threshold_bin]);
+                nm_lh += f64::from(hess_sums[threshold_bin]);
+                nm_lc += bin_c;
+                if threshold_bin + 1 >= data_bins && nm_lc == pool_nm_total_c {
+                    continue;
+                }
+                for &default_left in directions {
+                    if let Some(g) = eval_gain(default_left, nm_lg, nm_lh, nm_lc, mono) {
+                        best_gain = Some(best_gain.map_or(g, |cur| cur.max(g)));
+                    }
+                }
+            }
+        }
+        best_gain
+    };
+
+    // Collect candidate features (filtering zero-weight and <2 non-empty bins).
+    struct CandidateFeature<'a> {
+        fh: alloygbm_core::HistogramFeatureView<'a>,
+        feature_index: usize,
+        score_scale: f64,
+        cat_info: Option<&'a CategoricalFeatureInfo>,
+        data_bins: usize,
+        miss_slot: usize,
+    }
+
+    let mut candidates = Vec::new();
+    for fh in histograms.features() {
+        let feature_index = fh.feature_index() as usize;
+        if let Some(mask) = allowed_features
+            && !mask.get(feature_index).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        let fw = match feature_weights.get(feature_index).copied() {
+            Some(weight) if weight <= 0.0 => continue,
+            Some(weight) => f64::from(weight),
+            None => 1.0,
+        };
+        let noise_mult = noise.map_or(1.0, |n| {
+            f64::from(n.gain_multiplier(histograms.node_id, feature_index as u32))
+        });
+        let score_scale = fw * noise_mult;
+        let cat_info = categorical_features
+            .iter()
+            .find(|info| info.feature_index == feature_index);
+        let (data_bins, miss_slot, _) = resolve_feature_layout(feature_index, fh, cat_info);
+        let counts = fh.counts();
+        let non_empty_bins = counts.iter().filter(|&&c| c > 0).count();
+        if non_empty_bins < 2 {
+            continue;
+        }
+        candidates.push(CandidateFeature {
+            fh,
+            feature_index,
+            score_scale,
+            cat_info,
+            data_bins,
+            miss_slot,
+        });
+    }
+
+    if let Some(top_q) = era_context.config.screen_top_q
+        && candidates.len() > top_q
+    {
+        let mut ranked: Vec<(f64, usize)> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, cand)| {
+                let gain = pooled_feature_best_gain(
+                    cand.feature_index,
+                    cand.fh,
+                    cand.cat_info,
+                    cand.score_scale,
+                )?;
+                Some((gain, pos))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.0.total_cmp(&a.0).then_with(|| {
+                candidates[a.1]
+                    .feature_index
+                    .cmp(&candidates[b.1].feature_index)
+            })
+        });
+        ranked.truncate(top_q);
+        let mut keep = vec![false; candidates.len()];
+        for &(_, pos) in &ranked {
+            keep[pos] = true;
+        }
+        let mut idx = 0usize;
+        candidates.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+    }
+
+    let mut scratch = EraScratch::new(num_buckets);
+    let mut best: Option<BestEraCandidate> = None;
+
+    for cand in candidates {
+        let CandidateFeature {
+            feature_index,
+            score_scale,
+            cat_info,
+            data_bins,
+            miss_slot,
+            ..
+        } = cand;
         let hist_len = data_bins + 1;
 
         scratch.reset_feature(hist_len, num_buckets);
@@ -680,23 +898,22 @@ pub(crate) fn best_split_era_cpu(
             let mut pool_nm_left_g = 0.0_f64;
             let mut pool_nm_left_h = 0.0_f64;
             let mut pool_nm_left_c = 0_u32;
+            let scan_limit = data_bins;
 
-            for threshold_bin in 0..data_bins {
+            for threshold_bin in 0..scan_limit {
                 let bin_c = scratch.pool_bin_c[threshold_bin];
-                if bin_c > 0 {
-                    let base = threshold_bin * num_buckets;
-                    for e in 0..num_buckets {
-                        scratch.left_g[e] += scratch.era_g[base + e];
-                        scratch.left_h[e] += scratch.era_h[base + e];
-                        scratch.left_c[e] += scratch.era_c[base + e];
-                    }
-                    pool_nm_left_g += scratch.pool_bin_g[threshold_bin];
-                    pool_nm_left_h += scratch.pool_bin_h[threshold_bin];
-                    pool_nm_left_c += bin_c;
-                }
                 if bin_c == 0 {
                     continue;
                 }
+                let base = threshold_bin * num_buckets;
+                for e in 0..num_buckets {
+                    scratch.left_g[e] += scratch.era_g[base + e];
+                    scratch.left_h[e] += scratch.era_h[base + e];
+                    scratch.left_c[e] += scratch.era_c[base + e];
+                }
+                pool_nm_left_g += scratch.pool_bin_g[threshold_bin];
+                pool_nm_left_h += scratch.pool_bin_h[threshold_bin];
+                pool_nm_left_c += bin_c;
                 if threshold_bin + 1 >= data_bins && pool_nm_left_c == pool_nm_total_c {
                     continue;
                 }
