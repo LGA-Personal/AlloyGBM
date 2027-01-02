@@ -1059,6 +1059,8 @@ fn target_encoding_unknown_bins_for_python(
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
+    era_screen_top_q=None,
+    era_max_depth=None,
     eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1124,6 +1126,8 @@ pub(crate) fn train_regression_artifact(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
     eras: Option<Vec<i64>>,
 ) -> PyResult<Vec<u8>> {
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
@@ -1199,6 +1203,8 @@ pub(crate) fn train_regression_artifact(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
 
     let categorical_spec = resolve_categorical_spec(
@@ -1329,6 +1335,8 @@ pub(crate) fn train_regression_artifact(
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
+    era_screen_top_q=None,
+    era_max_depth=None,
     eras=None::<Vec<i64>>
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1396,6 +1404,8 @@ pub(crate) fn train_regression_artifact_dense(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
     eras: Option<Vec<i64>>,
 ) -> PyResult<Vec<u8>> {
     let n_jobs = n_jobs.map(FitThreadCount::into_inner);
@@ -1471,6 +1481,8 @@ pub(crate) fn train_regression_artifact_dense(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
     let categorical_spec = resolve_categorical_spec(
         categorical_feature_index,
@@ -1635,6 +1647,8 @@ pub(crate) fn train_regression_artifact_dense(
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
+    era_screen_top_q=None,
+    era_max_depth=None,
     eras=None::<Vec<i64>>,
     benchmark_values=None::<Vec<f32>>,
     benchmark_column_count=0,
@@ -1748,6 +1762,8 @@ pub(crate) fn train_regression_artifact_with_summary(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
     eras: Option<Vec<i64>>,
     benchmark_values: Option<Vec<f32>>,
     benchmark_column_count: usize,
@@ -1860,6 +1876,8 @@ pub(crate) fn train_regression_artifact_with_summary(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
@@ -2119,6 +2137,8 @@ mod tests {
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
+    era_screen_top_q=None,
+    era_max_depth=None,
     eras=None::<Vec<i64>>,
     benchmark_values=None::<Vec<f32>>,
     benchmark_column_count=0,
@@ -2235,6 +2255,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
     eras: Option<Vec<i64>>,
     benchmark_values: Option<Vec<f32>>,
     benchmark_column_count: usize,
@@ -2347,6 +2369,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
@@ -2547,6 +2571,8 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     era_split_min_eras=2,
     era_split_beta=0.0,
     era_split_directional_power=1.0,
+    era_screen_top_q=None,
+    era_max_depth=None,
     eras=None::<Vec<i64>>,
     benchmark_values=None::<Vec<f32>>,
     benchmark_column_count=0,
@@ -2663,6 +2689,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
     eras: Option<Vec<i64>>,
     benchmark_values: Option<Vec<f32>>,
     benchmark_column_count: usize,
@@ -2781,6 +2809,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
     let (categorical_specs, validation_categorical_values_list) =
         resolve_categorical_specs_from_params(
@@ -2876,6 +2906,8 @@ fn apply_era_split_params(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
 ) -> PyResult<()> {
     params.era_split_config = parse_era_split_config(
         era_split_mode,
@@ -2883,6 +2915,8 @@ fn apply_era_split_params(
         era_split_min_eras,
         era_split_beta,
         era_split_directional_power,
+        era_screen_top_q,
+        era_max_depth,
     )?;
     Ok(())
 }

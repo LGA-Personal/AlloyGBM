@@ -133,6 +133,11 @@ pub(crate) struct EraTreeContext<'a> {
     pub(crate) config: EraSplitConfig,
 }
 
+#[inline]
+fn era_for_depth(era: Option<EraTreeContext<'_>>, depth: usize) -> Option<EraTreeContext<'_>> {
+    era.filter(|ctx| ctx.config.max_depth.is_none_or(|max_d| depth < max_d))
+}
+
 struct LevelProposalContext<'a, B> {
     backend: &'a B,
     binned_matrix: &'a BinnedMatrix,
@@ -1144,7 +1149,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
             feature_weights,
             categorical_features,
             morph,
-            era,
+            era: era_for_depth(era, depth),
             raw_feature_values,
             feature_scaler,
             factor_exposures,
@@ -1417,7 +1422,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         feature_weights,
         categorical_features,
         morph.as_ref(),
-        era,
+        era_for_depth(era, 0),
         controls.min_split_gain,
         root_factor_context.as_ref(),
         raw_feature_values,
@@ -1900,7 +1905,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                     feature_weights,
                     categorical_features,
                     morph.as_ref(),
-                    era,
+                    era_for_depth(era, child_depth),
                     controls.min_split_gain,
                     smaller_factor_context.as_ref(),
                     raw_feature_values,
@@ -1961,7 +1966,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                     feature_weights,
                     categorical_features,
                     morph.as_ref(),
-                    era,
+                    era_for_depth(era, child_depth),
                     controls.min_split_gain,
                     larger_factor_context.as_ref(),
                     raw_feature_values,

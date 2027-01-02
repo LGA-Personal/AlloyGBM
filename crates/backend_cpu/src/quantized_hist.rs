@@ -89,6 +89,7 @@ impl CpuBackend {
                 node,
                 feature_tiles,
                 parallel_tiles,
+                parallel_tiles,
                 false,
             );
         };

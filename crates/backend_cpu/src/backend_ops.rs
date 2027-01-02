@@ -91,6 +91,7 @@ impl BackendOps for CpuBackend {
                 node,
                 feature_tiles,
                 parallel_tiles,
+                execution == HistogramExecution::Parallel,
                 include_grad_sq,
             )
         })
