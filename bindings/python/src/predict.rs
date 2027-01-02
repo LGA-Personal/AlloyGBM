@@ -581,6 +581,117 @@ impl NativePredictorHandle {
                 .map_err(predictor_error_to_pyerr)
         })
     }
+
+    /// Raw per-feature split-gain sums from the loaded artifact.
+    fn gain_feature_importances(&self) -> Vec<f64> {
+        self.predictor.gain_feature_importances().to_vec()
+    }
+
+    /// Single-output prediction from a numpy array with optional `num_iteration` and `raw`.
+    #[pyo3(signature = (array, num_iteration=None, raw=false))]
+    fn predict_numpy_with_options(
+        &self,
+        py: Python<'_>,
+        array: PyReadonlyArray2<f32>,
+        num_iteration: Option<usize>,
+        raw: bool,
+    ) -> PyResult<Vec<f32>> {
+        let shape = array.shape();
+        let row_count = shape[0];
+        let feature_count = shape[1];
+        let array_view = array.as_array();
+        let values = array_view.as_slice().ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("numpy array must be C-contiguous")
+        })?;
+        py.detach(|| {
+            self.predictor
+                .predict_batch_dense_with_options(
+                    values,
+                    row_count,
+                    feature_count,
+                    num_iteration,
+                    raw,
+                )
+                .map_err(predictor_error_to_pyerr)
+        })
+    }
+
+    /// Single-output prediction from a flat dense buffer with optional `num_iteration` and `raw`.
+    #[pyo3(signature = (values, row_count, feature_count, num_iteration=None, raw=false))]
+    fn predict_dense_with_options(
+        &self,
+        py: Python<'_>,
+        values: Vec<f32>,
+        row_count: usize,
+        feature_count: usize,
+        num_iteration: Option<usize>,
+        raw: bool,
+    ) -> PyResult<Vec<f32>> {
+        py.detach(|| {
+            self.predictor
+                .predict_batch_dense_with_options(
+                    &values,
+                    row_count,
+                    feature_count,
+                    num_iteration,
+                    raw,
+                )
+                .map_err(predictor_error_to_pyerr)
+        })
+    }
+
+    /// Multi-class prediction from a numpy array with optional `num_iteration` and `raw`.
+    #[pyo3(signature = (array, num_iteration=None, raw=false))]
+    fn predict_numpy_multiclass_with_options(
+        &self,
+        py: Python<'_>,
+        array: PyReadonlyArray2<f32>,
+        num_iteration: Option<usize>,
+        raw: bool,
+    ) -> PyResult<Vec<f32>> {
+        let shape = array.shape();
+        let row_count = shape[0];
+        let feature_count = shape[1];
+        let array_view = array.as_array();
+        let values = array_view.as_slice().ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("numpy array must be C-contiguous")
+        })?;
+        py.detach(|| {
+            self.predictor
+                .predict_batch_dense_multiclass_with_options(
+                    values,
+                    row_count,
+                    feature_count,
+                    num_iteration,
+                    raw,
+                )
+                .map_err(predictor_error_to_pyerr)
+        })
+    }
+
+    /// Multi-class prediction from a flat dense buffer with optional `num_iteration` and `raw`.
+    #[pyo3(signature = (values, row_count, feature_count, num_iteration=None, raw=false))]
+    fn predict_dense_multiclass_with_options(
+        &self,
+        py: Python<'_>,
+        values: Vec<f32>,
+        row_count: usize,
+        feature_count: usize,
+        num_iteration: Option<usize>,
+        raw: bool,
+    ) -> PyResult<Vec<f32>> {
+        py.detach(|| {
+            self.predictor
+                .predict_batch_dense_multiclass_with_options(
+                    &values,
+                    row_count,
+                    feature_count,
+                    num_iteration,
+                    raw,
+                )
+                .map_err(predictor_error_to_pyerr)
+        })
+    }
 }
 
 // -- Piece B: predict/shap implementation functions --------------------------

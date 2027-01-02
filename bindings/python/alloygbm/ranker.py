@@ -228,7 +228,12 @@ class GBMRanker(_GBMEstimatorCore):
             Per-round callbacks. See :meth:`GBMRegressor.fit` and
             :mod:`alloygbm.callbacks`.
         """
-        self._validate_hyperparameters()
+        X = self._coerce_sparse_matrix(X)
+        if eval_set is not None:
+            _ex, _ey = eval_set
+            eval_set = (self._coerce_sparse_matrix(_ex), _ey)
+        with self._applied_alias_overrides():
+            self._validate_hyperparameters()
         if group is None:
             raise ValueError("GBMRanker requires 'group' to be provided in fit()")
         if getattr(self, "benchmark_mode", "none") != "none":
@@ -355,7 +360,9 @@ class GBMRanker(_GBMEstimatorCore):
 
     # -- predict (relevance scores) -------------------------------------------
 
-    def predict(self, X: object) -> np.ndarray:
+    def predict(
+        self, X: object, *, num_iteration: int | None = None
+    ) -> np.ndarray:
         """Predict relevance scores for samples in X.
 
         Returns raw model scores (higher = more relevant); only their order
@@ -363,7 +370,54 @@ class GBMRanker(_GBMEstimatorCore):
         ``"tweedie"`` objectives the scores are ``exp(raw)``, the expected
         value.
         """
-        return np.asarray(super().predict(X), dtype=np.float32).reshape(-1)
+        return np.asarray(
+            super().predict(X, num_iteration=num_iteration), dtype=np.float32
+        ).reshape(-1)
+
+    def score(
+        self,
+        X: object,
+        y: object,
+        group: object | None = None,
+        sample_weight: object | None = None,
+        k: int | None = None,
+    ) -> float:
+        """Return mean NDCG score for the given test data and relevance labels."""
+        from .evaluation import ndcg
+
+        preds = self.predict(X)
+        y_arr = np.asarray(self._validate_targets(y), dtype=np.float64)
+        if group is None:
+            return float(ndcg(y_arr, preds, group=np.zeros(len(y_arr), dtype=np.int64), k=k))
+        group_ids = np.asarray(self._normalize_group_input(group, len(y_arr)))
+        unique_groups = np.unique(group_ids)
+        scores = []
+        weights = []
+        sw = (
+            None
+            if sample_weight is None
+            else np.asarray(
+                self._validate_sample_weight(sample_weight, len(y_arr)), dtype=np.float64
+            )
+        )
+        for gid in unique_groups:
+            mask = group_ids == gid
+            n_g = int(np.sum(mask))
+            scores.append(
+                float(
+                    ndcg(
+                        y_arr[mask],
+                        preds[mask],
+                        group=np.zeros(n_g, dtype=np.int64),
+                        k=k,
+                    )
+                )
+            )
+            weights.append(1.0 if sw is None else float(np.mean(sw[mask])))
+        weight_sum = sum(weights)
+        if weight_sum <= 0.0:
+            return float(np.mean(scores)) if scores else 0.0
+        return float(sum(s * w for s, w in zip(scores, weights)) / weight_sum)
 
     # -- sklearn overrides ----------------------------------------------------
 

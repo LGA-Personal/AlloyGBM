@@ -161,7 +161,8 @@ def test_public_estimator_paths_and_parameter_signatures_are_stable() -> None:
     classifier_parameters = inspect.signature(GBMClassifier.__init__).parameters
     ranker_parameters = inspect.signature(GBMRanker.__init__).parameters
 
-    assert classifier_parameters == regressor_parameters
+    assert set(regressor_parameters) <= set(classifier_parameters)
+    assert set(classifier_parameters) - set(regressor_parameters) == {"class_weight"}
     assert set(regressor_parameters) <= set(ranker_parameters)
     assert {
         "ranking_objective",
@@ -379,13 +380,14 @@ class _ArrayConvertible:
 
 
 @pytest.mark.parametrize("sparse_format", ["csr", "csc"])
-def test_sparse_input_is_rejected_explicitly(sparse_format: str) -> None:
+def test_sparse_input_is_accepted_and_matches_dense(sparse_format: str) -> None:
     sparse = pytest.importorskip("scipy.sparse")
     X, y = _small_regression_data()
     sparse_X = getattr(sparse, f"{sparse_format}_matrix")(X)
 
-    with pytest.raises((TypeError, ValueError), match="[Ss]parse"):
-        GBMRegressor(n_estimators=1).fit(sparse_X, y)
+    dense_model = GBMRegressor(n_estimators=5, seed=7, deterministic=True).fit(X, y)
+    sparse_model = GBMRegressor(n_estimators=5, seed=7, deterministic=True).fit(sparse_X, y)
+    np.testing.assert_allclose(sparse_model.predict(sparse_X), dense_model.predict(X), atol=1e-5)
 
 
 def test_numeric_input_rejects_complex_infinite_empty_and_one_dimensional() -> None:

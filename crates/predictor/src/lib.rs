@@ -135,6 +135,7 @@ struct PredictorStump {
     default_left: bool,
     is_categorical: bool,
     categorical_bitset: Option<Vec<u8>>,
+    gain: f32,
     left_leaf_value: f32,
     right_leaf_value: f32,
     left_linear: Option<LinearLeafCompact>,
@@ -261,6 +262,7 @@ pub struct Predictor {
     quickscorer: OnceLock<Option<QuickScorerEnsemble>>,
     class_quickscorers: OnceLock<Option<Vec<QuickScorerEnsemble>>>,
     post_transform: PostTransformKind,
+    gain_importances: Vec<f64>,
 }
 
 impl Clone for Predictor {
@@ -277,6 +279,7 @@ impl Clone for Predictor {
             quickscorer: OnceLock::new(),
             class_quickscorers: OnceLock::new(),
             post_transform: self.post_transform,
+            gain_importances: self.gain_importances.clone(),
         }
     }
 }
@@ -637,6 +640,7 @@ impl Predictor {
 
     pub fn new(metadata: ModelMetadata) -> Self {
         let post_transform = PostTransformKind::from_objective(&metadata.objective);
+        let gain_importances = vec![0.0_f64; metadata.feature_names.len()];
         Self {
             metadata,
             categorical_state: None,
@@ -649,6 +653,7 @@ impl Predictor {
             quickscorer: OnceLock::new(),
             class_quickscorers: OnceLock::new(),
             post_transform,
+            gain_importances,
         }
     }
 
@@ -809,6 +814,17 @@ impl Predictor {
                 class_trees.push(trees);
             }
 
+            let mut gain_importances = vec![0.0_f64; metadata_feature_count];
+            for stumps in &per_class_stumps {
+                for stump in stumps {
+                    if let Some(slot) = gain_importances.get_mut(stump.feature_index as usize)
+                        && stump.gain > 0.0
+                    {
+                        *slot += f64::from(stump.gain);
+                    }
+                }
+            }
+
             return Ok(Self {
                 metadata,
                 categorical_state,
@@ -821,6 +837,7 @@ impl Predictor {
                 quickscorer: OnceLock::new(),
                 class_quickscorers: OnceLock::new(),
                 post_transform,
+                gain_importances,
             });
         }
 
@@ -923,6 +940,15 @@ impl Predictor {
         }
         finalize_predictor_trees(&mut trees, metadata_feature_count)?;
 
+        let mut gain_importances = vec![0.0_f64; metadata_feature_count];
+        for stump in &stumps {
+            if let Some(slot) = gain_importances.get_mut(stump.feature_index as usize)
+                && stump.gain > 0.0
+            {
+                *slot += f64::from(stump.gain);
+            }
+        }
+
         Ok(Self {
             metadata,
             categorical_state,
@@ -935,6 +961,7 @@ impl Predictor {
             quickscorer: OnceLock::new(),
             class_quickscorers: OnceLock::new(),
             post_transform,
+            gain_importances,
         })
     }
 
@@ -1207,6 +1234,72 @@ impl Predictor {
                     Ok(self.post_transform(raw))
                 })
                 .collect()
+        }
+    }
+
+    /// Raw per-feature split-gain sums accumulated across all splits in the model.
+    pub fn gain_feature_importances(&self) -> &[f64] {
+        &self.gain_importances
+    }
+
+    /// Predict from a flat row-major dense slice with optional `num_iteration`
+    /// truncation (evaluating only the first `num_iteration` trees) and optional
+    /// raw-margin output (skipping post-transform such as sigmoid/exp).
+    pub fn predict_batch_dense_with_options(
+        &self,
+        values: &[f32],
+        row_count: usize,
+        feature_count: usize,
+        num_iteration: Option<usize>,
+        raw: bool,
+    ) -> PredictorResult<Vec<f32>> {
+        if !raw && num_iteration.is_none() {
+            return self.predict_batch_dense(values, row_count, feature_count);
+        }
+        if self.is_multiclass() {
+            return Err(PredictorError::ContractViolation(
+                "use predict_batch_dense_multiclass_with_options for multi-class models"
+                    .to_string(),
+            ));
+        }
+        let model_feature_count = self.metadata.feature_names.len();
+        if feature_count != model_feature_count {
+            return Err(PredictorError::InvalidInput(format!(
+                "feature_count {} does not match model feature_count {}",
+                feature_count, model_feature_count
+            )));
+        }
+        let expected_elements = checked_predictor_dense_element_count(row_count, feature_count)?;
+        if values.len() != expected_elements {
+            return Err(PredictorError::InvalidInput(format!(
+                "values length {} does not match row_count * feature_count {}",
+                values.len(),
+                expected_elements
+            )));
+        }
+        let limit = num_iteration.map_or(self.trees.len(), |n| n.min(self.trees.len()));
+        let trees = &self.trees[..limit];
+        let use_float = self.use_float_thresholds;
+        let eval_row = |row: &[f32]| -> f32 {
+            let mut sum = self.baseline_prediction;
+            for tree in trees {
+                sum += predict_tree_contribution(tree, row, use_float);
+            }
+            if raw { sum } else { self.post_transform(sum) }
+        };
+        if should_parallel_predict_batch(row_count, limit) {
+            Ok((0..row_count)
+                .into_par_iter()
+                .map(|row_index| {
+                    eval_row(&values[row_index * feature_count..(row_index + 1) * feature_count])
+                })
+                .collect())
+        } else {
+            Ok((0..row_count)
+                .map(|row_index| {
+                    eval_row(&values[row_index * feature_count..(row_index + 1) * feature_count])
+                })
+                .collect())
         }
     }
 
@@ -1603,6 +1696,84 @@ impl Predictor {
         Ok(output)
     }
 
+    /// Multi-class prediction from a flat row-major dense slice with optional
+    /// `num_iteration` truncation (per-class trees) and optional raw-logit output.
+    pub fn predict_batch_dense_multiclass_with_options(
+        &self,
+        values: &[f32],
+        row_count: usize,
+        feature_count: usize,
+        num_iteration: Option<usize>,
+        raw: bool,
+    ) -> PredictorResult<Vec<f32>> {
+        if !raw && num_iteration.is_none() {
+            return self.predict_batch_dense_multiclass(values, row_count, feature_count);
+        }
+        if !self.is_multiclass() {
+            return Err(PredictorError::ContractViolation(
+                "predict_batch_dense_multiclass_with_options called on single-output model"
+                    .to_string(),
+            ));
+        }
+        let model_feature_count = self.metadata.feature_names.len();
+        if feature_count != model_feature_count {
+            return Err(PredictorError::InvalidInput(format!(
+                "feature_count {} does not match model feature_count {}",
+                feature_count, model_feature_count
+            )));
+        }
+        let expected_elements = checked_predictor_dense_element_count(row_count, feature_count)?;
+        if values.len() != expected_elements {
+            return Err(PredictorError::InvalidInput(format!(
+                "values length {} does not match row_count * feature_count {}",
+                values.len(),
+                expected_elements
+            )));
+        }
+        let k = self.num_classes.unwrap();
+        let baselines = self.baseline_predictions.as_ref().unwrap();
+        let class_trees = self.class_trees.as_ref().unwrap();
+        let use_float = self.use_float_thresholds;
+        let eval_row = |features: &[f32]| -> Vec<f32> {
+            let mut logits = baselines.clone();
+            for (class_k, trees) in class_trees.iter().enumerate() {
+                let limit = num_iteration.map_or(trees.len(), |n| n.min(trees.len()));
+                for tree in &trees[..limit] {
+                    logits[class_k] += predict_tree_contribution(tree, features, use_float);
+                }
+            }
+            if !raw {
+                softmax_in_place(&mut logits);
+            }
+            logits
+        };
+        let total_trees: usize = class_trees
+            .iter()
+            .map(|t| num_iteration.map_or(t.len(), |n| n.min(t.len())))
+            .sum();
+        let output_count = row_count.checked_mul(k).ok_or_else(|| {
+            PredictorError::InvalidInput(format!(
+                "row_count * num_classes overflows usize ({row_count} * {k})"
+            ))
+        })?;
+        let mut output = Vec::with_capacity(output_count);
+        if should_parallel_predict_batch(row_count, total_trees) {
+            let results: Vec<Vec<f32>> = (0..row_count)
+                .into_par_iter()
+                .map(|i| eval_row(&values[i * feature_count..(i + 1) * feature_count]))
+                .collect();
+            for row_out in results {
+                output.extend_from_slice(&row_out);
+            }
+        } else {
+            for i in 0..row_count {
+                let row_out = eval_row(&values[i * feature_count..(i + 1) * feature_count]);
+                output.extend_from_slice(&row_out);
+            }
+        }
+        Ok(output)
+    }
+
     /// Predict raw logits in batch (before post-transform).
     pub fn predict_batch_raw(&self, rows: &[Vec<f32>]) -> PredictorResult<Vec<f32>> {
         if rows.is_empty() {
@@ -1811,6 +1982,7 @@ fn decode_trained_model_payload(
             default_left,
             is_categorical,
             categorical_bitset: None, // populated from NativeCategoricalSplits section
+            gain,
             left_leaf_value,
             right_leaf_value,
             left_linear: None,  // populated from LinearLeafCoefficients section
@@ -2186,6 +2358,7 @@ fn decode_multiclass_trees_payload(bytes: &[u8]) -> PredictorResult<MultiClassTr
                 default_left,
                 is_categorical,
                 categorical_bitset: None,
+                gain,
                 left_leaf_value,
                 right_leaf_value,
                 left_linear: None,  // populated from LinearLeafCoefficients section
@@ -2270,6 +2443,7 @@ mod tests {
                 default_left: false,
                 is_categorical: false,
                 categorical_bitset: None,
+                gain: 1.0,
                 left_leaf_value: -0.25,
                 right_leaf_value: 0.25,
                 left_linear: None,
@@ -2311,6 +2485,7 @@ mod tests {
             default_left: true,
             is_categorical: true,
             categorical_bitset: Some(vec![0b0000_0101]),
+            gain: 1.0,
             left_leaf_value: -0.25,
             right_leaf_value: 0.25,
             left_linear: Some(linear_leaf.clone()),

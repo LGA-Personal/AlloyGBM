@@ -156,7 +156,21 @@ class _ValidationMixin:
     """
 
     @staticmethod
+    def _coerce_sparse_matrix(X: object) -> object:
+        if hasattr(X, "toarray") and hasattr(X, "nnz"):
+            try:
+                import numpy as np
+                from scipy import sparse as _sp
+
+                if _sp.issparse(X):
+                    return np.asarray(X.toarray(), dtype=np.float32)
+            except ImportError:
+                pass
+        return X
+
+    @staticmethod
     def _validate_numeric_features(X: object) -> object:
+        X = _ValidationMixin._coerce_sparse_matrix(X)
         preserves_input = isinstance(X, Sequence) or any(
             hasattr(X, adapter) for adapter in ("to_numpy", "to_list", "tolist")
         )
