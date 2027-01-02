@@ -383,6 +383,7 @@ pub(crate) fn factor_split_penalty(
 }
 
 pub(crate) fn validate_factor_split_context(context: &FactorSplitContext<'_>) -> EngineResult<()> {
+    // Constant-time checks always run, in release builds too.
     if !context.factor_penalty.is_finite() || context.factor_penalty < 0.0 {
         return Err(EngineError::ContractViolation(
             "factor split penalty must be finite and >= 0".to_string(),
@@ -409,6 +410,31 @@ pub(crate) fn validate_factor_split_context(context: &FactorSplitContext<'_>) ->
             expected_len
         )));
     }
+    if context.exposures.row_count != context.binned_matrix.row_count {
+        return Err(EngineError::ContractViolation(format!(
+            "factor_exposures row_count {} does not match binned matrix row_count {}",
+            context.exposures.row_count, context.binned_matrix.row_count
+        )));
+    }
+    // The per-row scans (finite exposures, row bounds) are skipped only when
+    // the trainer already ran them once at fit start.
+    if context.validated {
+        debug_assert!(
+            context.benchmark.is_some()
+                || context
+                    .exposures
+                    .values
+                    .iter()
+                    .all(|value| value.is_finite())
+        );
+        debug_assert!(
+            context
+                .row_indices
+                .iter()
+                .all(|&row_index| (row_index as usize) < context.exposures.row_count)
+        );
+        return Ok(());
+    }
     if context.benchmark.is_none()
         && context
             .exposures
@@ -419,12 +445,6 @@ pub(crate) fn validate_factor_split_context(context: &FactorSplitContext<'_>) ->
         return Err(EngineError::ContractViolation(
             "factor_exposures must contain only finite values".to_string(),
         ));
-    }
-    if context.exposures.row_count != context.binned_matrix.row_count {
-        return Err(EngineError::ContractViolation(format!(
-            "factor_exposures row_count {} does not match binned matrix row_count {}",
-            context.exposures.row_count, context.binned_matrix.row_count
-        )));
     }
     for &row_index in context.row_indices {
         let row_index = row_index as usize;
@@ -464,6 +484,7 @@ mod tests {
             row_indices: &rows,
             factor_penalty: 0.75,
             benchmark: None,
+            validated: false,
         };
         let scan_limit = 4;
         let mut prefix_scratch = FactorSplitScratch::new(exposures.factor_count);
@@ -515,6 +536,7 @@ mod tests {
             row_indices: &rows,
             factor_penalty: 0.0,
             benchmark: None,
+            validated: false,
         };
         let mut scratch = FactorSplitScratch::new(exposures.factor_count);
         scratch.prepare_numeric_prefix(&context, 0, 4, binned.missing_bin() as usize);
@@ -534,6 +556,7 @@ mod tests {
             row_indices: &rows,
             factor_penalty: 0.75,
             benchmark: None,
+            validated: false,
         };
         let sorted_categories = [2_u16, 0, 3, 1];
         let mut prefix_scratch = FactorSplitScratch::new(exposures.factor_count);
@@ -589,6 +612,7 @@ mod tests {
             row_indices: &rows,
             factor_penalty: 0.75,
             benchmark: None,
+            validated: false,
         };
 
         let first_buffers = with_factor_split_scratch(exposures.factor_count, |scratch| {

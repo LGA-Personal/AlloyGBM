@@ -4088,6 +4088,7 @@ fn default_backend_neutralization_split_penalty_context_returns_error() {
         row_indices: &rows,
         factor_penalty: 0.1,
         benchmark: None,
+        validated: false,
     };
     let histograms = HistogramBundle::new_zeroed(&[], 0);
 
@@ -5069,7 +5070,7 @@ fn sampled_builder_deltas_plus_excluded_replay(
             split_options,
             &params,
             &controls,
-            &mut builder_candidate,
+            Some(&mut builder_candidate),
             &params.feature_weights,
             &[],
             None,
@@ -5090,7 +5091,7 @@ fn sampled_builder_deltas_plus_excluded_replay(
             split_options,
             &params,
             &controls,
-            &mut builder_candidate,
+            Some(&mut builder_candidate),
             &params.feature_weights,
             &[],
             None,

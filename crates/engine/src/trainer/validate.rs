@@ -215,6 +215,7 @@ pub(crate) fn factor_split_context_for_node<'a>(
         row_indices,
         factor_penalty: config.split_penalty,
         benchmark: None,
+        validated: true,
     })
 }
 

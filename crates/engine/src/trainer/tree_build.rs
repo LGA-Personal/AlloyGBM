@@ -1035,7 +1035,7 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
     split_options: SplitSelectionOptions,
     params: &TrainParams,
     controls: &IterationControls,
-    candidate_predictions: &mut [f32],
+    mut candidate_predictions: Option<&mut [f32]>,
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'_>>,
@@ -1184,29 +1184,31 @@ pub(crate) fn build_tree_level_wise<B: BackendOps>(
                 }
             }
 
-            if let Some((ref left_leaf, ref right_leaf)) = proposal.linear_leaf_pair {
-                let feature_count = binned_matrix.feature_count;
-                for &row in &proposal.partition.left_row_indices {
-                    let row = row as usize;
-                    if row < candidate_predictions.len() {
-                        candidate_predictions[row] +=
-                            left_leaf.eval(raw_feature_values, row * feature_count);
+            if let Some(candidate_predictions) = candidate_predictions.as_deref_mut() {
+                if let Some((ref left_leaf, ref right_leaf)) = proposal.linear_leaf_pair {
+                    let feature_count = binned_matrix.feature_count;
+                    for &row in &proposal.partition.left_row_indices {
+                        let row = row as usize;
+                        if row < candidate_predictions.len() {
+                            candidate_predictions[row] +=
+                                left_leaf.eval(raw_feature_values, row * feature_count);
+                        }
                     }
-                }
-                for &row in &proposal.partition.right_row_indices {
-                    let row = row as usize;
-                    if row < candidate_predictions.len() {
-                        candidate_predictions[row] +=
-                            right_leaf.eval(raw_feature_values, row * feature_count);
+                    for &row in &proposal.partition.right_row_indices {
+                        let row = row as usize;
+                        if row < candidate_predictions.len() {
+                            candidate_predictions[row] +=
+                                right_leaf.eval(raw_feature_values, row * feature_count);
+                        }
                     }
+                } else {
+                    apply_partition_leaf_updates(
+                        candidate_predictions,
+                        &proposal.partition,
+                        proposal.left_leaf_value,
+                        proposal.right_leaf_value,
+                    )?;
                 }
-            } else {
-                apply_partition_leaf_updates(
-                    candidate_predictions,
-                    &proposal.partition,
-                    proposal.left_leaf_value,
-                    proposal.right_leaf_value,
-                )?;
             }
 
             if let Some(children) = proposal.children.take() {
@@ -1331,7 +1333,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
     split_options: SplitSelectionOptions,
     params: &TrainParams,
     controls: &IterationControls,
-    candidate_predictions: &mut [f32],
+    mut candidate_predictions: Option<&mut [f32]>,
     feature_weights: &[f32],
     categorical_features: &[CategoricalFeatureInfo],
     morph: Option<MorphTreeContext<'_>>,
@@ -1696,27 +1698,29 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
             };
 
         // Commit the split: update predictions and record stump.
-        if let Some((ref ll, ref rl)) = linear_leaf_pair {
-            let fc = binned_matrix.feature_count;
-            for &row in &partition.left_row_indices {
-                let r = row as usize;
-                if r < candidate_predictions.len() {
-                    candidate_predictions[r] += ll.eval(raw_feature_values, r * fc);
+        if let Some(candidate_predictions) = candidate_predictions.as_deref_mut() {
+            if let Some((ref ll, ref rl)) = linear_leaf_pair {
+                let fc = binned_matrix.feature_count;
+                for &row in &partition.left_row_indices {
+                    let r = row as usize;
+                    if r < candidate_predictions.len() {
+                        candidate_predictions[r] += ll.eval(raw_feature_values, r * fc);
+                    }
                 }
-            }
-            for &row in &partition.right_row_indices {
-                let r = row as usize;
-                if r < candidate_predictions.len() {
-                    candidate_predictions[r] += rl.eval(raw_feature_values, r * fc);
+                for &row in &partition.right_row_indices {
+                    let r = row as usize;
+                    if r < candidate_predictions.len() {
+                        candidate_predictions[r] += rl.eval(raw_feature_values, r * fc);
+                    }
                 }
+            } else {
+                apply_partition_leaf_updates(
+                    candidate_predictions,
+                    &partition,
+                    left_leaf_value,
+                    right_leaf_value,
+                )?;
             }
-        } else {
-            apply_partition_leaf_updates(
-                candidate_predictions,
-                &partition,
-                left_leaf_value,
-                right_leaf_value,
-            )?;
         }
 
         let mut committed_split = split;

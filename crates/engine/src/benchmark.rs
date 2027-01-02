@@ -254,6 +254,7 @@ impl<'a> BenchmarkSplitRound<'a> {
                 low: &self.low,
                 high: &self.high,
             }),
+            validated: true,
         })
     }
 }
@@ -391,6 +392,7 @@ impl BenchmarkState {
         &self,
         round: usize,
         ensemble: &[f32],
+        ensemble_exposure: &[f64],
         gradients: &mut [GradientPair],
         learning_rate: f32,
     ) -> EngineResult<usize> {
@@ -412,13 +414,11 @@ impl BenchmarkState {
         // (when on) then makes the budget exact.
         let lr = f64::from(learning_rate);
         let response = regularized_response(gradients);
-        let step: Vec<f32> = response
-            .iter()
-            .map(|&u| (lr * f64::from(u)) as f32)
-            .collect();
-        let interval = self.budget_interval(round, ensemble, &step);
+        let interval = self.budget_interval(round, ensemble, ensemble_exposure, |i| {
+            (lr * f64::from(response[i])) as f32
+        });
         let exposure_u = self.exposure(&response);
-        let exposure_f = self.exposure(ensemble);
+        let exposure_f = ensemble_exposure;
         let mut active = Vec::new();
         let mut remove_share = Vec::new();
         for k in 0..m {
@@ -482,9 +482,10 @@ impl BenchmarkState {
             let solved = solve_psd_dropping(gram_e, &mut r_e, cols);
             gamma[e * cols..(e + 1) * cols].copy_from_slice(&solved);
         }
-        for (i, g) in gradients.iter_mut().enumerate() {
+        const BENCHMARK_PARALLEL_MIN_ROWS: usize = 4_096;
+        let apply_row = |(i, g): (usize, &mut GradientPair)| {
             if g.hess <= 0.0 {
-                continue;
+                return;
             }
             let e = self.era_of_row[i] as usize;
             let mut benchmark_part = 0.0_f64;
@@ -495,8 +496,21 @@ impl BenchmarkState {
             // Removing `benchmark_part` from the pseudo-response adds
             // `h * benchmark_part` to the gradient.
             g.grad = (f64::from(g.grad) + f64::from(g.hess) * benchmark_part) as f32;
+        };
+        if row_count >= BENCHMARK_PARALLEL_MIN_ROWS && rayon::current_num_threads() > 1 {
+            gradients.par_iter_mut().enumerate().for_each(apply_row);
+        } else {
+            gradients.iter_mut().enumerate().for_each(apply_row);
         }
         Ok(s)
+    }
+
+    fn is_zero_budget(&self, round: usize) -> bool {
+        matches!(
+            &self.budget,
+            BenchmarkBudget::Schedule(schedule)
+                if schedule[round.min(schedule.len() - 1)] == 0.0
+        )
     }
 
     /// Split-penalty inputs for round `round`, or `None` when the penalty
@@ -506,19 +520,25 @@ impl BenchmarkState {
         &self,
         round: usize,
         ensemble: &[f32],
+        ensemble_exposure: &[f64],
         learning_rate: f32,
         gradients: &[GradientPair],
         root_rows: &[u32],
     ) -> Option<BenchmarkSplitRound<'_>> {
         let exposures = self.split_exposures.as_ref()?;
         let lr = f64::from(learning_rate.max(f32::MIN_POSITIVE));
-        // The tree is not grown yet, so its scale is estimated from the
-        // regularized Newton step (on round 0 the ensemble alone has none).
-        let step: Vec<f32> = regularized_response(gradients)
-            .iter()
-            .map(|&u| (lr * f64::from(u)) as f32)
-            .collect();
-        let interval = self.budget_interval(round, ensemble, &step);
+        let interval = if self.is_zero_budget(round) {
+            // Strict-orthogonal budget is always [-cur, -cur], independent of
+            // the tree's scale; skip computing the pseudo-response.
+            self.budget_interval(round, ensemble, ensemble_exposure, |_| 0.0)
+        } else {
+            // The tree is not grown yet, so its scale is estimated from the
+            // regularized Newton step (on round 0 the ensemble alone has none).
+            let response = regularized_response(gradients);
+            self.budget_interval(round, ensemble, ensemble_exposure, |i| {
+                (lr * f64::from(response[i])) as f32
+            })
+        };
         let hess_total: f64 = root_rows
             .iter()
             .map(|&row| f64::from(gradients[row as usize].hess))
@@ -552,7 +572,14 @@ impl BenchmarkState {
 
     /// Era-mean weighted standard deviation of `scores` (two-pass, so a
     /// large common offset does not cancel away the variance).
+    #[cfg(test)]
     pub(crate) fn era_mean_sd(&self, scores: &[f32]) -> f64 {
+        self.era_mean_sd_of(scores.len(), |i| scores[i])
+    }
+
+    /// [`Self::era_mean_sd`] of `score(i)` for rows `0..row_count`, without
+    /// materializing the scores.
+    fn era_mean_sd_of(&self, row_count: usize, score: impl Fn(usize) -> f32) -> f64 {
         let e_count = self.era_count;
         let weight = |i: usize| {
             self.row_weights
@@ -561,11 +588,11 @@ impl BenchmarkState {
         };
         let mut w_sum = vec![0.0_f64; e_count];
         let mut s_sum = vec![0.0_f64; e_count];
-        for (i, &s) in scores.iter().enumerate() {
+        for i in 0..row_count {
             let e = self.era_of_row[i] as usize;
             let w = weight(i);
             w_sum[e] += w;
-            s_sum[e] += w * f64::from(s);
+            s_sum[e] += w * f64::from(score(i));
         }
         let mean: Vec<f64> = (0..e_count)
             .map(|e| {
@@ -577,9 +604,9 @@ impl BenchmarkState {
             })
             .collect();
         let mut sq_sum = vec![0.0_f64; e_count];
-        for (i, &s) in scores.iter().enumerate() {
+        for i in 0..row_count {
             let e = self.era_of_row[i] as usize;
-            let d = f64::from(s) - mean[e];
+            let d = f64::from(score(i)) - mean[e];
             sq_sum[e] += weight(i) * d * d;
         }
         let total: f64 = (0..e_count)
@@ -591,24 +618,21 @@ impl BenchmarkState {
 
     /// The exposure interval allowed for the tree grown in round `round`
     /// (counted from 0 within this fit). `ensemble` is the score before the
-    /// tree; `tree_scores` is the unconstrained tree's output per row.
+    /// tree and `ensemble_exposure` its [`Self::exposure`]; `tree_score(i)`
+    /// is the unconstrained tree's output for row `i`.
     pub(crate) fn budget_interval(
         &self,
         round: usize,
         ensemble: &[f32],
-        tree_scores: &[f32],
+        ensemble_exposure: &[f64],
+        tree_score: impl Fn(usize) -> f32,
     ) -> Vec<(f64, f64)> {
+        let combined_sd = || self.era_mean_sd_of(ensemble.len(), |i| ensemble[i] + tree_score(i));
         match &self.budget {
             BenchmarkBudget::Schedule(schedule) => {
                 let cap = f64::from(schedule[round.min(schedule.len() - 1)]);
-                let combined: Vec<f32> = ensemble
-                    .iter()
-                    .zip(tree_scores)
-                    .map(|(a, b)| a + b)
-                    .collect();
-                let band = cap * self.era_mean_sd(&combined);
-                let current = self.exposure(ensemble);
-                current
+                let band = if cap == 0.0 { 0.0 } else { cap * combined_sd() };
+                ensemble_exposure
                     .iter()
                     // Outside the band (the cap shrank) both ends share a
                     // sign, so the tree must pull the ensemble back in.
@@ -616,14 +640,8 @@ impl BenchmarkState {
                     .collect()
             }
             BenchmarkBudget::Adaptive { target_corr } => {
-                let combined: Vec<f32> = ensemble
-                    .iter()
-                    .zip(tree_scores)
-                    .map(|(a, b)| a + b)
-                    .collect();
-                let scale = self.era_mean_sd(&combined);
-                let current = self.exposure(ensemble);
-                current
+                let scale = combined_sd();
+                ensemble_exposure
                     .iter()
                     .map(|cur| {
                         let needed = f64::from(*target_corr) * scale - cur;
@@ -637,8 +655,12 @@ impl BenchmarkState {
     /// Move this round's leaf values the least Newton-metric distance that
     /// puts the tree's benchmark exposure inside the round's budget.
     ///
-    /// `ensemble` is the prediction vector before this tree. Leaf values are
-    /// changed in place; split structure is untouched.
+    /// `ensemble` is the prediction vector before this tree and
+    /// `ensemble_exposure` its [`Self::exposure`]. Leaf values are changed in
+    /// place; split structure is untouched. When it returns `Some`,
+    /// `candidate` holds `ensemble` plus the projected tree for every row,
+    /// bit-for-bit what replaying the round's stumps onto `ensemble` gives,
+    /// so the caller needs no separate replay.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn project_round(
         &self,
@@ -646,6 +668,8 @@ impl BenchmarkState {
         binned_matrix: &BinnedMatrix,
         gradients: &[GradientPair],
         ensemble: &[f32],
+        ensemble_exposure: &[f64],
+        candidate: &mut [f32],
         round: usize,
         l2_lambda: f32,
         max_abs_leaf_value: f32,
@@ -654,7 +678,10 @@ impl BenchmarkState {
             return Ok(None);
         }
         let row_count = binned_matrix.row_count;
-        if gradients.len() != row_count || ensemble.len() != row_count {
+        if gradients.len() != row_count
+            || ensemble.len() != row_count
+            || candidate.len() != row_count
+        {
             return Err(EngineError::ContractViolation(
                 "benchmark projection inputs do not match the training row count".to_string(),
             ));
@@ -672,18 +699,19 @@ impl BenchmarkState {
         }
 
         let tree = TreeLayout::new(stumps)?;
-        let leaf_of_row = tree.leaf_of_rows(binned_matrix, stumps)?;
+        // One walk gives each row's leaf and, in `candidate`, the ensemble
+        // plus every split delta on its path (the terminal delta is added
+        // once the leaves are projected).
+        let leaf_of_row = tree.route_rows(binned_matrix, stumps, ensemble, candidate)?;
         let leaf_count = tree.terminals.len();
         let m = self.column_count;
 
         let v0: Vec<f64> = tree.terminal_values.iter().map(|&v| f64::from(v)).collect();
         let mut diag = vec![f64::from(l2_lambda.max(0.0)); leaf_count];
         let mut c = vec![0.0_f64; m * leaf_count]; // column-major by k: c[k * L + l]
-        let mut tree_scores = vec![0.0_f32; row_count];
         for i in 0..row_count {
             let l = leaf_of_row[i] as usize;
             diag[l] += f64::from(gradients[i].hess);
-            tree_scores[i] = tree.terminal_values[l];
             for k in 0..m {
                 c[k * leaf_count + l] += self.coefficients[i * m + k];
             }
@@ -699,7 +727,9 @@ impl BenchmarkState {
                 .collect()
         };
         let e0 = exposure_of(&v0);
-        let interval = self.budget_interval(round, ensemble, &tree_scores);
+        let interval = self.budget_interval(round, ensemble, ensemble_exposure, |i| {
+            tree.terminal_values[leaf_of_row[i] as usize]
+        });
 
         let max_abs = f64::from(max_abs_leaf_value);
         let mut v = box_constrained_projection(&v0, &diag, &c, leaf_count, &interval)?;
@@ -727,7 +757,11 @@ impl BenchmarkState {
         }
         let e1 = exposure_of(&v);
         let new_terminals: Vec<f32> = v.iter().map(|&x| x as f32).collect();
-        tree.write_terminal_values(stumps, &new_terminals)?;
+        let terminal_deltas = tree.write_terminal_values(stumps, &new_terminals);
+        candidate
+            .par_iter_mut()
+            .zip(leaf_of_row.par_iter())
+            .for_each(|(value, &leaf)| *value += terminal_deltas[leaf as usize]);
 
         Ok(Some(BenchmarkRoundDiagnostics {
             exposure_before: e0.iter().map(|&x| x as f32).collect(),
@@ -822,16 +856,19 @@ fn regularized_response(gradients: &[GradientPair]) -> Vec<f32> {
             (s + f64::from(g.hess), n + 1)
         });
     let mean_hess = if count > 0 { sum / count as f64 } else { 0.0 };
-    gradients
-        .iter()
-        .map(|g| {
-            if g.hess > 0.0 {
-                (-f64::from(g.grad) / (f64::from(g.hess) + 0.1 * mean_hess)) as f32
-            } else {
-                0.0
-            }
-        })
-        .collect()
+    let compute = |g: &GradientPair| {
+        if g.hess > 0.0 {
+            (-f64::from(g.grad) / (f64::from(g.hess) + 0.1 * mean_hess)) as f32
+        } else {
+            0.0
+        }
+    };
+    const BENCHMARK_PARALLEL_MIN_ROWS: usize = 4_096;
+    if gradients.len() >= BENCHMARK_PARALLEL_MIN_ROWS && rayon::current_num_threads() > 1 {
+        gradients.par_iter().map(compute).collect()
+    } else {
+        gradients.iter().map(compute).collect()
+    }
 }
 
 /// `argmin_v 1/2 (v - v0)' D (v - v0)` subject to `C_S v = t_S` for the
@@ -931,84 +968,133 @@ fn solve_psd_dropping(a: &mut [f64], b: &mut [f64], n: usize) -> Vec<f64> {
     x
 }
 
-/// A tree's node layout: which local ids are splits and which are leaves,
-/// with the absolute output at every node.
+const TERMINAL_TAG: u32 = 1 << 31;
+
+#[derive(Clone, Copy)]
+struct LayoutNode {
+    stump_index: u32,
+    /// High bit clear: index into `TreeLayout::nodes`.
+    /// High bit set: index into `TreeLayout::terminals` (`val & !TERMINAL_TAG`).
+    left: u32,
+    right: u32,
+    left_delta: f32,
+    right_delta: f32,
+}
+
+/// A tree's compact node layout: DFS-ordered split nodes with tagged child
+/// references, avoiding heap-indexed `2 * max_local + 2` allocations.
 struct TreeLayout {
-    /// `stump_at[local_id]` is the stump index, `usize::MAX` when not a split.
-    stump_at: Vec<usize>,
-    /// Absolute output of every split node, indexed like `stump_at`.
+    nodes: Vec<LayoutNode>,
+    /// Absolute output of every split node, indexed like `nodes`.
     split_absolute: Vec<f32>,
-    /// Terminal local ids, in a fixed order.
+    /// Terminal local ids, in DFS order.
     terminals: Vec<u32>,
     terminal_values: Vec<f32>,
-    terminal_index: HashMap<u32, usize>,
+    /// For each terminal: its parent compact node index, the stump it hangs
+    /// from, and whether it is that stump's left child.
+    terminal_parent: Vec<(usize, usize, bool)>,
 }
 
 impl TreeLayout {
     fn new(stumps: &[TrainedStump]) -> EngineResult<Self> {
-        let mut max_local = 0_u32;
-        for stump in stumps {
-            let (_, local) = decode_tree_node_id(stump.split.node_id);
-            max_local = max_local.max(local);
+        if stumps.len().saturating_add(1) >= TERMINAL_TAG as usize {
+            return Err(EngineError::ContractViolation(
+                "tree exceeds compact layout node limit".to_string(),
+            ));
         }
-        let mut stump_at = vec![usize::MAX; max_local as usize + 1];
+        let mut local_to_stump: HashMap<u32, usize> = HashMap::with_capacity(stumps.len());
         for (index, stump) in stumps.iter().enumerate() {
             let (_, local) = decode_tree_node_id(stump.split.node_id);
-            stump_at[local as usize] = index;
+            local_to_stump.insert(local, index);
         }
-        if stump_at[0] == usize::MAX {
+        if !local_to_stump.contains_key(&0) {
             return Err(EngineError::ContractViolation(
                 "tree is missing its root split".to_string(),
             ));
         }
-        let mut split_absolute = vec![0.0_f32; stump_at.len()];
+        let mut nodes: Vec<LayoutNode> = Vec::with_capacity(stumps.len());
+        let mut split_absolute = Vec::with_capacity(stumps.len());
         let mut terminals = Vec::new();
         let mut terminal_values = Vec::new();
-        let mut stack = vec![(0_u32, 0.0_f32)];
-        while let Some((local, absolute)) = stack.pop() {
-            let stump = &stumps[stump_at[local as usize]];
-            split_absolute[local as usize] = absolute;
-            for (child, delta) in [
-                (
-                    left_child_node_id(local)?,
-                    stump.left_leaf_value.as_scalar(),
-                ),
-                (
-                    right_child_node_id(local)?,
-                    stump.right_leaf_value.as_scalar(),
-                ),
+        let mut terminal_parent = Vec::new();
+        struct StackFrame {
+            local: u32,
+            absolute: f32,
+            parent: Option<(usize, bool)>,
+        }
+        let mut stack = vec![StackFrame {
+            local: 0,
+            absolute: 0.0,
+            parent: None,
+        }];
+        while let Some(StackFrame {
+            local,
+            absolute,
+            parent,
+        }) = stack.pop()
+        {
+            let node_index = nodes.len();
+            if let Some((parent_idx, is_left)) = parent {
+                if is_left {
+                    nodes[parent_idx].left = node_index as u32;
+                } else {
+                    nodes[parent_idx].right = node_index as u32;
+                }
+            }
+            let stump_index = local_to_stump[&local];
+            let stump = &stumps[stump_index];
+            split_absolute.push(absolute);
+            let left_delta = stump.left_leaf_value.as_scalar();
+            let right_delta = stump.right_leaf_value.as_scalar();
+            nodes.push(LayoutNode {
+                stump_index: stump_index as u32,
+                left: u32::MAX,
+                right: u32::MAX,
+                left_delta,
+                right_delta,
+            });
+            for (child, delta, is_left) in [
+                (left_child_node_id(local)?, left_delta, true),
+                (right_child_node_id(local)?, right_delta, false),
             ] {
                 let child_abs = absolute + delta;
-                if (child as usize) < stump_at.len() && stump_at[child as usize] != usize::MAX {
-                    stack.push((child, child_abs));
+                if local_to_stump.contains_key(&child) {
+                    stack.push(StackFrame {
+                        local: child,
+                        absolute: child_abs,
+                        parent: Some((node_index, is_left)),
+                    });
                 } else {
+                    let tagged = TERMINAL_TAG | terminals.len() as u32;
+                    if is_left {
+                        nodes[node_index].left = tagged;
+                    } else {
+                        nodes[node_index].right = tagged;
+                    }
                     terminals.push(child);
                     terminal_values.push(child_abs);
+                    terminal_parent.push((node_index, stump_index, is_left));
                 }
             }
         }
-        let terminal_index = terminals
-            .iter()
-            .enumerate()
-            .map(|(index, &local)| (local, index))
-            .collect();
         Ok(Self {
-            stump_at,
+            nodes,
             split_absolute,
             terminals,
             terminal_values,
-            terminal_index,
+            terminal_parent,
         })
     }
 
-    fn is_split(&self, local: u32) -> bool {
-        (local as usize) < self.stump_at.len() && self.stump_at[local as usize] != usize::MAX
-    }
-
-    fn leaf_of_rows(
+    /// Each row's terminal (index into `terminals`), and in `partial` the
+    /// row's `ensemble` value plus the split deltas on its path, added in
+    /// root-to-leaf order exactly as the round replay adds them.
+    fn route_rows(
         &self,
         binned_matrix: &BinnedMatrix,
         stumps: &[TrainedStump],
+        ensemble: &[f32],
+        partial: &mut [f32],
     ) -> EngineResult<Vec<u32>> {
         let feature_count = binned_matrix.feature_count;
         let missing = binned_matrix.missing_bin();
@@ -1020,57 +1106,56 @@ impl TreeLayout {
                 )));
             }
         }
-        let leaves: Vec<u32> = (0..binned_matrix.row_count)
-            .into_par_iter()
-            .map(|row| {
-                let mut local = 0_u32;
+        let leaves: Vec<u32> = partial
+            .par_iter_mut()
+            .zip(ensemble.par_iter())
+            .enumerate()
+            .map(|(row, (partial, &start))| {
+                let mut value = start;
+                let mut node_index = 0_usize;
                 loop {
-                    let stump = &stumps[self.stump_at[local as usize]];
-                    let bin = binned_matrix
-                        .row_bin(row * feature_count + stump.split.feature_index as usize);
-                    let child = if binned_split_went_left(stump, bin, missing) {
-                        2 * local + 1
+                    let node = &self.nodes[node_index];
+                    let stump = &stumps[node.stump_index as usize];
+                    let bin = binned_matrix.bin_at(row, stump.split.feature_index as usize);
+                    let (next, delta) = if binned_split_went_left(stump, bin, missing) {
+                        (node.left, node.left_delta)
                     } else {
-                        2 * local + 2
+                        (node.right, node.right_delta)
                     };
-                    if !self.is_split(child) {
-                        return self
-                            .terminal_index
-                            .get(&child)
-                            .map_or(u32::MAX, |&i| i as u32);
+                    if (next & TERMINAL_TAG) != 0 {
+                        *partial = value;
+                        return next & !TERMINAL_TAG;
                     }
-                    local = child;
+                    value += delta;
+                    node_index = next as usize;
                 }
             })
             .collect();
-        if leaves.contains(&u32::MAX) {
-            return Err(EngineError::ContractViolation(
-                "row routed to an unknown leaf".to_string(),
-            ));
-        }
         Ok(leaves)
     }
 
     /// Set every terminal's absolute output; split-node outputs stay as they
-    /// were, so only the deltas into terminals change.
+    /// were, so only the deltas into terminals change. Returns the new
+    /// delta into each terminal, as written to its stump.
     fn write_terminal_values(
         &self,
         stumps: &mut [TrainedStump],
         new_terminal_values: &[f32],
-    ) -> EngineResult<()> {
-        for stump in stumps.iter_mut() {
-            let (_, local) = decode_tree_node_id(stump.split.node_id);
-            let parent_abs = self.split_absolute[local as usize];
-            let left = left_child_node_id(local)?;
-            let right = right_child_node_id(local)?;
-            if let Some(&i) = self.terminal_index.get(&left) {
-                stump.left_leaf_value = LeafValue::Scalar(new_terminal_values[i] - parent_abs);
-            }
-            if let Some(&i) = self.terminal_index.get(&right) {
-                stump.right_leaf_value = LeafValue::Scalar(new_terminal_values[i] - parent_abs);
-            }
-        }
-        Ok(())
+    ) -> Vec<f32> {
+        self.terminal_parent
+            .iter()
+            .zip(new_terminal_values)
+            .map(|(&(node_index, stump_index, is_left), &value)| {
+                let stump = &mut stumps[stump_index];
+                let delta = value - self.split_absolute[node_index];
+                if is_left {
+                    stump.left_leaf_value = LeafValue::Scalar(delta);
+                } else {
+                    stump.right_leaf_value = LeafValue::Scalar(delta);
+                }
+                delta
+            })
+            .collect()
     }
 }
 
