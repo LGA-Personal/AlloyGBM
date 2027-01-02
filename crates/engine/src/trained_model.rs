@@ -55,6 +55,8 @@ pub struct TrainedModel {
     /// `effective_neutralization_config` returned a non-inert config. Mirrors
     /// `dro_metadata` — metadata only, prediction never reads it.
     pub neutralization_metadata: Option<NeutralizationMetadataPayload>,
+    /// Whether prediction margins need an external per-row offset.
+    pub requires_init_score: bool,
 }
 
 impl TrainedModel {
@@ -186,6 +188,7 @@ impl TrainedModel {
         let trees_payload = encode_trained_model_payload(self)?;
         let predictor_layout_payload = encode_predictor_layout_payload(self)?;
         let metadata = ModelMetadata {
+            requires_init_score: self.requires_init_score,
             format_version: MODEL_FORMAT_V1,
             feature_names: (0..self.feature_count)
                 .map(|index| format!("f{index}"))
@@ -426,6 +429,7 @@ impl TrainedModel {
             resolve_predictor_layout(&parsed.sections, metadata_feature_count, compatibility_mode)?;
 
         let mut model = decode_trained_model_payload(&trees_section.payload)?;
+        model.requires_init_score = parsed.contract.metadata.requires_init_score;
 
         if predictor_layout.feature_count != metadata_feature_count {
             return Err(EngineError::ContractViolation(format!(

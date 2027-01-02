@@ -266,3 +266,24 @@ def test_categorical_regularization_and_onehot():
     assert restored.min_data_per_group == 10
     assert restored.max_cat_to_onehot == 8
     assert np.allclose(restored.predict(df), p_reg)
+
+
+def test_init_score_requires_matching_validation_offsets_and_input_shape():
+    X = np.arange(60, dtype=np.float32).reshape(30, 2)
+    y = X[:, 0]
+    with pytest.raises(ValueError, match="both be supplied"):
+        GBMRegressor(n_estimators=1).fit(X, y, init_score=y, eval_set=(X, y))
+    labels = np.arange(len(X)) % 3
+    with pytest.raises(ValueError, match="must have shape"):
+        GBMClassifier(n_estimators=1).fit(X, labels, init_score=np.zeros((3, len(X))))
+
+
+def test_warm_start_rejects_previous_offset_model_after_round_trip():
+    import pickle
+
+    X = np.arange(60, dtype=np.float32).reshape(30, 2)
+    y = X[:, 0]
+    prior = GBMRegressor(n_estimators=2).fit(X, y, init_score=y / 2)
+    restored = pickle.loads(pickle.dumps(prior))
+    with pytest.raises(ValueError, match="offset-trained model"):
+        GBMRegressor(n_estimators=2).fit(X, y, init_model=restored)

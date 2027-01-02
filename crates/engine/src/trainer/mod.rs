@@ -715,6 +715,33 @@ impl Trainer {
         Ok(Some((buckets, num_buckets, cfg)))
     }
 
+    fn validate_initial_score_contract(
+        &self,
+        has_validation: bool,
+        warm_start_requires_offset: Option<bool>,
+    ) -> EngineResult<()> {
+        if warm_start_requires_offset
+            .is_some_and(|requires_offset| requires_offset || self.init_score.is_some())
+        {
+            return Err(EngineError::InvalidConfig(
+                "warm start is not supported with init_score or an offset-trained model"
+                    .to_string(),
+            ));
+        }
+        if !has_validation && self.eval_init_score.is_some() {
+            return Err(EngineError::InvalidConfig(
+                "eval_init_score requires a validation dataset".to_string(),
+            ));
+        }
+        if has_validation && self.init_score.is_some() != self.eval_init_score.is_some() {
+            return Err(EngineError::InvalidConfig(
+                "init_score and eval_init_score must both be supplied when using validation"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn params(&self) -> &TrainParams {
         &self.params
     }
@@ -1406,6 +1433,10 @@ impl Trainer {
         }
         validate_training_dataset(dataset)?;
         validate_neutralization_fit_contract_for_support(&self.params, dataset, false)?;
+        self.validate_initial_score_contract(
+            validation.is_some(),
+            warm_start.as_ref().map(|state| state.requires_init_score),
+        )?;
         validate_warm_start_neutralization_contract(&self.params, warm_start.is_some(), dataset)?;
         let era_state = self.resolve_era_buckets(dataset)?;
         let era_tree_ctx =
@@ -2733,6 +2764,7 @@ impl Trainer {
             .map(|config| DroMetadataPayload { config });
         Ok(MultiClassIterationRunSummary {
             model: MultiClassTrainedModel {
+                requires_init_score: self.init_score.is_some(),
                 num_classes: k,
                 baseline_predictions: baselines,
                 feature_count,
@@ -2929,6 +2961,13 @@ impl Trainer {
             .map(|limit| (std::time::Instant::now(), limit));
         let mut controls = execution.controls;
         let validation = execution.validation;
+        self.validate_initial_score_contract(
+            validation.is_some(),
+            execution
+                .warm_start
+                .as_ref()
+                .map(|state| state.requires_init_score),
+        )?;
         validate_iteration_controls(controls)?;
         if controls.early_stopping_rounds.is_some() && validation.is_none() {
             return Err(EngineError::InvalidConfig(
@@ -4270,6 +4309,7 @@ impl Trainer {
         }
 
         if experiment_leaf_refinement_enabled()
+            && self.init_score.is_none()
             && objective.supports_leaf_refinement()
             && gradient_neutralization_config(&self.params).is_none()
             && !has_active_exposure_penalty(&self.params)
@@ -4373,6 +4413,7 @@ impl Trainer {
         }
 
         let model = TrainedModel {
+            requires_init_score: self.init_score.is_some(),
             baseline_prediction,
             feature_count: active_dataset.matrix.feature_count,
             stumps,

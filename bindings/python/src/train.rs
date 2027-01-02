@@ -574,6 +574,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                 None
             };
             Some(WarmStartState {
+                requires_init_score: init_model.requires_init_score,
                 baseline_prediction: init_model.baseline_prediction,
                 stumps: init_model.stumps,
                 initial_rounds_completed: initial_rounds,
@@ -847,6 +848,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
                 // phantom logical rounds and retain the neutral 1.0 weight.
                 let initial_dart_tree_weights = multiclass_warm_start_dart_weights(&init_mc_model)?;
                 Some(MultiClassWarmStartState {
+                    requires_init_score: init_mc_model.requires_init_score,
                     baseline_predictions: init_mc_model.baseline_predictions,
                     class_stumps: init_mc_model.class_stumps,
                     initial_rounds_completed: initial_rounds,
@@ -2012,6 +2014,7 @@ mod tests {
     #[test]
     fn multiclass_warm_start_weights_follow_encoded_tree_ids_with_phantom_gaps() {
         let model = MultiClassTrainedModel {
+            requires_init_score: false,
             num_classes: 2,
             baseline_predictions: vec![0.0, 0.0],
             feature_count: 1,

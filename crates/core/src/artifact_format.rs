@@ -46,6 +46,8 @@ pub struct ModelMetadata {
     /// Number of classes for multi-class classification models.
     /// `None` for single-output models (regression, binary classification, ranking).
     pub num_classes: Option<u32>,
+    /// Whether prediction margins need an external per-row offset.
+    pub requires_init_score: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1762,6 +1764,8 @@ struct ModelMetadataJson {
     objective: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     num_classes: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    requires_init_score: bool,
 }
 
 fn default_metadata_objective() -> String {
@@ -1775,6 +1779,7 @@ pub fn serialize_metadata_json(metadata: &ModelMetadata) -> String {
         trained_device: metadata.trained_device.as_metadata_label().to_string(),
         objective: metadata.objective.clone(),
         num_classes: metadata.num_classes,
+        requires_init_score: metadata.requires_init_score,
     };
     serde_json::to_string(&json).expect("serializing model metadata should not fail")
 }
@@ -1784,6 +1789,7 @@ pub fn deserialize_metadata_json(input: &str) -> CoreResult<ModelMetadata> {
         .map_err(|err| CoreError::Serialization(format!("invalid metadata json: {err}")))?;
 
     let metadata = ModelMetadata {
+        requires_init_score: json.requires_init_score,
         format_version: json.format_version,
         feature_names: json.feature_names,
         trained_device: Device::parse_metadata_label(&json.trained_device)?,

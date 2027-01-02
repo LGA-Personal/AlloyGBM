@@ -96,6 +96,7 @@ fn unroll_multiclass(
     let mut models = Vec::new();
     for (k, stumps) in class_stumps.into_iter().enumerate() {
         models.push(TrainedModel {
+            requires_init_score: false,
             baseline_prediction: mc_model.baseline_predictions[k],
             feature_count: mc_model.feature_count,
             stumps,

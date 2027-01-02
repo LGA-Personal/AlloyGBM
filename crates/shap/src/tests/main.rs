@@ -16,6 +16,7 @@ use alloygbm_predictor::Predictor;
 
 fn sample_metadata(feature_names: &[&str]) -> ModelMetadata {
     ModelMetadata {
+        requires_init_score: false,
         format_version: 1,
         feature_names: feature_names
             .iter()
@@ -83,6 +84,7 @@ fn split_with_counts(
 
 fn fixture_model() -> TrainedModel {
     TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.5,
         feature_count: 2,
         stumps: vec![
@@ -121,6 +123,7 @@ fn fixture_model() -> TrainedModel {
 
 fn fixture_model_with_unused_feature() -> TrainedModel {
     TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.5,
         feature_count: 3,
         stumps: fixture_model().stumps,
@@ -722,6 +725,7 @@ fn tree_shap_additivity_holds_for_all_rows() {
 fn tree_shap_single_stump_model() {
     // A single-tree, single-node (depth-1) model splitting on feature 0.
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 1.0,
         feature_count: 2,
         stumps: vec![TrainedStump {
@@ -761,6 +765,7 @@ fn tree_shap_multi_tree_model() {
     // Two trees, each with depth 1, splitting on different features.
     let stride = 1u32 << 20;
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.0,
         feature_count: 3,
         stumps: vec![
@@ -830,6 +835,7 @@ fn tree_shap_asymmetric_depth_tree_matches_brute_force_and_predict() {
     //   id 1 (left child):   feat 1, threshold 2, leaves {3.0, 4.0}, counts l=50 r=30 (sum=80)
     //   id 2 (right child):  DOES NOT EXIST — depth-1 early-stop on the right
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.5,
         feature_count: 2,
         stumps: vec![
@@ -905,6 +911,7 @@ fn tree_shap_asymmetric_depth_tree_matches_brute_force_and_predict() {
 #[test]
 fn tree_shap_spine_tree_matches_brute_force() {
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.0,
         feature_count: 4,
         stumps: vec![
@@ -1023,6 +1030,7 @@ fn brute_force_categorical_split_additivity() {
     // Single tree with one categorical split on feature 0.
     // Bitset 0b0000_0101 = categories {0, 2} go left; {1, 3} go right.
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 1.0,
         feature_count: 2,
         stumps: vec![TrainedStump {
@@ -1065,6 +1073,7 @@ fn brute_force_categorical_split_additivity() {
 fn tree_shap_categorical_split_additivity() {
     // Same model as brute_force_categorical_split_additivity.
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 1.0,
         feature_count: 2,
         stumps: vec![TrainedStump {
@@ -1107,6 +1116,7 @@ fn tree_shap_matches_brute_force_on_categorical_model() {
     // in the same model and verifies the algorithms agree.
     let stride = 1u32 << 20;
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.5,
         feature_count: 2,
         stumps: vec![
@@ -1179,6 +1189,7 @@ fn tree_shap_deep_tree_with_repeated_feature() {
     //   Left (node 1): split on f0 at 2
     //   Right (node 2): split on f1 at 3
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.5,
         feature_count: 2,
         stumps: vec![
@@ -1251,6 +1262,7 @@ fn linear_fixture_model(feature_baseline: Option<Vec<f32>>) -> TrainedModel {
     //   left  leaf:  intercept=0.4, w=0.7 on feature 1
     //   right leaf:  intercept=-0.2, w=-0.3 on feature 1
     TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.1,
         feature_count: 2,
         stumps: vec![TrainedStump {
@@ -1281,6 +1293,7 @@ fn linear_fixture_model(feature_baseline: Option<Vec<f32>>) -> TrainedModel {
 
 fn scaled_linear_fixture_model(feature_baseline: Option<Vec<f32>>) -> TrainedModel {
     TrainedModel {
+        requires_init_score: false,
         baseline_prediction: -0.2,
         feature_count: 2,
         stumps: vec![TrainedStump {
@@ -1455,6 +1468,7 @@ fn shap_linear_leaves_attribute_deviation_to_regressor_feature() {
 /// within a single tree.
 fn mixed_leaf_fixture_model() -> TrainedModel {
     TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.0,
         feature_count: 3,
         stumps: vec![
@@ -1733,6 +1747,7 @@ fn synthetic_deep_model(depth: usize, n_features: usize, _seed: u64) -> TrainedM
         },
     );
     TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.0,
         feature_count: n_features,
         stumps,
@@ -2662,6 +2677,7 @@ fn quad_treeshap_multiclass_and_joint_per_output_parity() {
     // Multiclass 3-class artifact via MultiClassTrainedModel.
     let stride = 1u32 << 20;
     let mc_model = alloygbm_engine::MultiClassTrainedModel {
+        requires_init_score: false,
         num_classes: 3,
         baseline_predictions: vec![0.1, -0.2, 0.3],
         feature_count: 2,
@@ -2721,6 +2737,7 @@ fn quad_treeshap_multiclass_and_joint_per_output_parity() {
 
     // Joint multi-output (2 outputs) artifact with MultiOutputLeafValues section.
     let joint_model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.0,
         feature_count: 2,
         stumps: vec![

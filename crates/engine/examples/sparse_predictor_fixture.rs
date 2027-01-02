@@ -70,6 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.0,
         feature_count: 1,
         stumps,

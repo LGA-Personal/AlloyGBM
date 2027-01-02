@@ -1993,13 +1993,13 @@ impl CpuBackend {
         let mut nm_total_grad_sq = 0.0_f32;
         let mut nm_total_count = 0_u32;
 
-        let min_cat_count = options.min_data_per_group.max(1) as u32;
+        let min_cat_count = options.min_data_per_group.max(1);
         let scan_limit = num_categories
             .min(feature_histogram.len())
             .min(missing_bin_idx);
         for bin_id in 0..scan_limit {
             let bin = feature_histogram.bin(bin_id).expect("bounded bin");
-            if bin.count >= min_cat_count {
+            if bin.count as usize >= min_cat_count {
                 categories.push((
                     bin_id as u16,
                     bin.grad_sum,

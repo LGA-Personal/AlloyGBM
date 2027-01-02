@@ -25,6 +25,7 @@ pub struct WarmStartState {
     /// `dropped_per_round` arrays do *not* round-trip — new rounds start
     /// fresh dropout bookkeeping going forward.
     pub initial_dart_tree_weights: Option<Vec<f32>>,
+    pub requires_init_score: bool,
 }
 
 /// State needed to continue multiclass training from a prior model.
@@ -42,4 +43,5 @@ pub struct MultiClassWarmStartState {
     /// prior fit was not multiclass DART; the engine falls back to a
     /// fresh DART state in that case.
     pub initial_dart_tree_weights: Option<Vec<f32>>,
+    pub requires_init_score: bool,
 }

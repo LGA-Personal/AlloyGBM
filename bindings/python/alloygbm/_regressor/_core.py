@@ -2321,7 +2321,19 @@ class _GBMEstimatorCore(
         periods taken from ``eras``, falling back to ``time_index``, or a
         single period if both are omitted). Controlled by ``benchmark_budget``
         and ``benchmark_split_penalty``. Not needed at prediction time.
+
+        ``init_score`` supplies external raw margins, one per row for
+        single-output models or shape ``(n_rows, n_classes)`` for multiclass.
+        Supply corresponding ``eval_init_score`` margins with ``eval_set``.
+        Predictions contain the learned contribution; add the external margin
+        before applying the objective's inverse link. Warm starts are unsupported
+        with external margins. Automatic rounds without ``eval_set`` use the
+        fixed-round fallback when initial margins are supplied.
         """
+        if eval_init_score is not None and eval_set is None:
+            raise ValueError("eval_init_score requires eval_set to be provided")
+        if eval_set is not None and (init_score is None) != (eval_init_score is None):
+            raise ValueError("init_score and eval_init_score must both be supplied with eval_set")
         callbacks = validate_callbacks(callbacks)
         with fit_budget(time_limit), fit_callbacks(self, callbacks):
             try:
@@ -2669,6 +2681,7 @@ class _GBMEstimatorCore(
             return self.multiclass_strategy
         supported = not (
             self.training_mode == "morph"
+            or self.extra_trees
             or self.leaf_model == "linear"
             or self.leaf_solver == "dro"
             or self.neutralization == "split_penalty"
@@ -3384,22 +3397,22 @@ class _GBMEstimatorCore(
             era_split_kwargs["min_data_per_group"] = int(self.min_data_per_group)
         if int(self.max_cat_to_onehot) > 0:
             era_split_kwargs["max_cat_to_onehot"] = int(self.max_cat_to_onehot)
-        if init_score is not None:
-            import numpy as _np
-
-            init_arr = _np.asarray(init_score, dtype=_np.float32)
-            if not _np.all(_np.isfinite(init_arr)):
-                raise ValueError("init_score must contain only finite values")
-            era_split_kwargs["init_score"] = init_arr.reshape(-1).tolist()
-        if eval_init_score is not None:
-            if eval_set is None:
-                raise ValueError("eval_init_score requires eval_set to be provided")
-            import numpy as _np
-
-            eval_init_arr = _np.asarray(eval_init_score, dtype=_np.float32)
-            if not _np.all(_np.isfinite(eval_init_arr)):
-                raise ValueError("eval_init_score must contain only finite values")
-            era_split_kwargs["eval_init_score"] = eval_init_arr.reshape(-1).tolist()
+        score_classes = getattr(self, "_num_classes_for_training", None)
+        if score_classes is not None and score_classes < 3:
+            score_classes = None
+        for name, scores, rows in (
+            ("init_score", init_score, row_count),
+            ("eval_init_score", eval_init_score, len(eval_set[1]) if eval_set else 0),
+        ):
+            if scores is None:
+                continue
+            score_array = np.asarray(scores, dtype=np.float32)
+            expected = (rows,) if score_classes is None else (rows, score_classes)
+            if score_array.shape != expected:
+                raise ValueError(f"{name} must have shape {expected}")
+            if not np.all(np.isfinite(score_array)):
+                raise ValueError(f"{name} must contain only finite values")
+            era_split_kwargs[name] = score_array.ravel().tolist()
 
         validation_X: object | None = None
         validation_targets: list[float] | None = None

@@ -2,6 +2,7 @@ use crate::*;
 
 fn sample_metadata() -> ModelMetadata {
     ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: vec!["feature_0".to_string(), "ticker\"id".to_string()],
         trained_device: Device::Cpu,
@@ -509,6 +510,7 @@ fn metadata_json_decodes_fields_independent_of_key_order() {
     assert_eq!(
         decoded,
         ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string(), "f1".to_string()],
             trained_device: Device::Cpu,
@@ -684,6 +686,7 @@ fn metadata_json_ignores_unknown_future_fields() {
     assert_eq!(
         decoded,
         ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string()],
             trained_device: Device::Cpu,
@@ -758,6 +761,7 @@ fn model_contract_rejects_overlapping_sections() {
             },
         ],
         metadata: ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string()],
             trained_device: Device::Cpu,
@@ -781,6 +785,7 @@ fn model_contract_rejects_section_offset_before_payload_start() {
             length: 4,
         }],
         metadata: ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string()],
             trained_device: Device::Cpu,
@@ -812,6 +817,7 @@ fn model_contract_rejects_non_contiguous_section_offsets() {
             },
         ],
         metadata: ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string()],
             trained_device: Device::Cpu,
@@ -921,26 +927,32 @@ fn model_artifact_deserialize_rejects_excessive_metadata_before_json_decode() {
 fn model_metadata_rejects_invalid_resource_and_class_contracts() {
     let cases = [
         ModelMetadata {
+            requires_init_score: false,
             feature_names: Vec::new(),
             ..sample_metadata()
         },
         ModelMetadata {
+            requires_init_score: false,
             feature_names: vec!["x".repeat(MAX_MODEL_FEATURE_NAME_BYTES + 1)],
             ..sample_metadata()
         },
         ModelMetadata {
+            requires_init_score: false,
             objective: String::new(),
             ..sample_metadata()
         },
         ModelMetadata {
+            requires_init_score: false,
             objective: "x".repeat(MAX_MODEL_OBJECTIVE_BYTES + 1),
             ..sample_metadata()
         },
         ModelMetadata {
+            requires_init_score: false,
             num_classes: Some(1),
             ..sample_metadata()
         },
         ModelMetadata {
+            requires_init_score: false,
             objective: "multiclass_softmax".to_string(),
             num_classes: None,
             ..sample_metadata()
@@ -1199,6 +1211,7 @@ fn strict_compatibility_ignores_optional_node_debug_stats_section() {
 #[test]
 fn test_metadata_json_num_classes_roundtrip() {
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: vec!["f0".to_string(), "f1".to_string()],
         trained_device: Device::Cpu,
@@ -1214,6 +1227,7 @@ fn test_metadata_json_num_classes_roundtrip() {
 #[test]
 fn test_metadata_json_backward_compat_no_num_classes() {
     let metadata = ModelMetadata {
+        requires_init_score: false,
         format_version: MODEL_FORMAT_V1,
         feature_names: vec!["f0".to_string()],
         trained_device: Device::Cpu,

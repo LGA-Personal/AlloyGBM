@@ -176,9 +176,33 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         ));
     }
 
+    if params.extra_trees
+        && (params.morph_config.is_some()
+            || (params.leaf_model == LeafModelKind::Linear && params.pl_split_candidates > 0))
+    {
+        return Err(CoreError::InvalidConfig(
+            "extra_trees is not supported with MorphBoost or linear-leaf split rescoring"
+                .to_string(),
+        ));
+    }
+
     if let Some(cfg) = params.era_split_config
         && cfg.mode != EraSplitMode::None
     {
+        if params.extra_trees {
+            return Err(CoreError::InvalidConfig(
+                "extra_trees is not supported with era splitting".to_string(),
+            ));
+        }
+        if params.cat_l2 != 0.0
+            || params.cat_smooth != 0.0
+            || params.min_data_per_group != 1
+            || params.max_cat_to_onehot != 0
+        {
+            return Err(CoreError::InvalidConfig(
+                "categorical split regularization is not supported with era splitting".to_string(),
+            ));
+        }
         if !(1..=256).contains(&cfg.max_buckets) {
             return Err(CoreError::InvalidConfig(format!(
                 "era_split_buckets must be in 1..=256 (got {})",

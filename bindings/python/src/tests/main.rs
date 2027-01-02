@@ -1399,6 +1399,7 @@ fn legacy_multiclass_categorical_artifact_predicts_but_refuses_resave() {
         )
     };
     let model = MultiClassTrainedModel {
+        requires_init_score: false,
         num_classes: 3,
         baseline_predictions: vec![0.0, 0.0, 0.0],
         feature_count: 1,

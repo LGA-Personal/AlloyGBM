@@ -502,8 +502,8 @@ pub struct TrainParams {
     /// feature evaluates a single deterministic random threshold between its
     /// min and max populated bins at each node instead of scanning all bins.
     pub extra_trees: bool,
-    /// Additional L2 regularization applied to native categorical splits
-    /// (`cat_l2`, LightGBM convention). Defaults to `0.0`.
+    /// Additional L2 regularization for native categorical split search
+    /// (`cat_l2`). Leaf outputs still use `lambda_l2`. Defaults to `0.0`.
     pub cat_l2: f32,
     /// Smoothing term added to the denominator when Fisher-sorting native
     /// categorical bins (`cat_smooth`, LightGBM convention). Defaults to `0.0`.

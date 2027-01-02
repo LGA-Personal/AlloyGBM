@@ -43,6 +43,8 @@ pub struct MultiClassTrainedModel {
     /// Training-time `exposure_penalty` record (None unless that penalty was
     /// active). Metadata only; prediction never reads it.
     pub neutralization_metadata: Option<NeutralizationMetadataPayload>,
+    /// Whether prediction margins need an external per-row offset.
+    pub requires_init_score: bool,
 }
 
 impl MultiClassTrainedModel {
@@ -131,6 +133,7 @@ impl MultiClassTrainedModel {
         layout_payload.extend_from_slice(&THRESHOLD_MODE_BIN_INDEX.to_le_bytes());
 
         let metadata = ModelMetadata {
+            requires_init_score: self.requires_init_score,
             format_version: MODEL_FORMAT_V1,
             feature_names: (0..self.feature_count)
                 .map(|index| format!("f{index}"))
@@ -571,6 +574,7 @@ impl MultiClassTrainedModel {
         }
 
         Ok(Self {
+            requires_init_score: parsed.contract.metadata.requires_init_score,
             num_classes,
             baseline_predictions,
             feature_count,

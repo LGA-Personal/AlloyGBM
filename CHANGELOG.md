@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add external initial margins (`init_score`, `eval_init_score`) and record
+  in the model artifact when prediction needs the external margin.
+- Add `colsample_bylevel`, `extra_trees`, and native categorical split
+  regularization. `cat_l2` affects split selection. Leaf outputs still use
+  the model's `lambda_l2`.
+
 ## 1.2.0 (2026-12-31)
 
 ### Added

@@ -510,6 +510,7 @@ pub(crate) fn decode_trained_model_payload(bytes: &[u8]) -> EngineResult<Trained
     }
 
     Ok(TrainedModel {
+        requires_init_score: false,
         baseline_prediction,
         feature_count,
         stumps,
