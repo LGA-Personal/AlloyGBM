@@ -6,6 +6,7 @@ mod interaction;
 mod monotone;
 mod multiclass_build;
 mod policy;
+mod symmetric_build;
 mod tree_build;
 mod validate;
 mod vector_leaf_build;
@@ -26,6 +27,7 @@ pub(crate) use policy::{
     should_apply_auto_split_l2, split_selection_options_for_training,
     split_selection_options_with_resolution_for_training,
 };
+pub(crate) use symmetric_build::build_tree_symmetric;
 pub(crate) use tree_build::{
     EraTreeContext, LEAF_EPSILON, apply_single_categorical_target_encoding, build_tree_leaf_wise,
     build_tree_level_wise, validate_iteration_controls,
@@ -626,6 +628,12 @@ impl Trainer {
             if self.params.quantized_grad_bits.is_some() {
                 return Err(EngineError::InvalidConfig(
                     "benchmark split penalty is not supported with quantized gradients".to_string(),
+                ));
+            }
+            if self.params.tree_growth == TreeGrowth::Symmetric {
+                return Err(EngineError::InvalidConfig(
+                    "benchmark split penalty is not supported with tree_growth='symmetric'"
+                        .to_string(),
                 ));
             }
         }
@@ -1950,52 +1958,66 @@ impl Trainer {
                                 .wrapping_add((class_k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                         },
                     );
-                    let (round_stumps, _round_stop) =
-                        if self.params.tree_growth == TreeGrowth::Leaf {
-                            build_tree_leaf_wise(
-                                backend,
-                                binned_matrix,
-                                gradients,
-                                root_row_indices.clone(),
-                                effective_round,
-                                &feature_tiles,
-                                round_split_options,
-                                &self.params,
-                                &controls,
-                                Some(candidate_predictions),
-                                &self.params.feature_weights,
-                                &self.categorical_features,
-                                morph_tree_ctx,
-                                era_tree_ctx,
-                                raw_feature_values,
-                                feature_scaler.as_ref(),
-                                dataset.factor_exposures.as_ref(),
-                                None, // benchmark split penalty: single-output only
-                                colsample_bynode,
-                            )?
-                        } else {
-                            build_tree_level_wise(
-                                backend,
-                                binned_matrix,
-                                gradients,
-                                root_row_indices.clone(),
-                                effective_round,
-                                &feature_tiles,
-                                round_split_options,
-                                &self.params,
-                                &controls,
-                                Some(candidate_predictions),
-                                &self.params.feature_weights,
-                                &self.categorical_features,
-                                morph_tree_ctx,
-                                era_tree_ctx,
-                                raw_feature_values,
-                                feature_scaler.as_ref(),
-                                dataset.factor_exposures.as_ref(),
-                                None, // benchmark split penalty: single-output only
-                                colsample_bynode,
-                            )?
-                        };
+                    let (round_stumps, _round_stop) = match self.params.tree_growth {
+                        TreeGrowth::Leaf => build_tree_leaf_wise(
+                            backend,
+                            binned_matrix,
+                            gradients,
+                            root_row_indices.clone(),
+                            effective_round,
+                            &feature_tiles,
+                            round_split_options,
+                            &self.params,
+                            &controls,
+                            Some(candidate_predictions),
+                            &self.params.feature_weights,
+                            &self.categorical_features,
+                            morph_tree_ctx,
+                            era_tree_ctx,
+                            raw_feature_values,
+                            feature_scaler.as_ref(),
+                            dataset.factor_exposures.as_ref(),
+                            None, // benchmark split penalty: single-output only
+                            colsample_bynode,
+                        )?,
+                        TreeGrowth::Level => build_tree_level_wise(
+                            backend,
+                            binned_matrix,
+                            gradients,
+                            root_row_indices.clone(),
+                            effective_round,
+                            &feature_tiles,
+                            round_split_options,
+                            &self.params,
+                            &controls,
+                            Some(candidate_predictions),
+                            &self.params.feature_weights,
+                            &self.categorical_features,
+                            morph_tree_ctx,
+                            era_tree_ctx,
+                            raw_feature_values,
+                            feature_scaler.as_ref(),
+                            dataset.factor_exposures.as_ref(),
+                            None, // benchmark split penalty: single-output only
+                            colsample_bynode,
+                        )?,
+                        TreeGrowth::Symmetric => build_tree_symmetric(
+                            backend,
+                            binned_matrix,
+                            gradients,
+                            root_row_indices.clone(),
+                            effective_round,
+                            &feature_tiles,
+                            round_split_options,
+                            &self.params,
+                            &controls,
+                            Some(candidate_predictions),
+                            &self.params.feature_weights,
+                            &self.categorical_features,
+                            morph_tree_ctx,
+                            colsample_bynode,
+                        )?,
+                    };
 
                     Ok(MulticlassTreeBuildOutcome {
                         class_index: class_k,
@@ -3597,8 +3619,8 @@ impl Trainer {
                     } else {
                         Some(&mut candidate_predictions[..])
                     };
-                    Ok(if self.params.tree_growth == TreeGrowth::Leaf {
-                        build_tree_leaf_wise(
+                    Ok(match self.params.tree_growth {
+                        TreeGrowth::Leaf => build_tree_leaf_wise(
                             backend,
                             binned_matrix,
                             gradients,
@@ -3618,9 +3640,8 @@ impl Trainer {
                             active_dataset.factor_exposures.as_ref(),
                             benchmark_split_round.as_ref(),
                             colsample_bynode,
-                        )?
-                    } else {
-                        build_tree_level_wise(
+                        )?,
+                        TreeGrowth::Level => build_tree_level_wise(
                             backend,
                             binned_matrix,
                             gradients,
@@ -3640,7 +3661,23 @@ impl Trainer {
                             active_dataset.factor_exposures.as_ref(),
                             benchmark_split_round.as_ref(),
                             colsample_bynode,
-                        )?
+                        )?,
+                        TreeGrowth::Symmetric => build_tree_symmetric(
+                            backend,
+                            binned_matrix,
+                            gradients,
+                            root_row_indices,
+                            effective_round_index,
+                            &feature_tiles,
+                            round_split_options,
+                            &self.params,
+                            &controls,
+                            builder_candidate,
+                            &self.params.feature_weights,
+                            &execution.categorical_features,
+                            morph_tree_ctx,
+                            colsample_bynode,
+                        )?,
                     })
                 })?;
 

@@ -745,6 +745,12 @@ fn fit_joint_inner(
         // the priority-queue best-first builder gated by `max_leaves`;
         // level-wise uses the BFS depth-bounded builder.
         let mut round_result = profile.time(ProfileStage::TreeBuild, || {
+            if params.tree_growth == TreeGrowth::Symmetric {
+                return Err(
+                    "tree_growth='symmetric' is not supported on the joint multi-output trainer"
+                        .to_string(),
+                );
+            }
             if params.tree_growth == TreeGrowth::Leaf {
                 let max_leaves = params.max_leaves.ok_or_else(|| {
                     "tree_growth='leaf' requires max_leaves to be set on the joint trainer"

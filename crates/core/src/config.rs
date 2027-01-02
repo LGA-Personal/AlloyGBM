@@ -38,6 +38,8 @@ pub enum TreeGrowth {
     Level,
     /// Leaf-wise (best-first): always split the leaf with the highest gain.
     Leaf,
+    /// Symmetric (oblivious) trees: all split nodes at depth d share one split.
+    Symmetric,
 }
 
 /// How a multiclass softmax fit grows its trees each round.

@@ -46,7 +46,11 @@ otherwise, except where an entry says a non-default value raises.
 `tree_growth: str = "level"`
 : `"level"` grows every node at a depth before going deeper. `"leaf"` always
   splits the leaf with the largest gain (best-first, like LightGBM) and
-  requires `max_leaves`.
+  requires `max_leaves`. `"symmetric"` shares one split feature and threshold
+  (or categorical partition) across eligible nodes at a depth. It compares
+  their total gain with `min_split_gain`, so a node can split even when its
+  individual gain is below the threshold. A node with unseen numeric missing
+  values sends them to its larger child.
 
 `max_leaves: int | None = None`
 : Leaf budget per tree, at least 2. Required with `tree_growth="leaf"`; with

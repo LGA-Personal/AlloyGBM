@@ -19,6 +19,11 @@
   ensemble while preserving the original tree summation order. Compaction
   of piecewise-linear leaf terms can change the last bits of their predictions.
 
+- Add `tree_growth="symmetric"` for sharing a split feature and threshold
+  across eligible nodes at each depth. The sum of their gains is compared
+  with `min_split_gain`. A numeric split that saw no missing values routes
+  unseen missing values to its own larger child.
+
 - **Faster benchmark-orthogonal boosting and split-penalty search, same models.**
   With `benchmark_mode="leaf"` or `"both"`, the leaf projection writes the
   round's predictions during its single leaf-routing pass using a compact
