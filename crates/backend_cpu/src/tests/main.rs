@@ -5158,3 +5158,67 @@ fn era_splitting_end_to_end_level_leaf_multiclass_and_determinism() {
         .expect("multiclass era split fit");
     assert_eq!(mc_summary.rounds_completed, 4);
 }
+
+/// Leaf projection writes the round's candidate predictions itself instead
+/// of replaying the tree; in debug builds the trainer checks that against
+/// the replay bit for bit, so this fit exercises that check on every round.
+#[test]
+fn benchmark_leaf_projection_candidate_matches_replay() {
+    use alloygbm_engine::{BenchmarkBudget, BenchmarkOrthogonalConfig};
+    const ROW_COUNT: usize = 600;
+    const FEATURE_COUNT: usize = 3;
+    let mut values = Vec::with_capacity(ROW_COUNT * FEATURE_COUNT);
+    let mut bins = Vec::with_capacity(ROW_COUNT * FEATURE_COUNT);
+    let mut targets = Vec::with_capacity(ROW_COUNT);
+    let mut benchmark = Vec::with_capacity(ROW_COUNT);
+    let mut eras = Vec::with_capacity(ROW_COUNT);
+    for row in 0..ROW_COUNT {
+        let mut feature_bins = [0_u8; FEATURE_COUNT];
+        for (feature, slot) in feature_bins.iter_mut().enumerate() {
+            *slot = ((row * (7 + 3 * feature) + feature * 5) % 16) as u8;
+        }
+        for &bin in &feature_bins {
+            values.push(f32::from(bin));
+            bins.push(bin);
+        }
+        let x0 = f32::from(feature_bins[0]);
+        let x1 = f32::from(feature_bins[1]);
+        targets.push(0.3 * x0 + 0.2 * x1 + ((row % 11) as f32 - 5.0) * 0.1);
+        benchmark.push(x0 + ((row % 5) as f32 - 2.0) * 0.5);
+        eras.push((row / 60) as i64);
+    }
+    let dataset = TrainingDataset {
+        matrix: DatasetMatrix::new(ROW_COUNT, FEATURE_COUNT, values).expect("matrix is valid"),
+        targets,
+        sample_weights: None,
+        time_index: None,
+        group_id: None,
+        factor_exposures: None,
+    };
+    let binned =
+        BinnedMatrix::new(ROW_COUNT, FEATURE_COUNT, 15, bins).expect("binned matrix is valid");
+    for (steer, budget) in [
+        (false, BenchmarkBudget::Schedule(vec![0.0])),
+        (true, BenchmarkBudget::Schedule(vec![0.0, 0.2])),
+        (false, BenchmarkBudget::Adaptive { target_corr: 0.1 }),
+    ] {
+        let trainer = Trainer::new(TrainParams {
+            max_depth: 4,
+            ..fixture_params()
+        })
+        .expect("params are valid")
+        .with_benchmark_orthogonal(Some(BenchmarkOrthogonalConfig {
+            values: benchmark.clone(),
+            column_count: 1,
+            eras: Some(eras.clone()),
+            leaf_projection: true,
+            budget,
+            steer_gradients: steer,
+            split_penalty: Vec::new(),
+        }));
+        let model = trainer
+            .fit_iterations(&dataset, &binned, &CpuBackend, &SquaredErrorObjective, 8)
+            .expect("training succeeds");
+        assert!(!model.stumps.is_empty());
+    }
+}

@@ -1778,6 +1778,13 @@ impl CpuBackend {
                     }
                 };
 
+                // The factor penalty is never negative, so a candidate whose
+                // gain before it does not beat the best cannot beat it
+                // after: skip computing the penalty. Same result, fewer
+                // penalty evaluations.
+                if factor_context.is_some() && gain <= best_gain {
+                    continue;
+                }
                 if let (Some(ctx), Some(scratch)) = (factor_context, factor_scratch.as_deref_mut())
                 {
                     let left_leaf_value = -left_grad_for_gain / left_denom;
@@ -2185,6 +2192,13 @@ impl CpuBackend {
                     }
                 };
 
+                // The factor penalty is never negative, so a candidate whose
+                // gain before it does not beat the best cannot beat it
+                // after: skip computing the penalty. Same result, fewer
+                // penalty evaluations.
+                if factor_context.is_some() && gain <= best_gain {
+                    continue;
+                }
                 if let (Some(ctx), Some(scratch)) = (factor_context, factor_scratch.as_deref_mut())
                 {
                     let left_leaf_value = -left_grad_for_gain / left_denom;

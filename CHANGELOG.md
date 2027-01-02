@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Changed
+
+- **Faster benchmark-orthogonal boosting, same models.** With
+  `benchmark_mode="leaf"` or `"both"`, the leaf projection now writes the
+  round's predictions in the same pass that finds each row's leaf, instead of
+  walking the tree a second time, and the ensemble's benchmark exposure is
+  computed once per tree instead of up to three times. The split-penalty scan
+  (`benchmark_split_penalty`, and `neutralization="split_penalty"`) skips the
+  penalty for candidates that cannot beat the best split so far. Fitted models
+  are byte-identical. On 100k rows x 100 trees, `"leaf"` went from about 2.3x
+  to 1.4x the time of a plain fit and `"both"` from 2.4x to 1.8x; on 1M rows,
+  `"leaf"` went from 21.1s to 15.2s. Fits with `benchmark_mode="none"` are
+  unaffected.
+
 ## 1.2.0 (2026-12-31)
 
 ### Added
