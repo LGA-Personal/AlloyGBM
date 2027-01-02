@@ -5069,6 +5069,7 @@ fn sampled_builder_deltas_plus_excluded_replay(
             None,
             None,
             None,
+            None,
         )?
     } else {
         build_tree_level_wise(
@@ -5087,6 +5088,7 @@ fn sampled_builder_deltas_plus_excluded_replay(
             None,
             None,
             raw_features,
+            None,
             None,
             None,
             None,
@@ -12452,4 +12454,241 @@ fn round_observer_sees_and_stops_multiclass_rounds() {
     assert_eq!(stopped.stop_reason, IterationStopReason::CallbackRequested);
     assert_eq!(stopped.rounds_completed, 2);
     assert_eq!(stopper.events().len(), 2);
+}
+
+#[test]
+fn multiclass_colsample_bynode_matches_default_at_one_and_changes_trees_below_one() {
+    struct FirstFeatureBackend;
+
+    impl BackendOps for FirstFeatureBackend {
+        fn build_histograms(
+            &self,
+            binned_matrix: &BinnedMatrix,
+            _gradients: &[GradientPair],
+            node: &NodeSlice,
+            feature_tiles: &[FeatureTile],
+        ) -> EngineResult<HistogramBundle> {
+            let features: Vec<u32> = feature_tiles
+                .iter()
+                .flat_map(|t| t.start_feature..t.end_feature)
+                .collect();
+            let bin_count = binned_matrix.max_bin as usize + 1;
+            let len = features.len() * bin_count;
+            HistogramBundle::from_soa(
+                node.node_id,
+                features,
+                bin_count,
+                vec![0.0; len],
+                vec![0.0; len],
+                None,
+                vec![0; len],
+            )
+            .map_err(EngineError::Core)
+        }
+
+        fn best_split(&self, histograms: &HistogramBundle) -> EngineResult<Option<SplitCandidate>> {
+            let Some(feature) = histograms.features().next() else {
+                return Ok(None);
+            };
+            Ok(Some(SplitCandidate {
+                node_id: histograms.node_id,
+                feature_index: feature.feature_index(),
+                threshold_bin: 1,
+                gain: 3.0,
+                default_left: false,
+                is_categorical: false,
+                categorical_bitset: None,
+                left_stats: NodeStats {
+                    grad_sum: 0.0,
+                    hess_sum: 0.0,
+                    grad_sq_sum: 0.0,
+                    row_count: 0,
+                },
+                right_stats: NodeStats {
+                    grad_sum: 0.0,
+                    hess_sum: 0.0,
+                    grad_sq_sum: 0.0,
+                    row_count: 0,
+                },
+            }))
+        }
+
+        fn apply_split(
+            &self,
+            binned_matrix: &BinnedMatrix,
+            node: &NodeSlice,
+            split: &SplitCandidate,
+        ) -> EngineResult<PartitionResult> {
+            MockBackend.apply_split(binned_matrix, node, split)
+        }
+
+        fn reduce_sums(
+            &self,
+            gradients: &[GradientPair],
+            row_indices: &[u32],
+        ) -> EngineResult<NodeStats> {
+            MockBackend.reduce_sums(gradients, row_indices)
+        }
+    }
+
+    let row_count = 24;
+    let feature_count = 16;
+    let mut values = Vec::with_capacity(row_count * feature_count);
+    let mut bins = Vec::with_capacity(row_count * feature_count);
+    let mut targets = Vec::with_capacity(row_count);
+    for r in 0..row_count {
+        let label = r % 3;
+        for f in 0..feature_count {
+            let b = ((r * (f + 1) + label * 3) % 4) as u8;
+            values.push(f32::from(b));
+            bins.push(b);
+        }
+        targets.push(label as f32);
+    }
+    let dataset = TrainingDataset {
+        matrix: alloygbm_core::DatasetMatrix::new(row_count, feature_count, values)
+            .expect("matrix"),
+        targets,
+        sample_weights: None,
+        time_index: None,
+        group_id: None,
+        factor_exposures: None,
+    };
+    let binned = BinnedMatrix::new(row_count, feature_count, 3, bins).expect("binned");
+    let objective = MultiClassSoftmaxObjective::new(3).expect("objective");
+    let controls = IterationControls::new(4, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("controls");
+
+    let fit = |colsample_bynode: f32| {
+        Trainer::new(TrainParams {
+            seed: 13,
+            deterministic: true,
+            max_depth: 3,
+            min_data_in_leaf: 1,
+            lambda_l2: 0.0,
+            colsample_bynode,
+            ..TrainParams::default()
+        })
+        .expect("params")
+        .fit_multiclass_iterations_with_summary(
+            &dataset,
+            &binned,
+            &FirstFeatureBackend,
+            &objective,
+            controls,
+        )
+        .expect("multiclass fit")
+    };
+
+    let default = Trainer::new(TrainParams {
+        seed: 13,
+        deterministic: true,
+        max_depth: 3,
+        min_data_in_leaf: 1,
+        lambda_l2: 0.0,
+        ..TrainParams::default()
+    })
+    .expect("params")
+    .fit_multiclass_iterations_with_summary(
+        &dataset,
+        &binned,
+        &FirstFeatureBackend,
+        &objective,
+        controls,
+    )
+    .expect("multiclass fit");
+    let full = fit(1.0);
+    let sub = fit(0.2);
+    assert_eq!(default.model.class_stumps, full.model.class_stumps);
+    assert_eq!(full.model.class_stumps.len(), sub.model.class_stumps.len());
+    assert_ne!(
+        full.model.class_stumps, sub.model.class_stumps,
+        "colsample_bynode=0.2 should alter multiclass trees vs 1.0"
+    );
+}
+
+#[test]
+fn quantile_leaf_refinement_skipped_for_dro_and_per_round_gradient_neutralization() {
+    // Targets have a sharp outlier on the left side so empirical median
+    // refinement yields a different leaf value than the raw Newton step.
+    // MockBackend splits root at threshold_bin = 1, so bins 0 and 2 partition 3/3.
+    let values = vec![0.0_f32, 0.0, 0.0, 2.0, 2.0, 2.0];
+    let bins = vec![0_u8, 0, 0, 2, 2, 2];
+    let targets = vec![0.0_f32, 0.0, 100.0, 10.0, 10.0, 10.0];
+    let exposures =
+        FactorExposureMatrix::new(6, 1, vec![1.0, 1.0, 1.0, -1.0, -1.0, -1.0]).expect("exposures");
+    let base_dataset = TrainingDataset {
+        matrix: alloygbm_core::DatasetMatrix::new(6, 1, values).expect("matrix"),
+        targets,
+        sample_weights: None,
+        time_index: None,
+        group_id: None,
+        factor_exposures: None,
+    };
+    let mut neut_dataset = base_dataset.clone();
+    neut_dataset.factor_exposures = Some(exposures);
+    let binned = BinnedMatrix::new(6, 1, 2, bins).expect("binned");
+    let obj = QuantileObjective { alpha: 0.5 };
+    let base_params = TrainParams {
+        learning_rate: 0.5,
+        max_depth: 1,
+        min_data_in_leaf: 1,
+        min_child_hessian: 0.0,
+        min_split_gain: 0.0,
+        lambda_l2: 0.0,
+        ..TrainParams::default()
+    };
+    let mut controls =
+        IterationControls::new(1, 0.0, 1, 0.0, 1_000_000.0, 0.0, 0).expect("controls");
+    controls.requested_policy_mode = TrainingPolicyMode::Manual;
+
+    let std_model = Trainer::new(base_params.clone())
+        .expect("params")
+        .fit_iterations_with_summary(&base_dataset, &binned, &MockBackend, &obj, controls)
+        .expect("std quantile fit")
+        .model;
+
+    let dro_model = Trainer::new(TrainParams {
+        leaf_solver: LeafSolverKind::Dro,
+        dro_config: Some(DroConfig {
+            radius: 0.0,
+            metric: alloygbm_core::DroMetric::Wasserstein,
+        }),
+        ..base_params.clone()
+    })
+    .expect("params")
+    .fit_iterations_with_summary(&base_dataset, &binned, &MockBackend, &obj, controls)
+    .expect("dro quantile fit")
+    .model;
+
+    let neut_model = Trainer::new(TrainParams {
+        neutralization_config: Some(alloygbm_core::FactorNeutralizationConfig {
+            kind: NeutralizationKind::PerRoundGradient,
+            ridge_lambda: 1e-6,
+            split_penalty: 0.0,
+        }),
+        ..base_params
+    })
+    .expect("params")
+    .fit_iterations_with_summary(&neut_dataset, &binned, &MockBackend, &obj, controls)
+    .expect("neutralized quantile fit")
+    .model;
+
+    assert!(!std_model.stumps.is_empty());
+    assert!(!dro_model.stumps.is_empty());
+    // Standard quantile refines to empirical median residual; DRO preserves Newton step.
+    assert_ne!(
+        std_model.stumps[0].left_leaf_value.as_scalar(),
+        dro_model.stumps[0].left_leaf_value.as_scalar(),
+        "DRO quantile must not be overwritten by empirical quantile leaf refinement"
+    );
+    // PerRoundGradient projects gradients orthogonal to exposures; if refinement ran,
+    // raw residuals would produce identical leaves to std_model (or non-empty split
+    // would be overwritten). Either empty (no orthogonal split) or distinct from std_model.
+    if let Some(neut_stump) = neut_model.stumps.first() {
+        assert_ne!(
+            std_model.stumps[0].left_leaf_value.as_scalar(),
+            neut_stump.left_leaf_value.as_scalar(),
+            "neutralized quantile must not be overwritten by empirical quantile leaf refinement"
+        );
+    }
 }

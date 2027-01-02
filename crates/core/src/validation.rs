@@ -5,7 +5,7 @@ use crate::artifact_format::{
     MODEL_BINARY_MAGIC, MODEL_FORMAT_V1, MODEL_SECTION_DESCRIPTOR_LEN, ModelIoContractV1,
     ModelMetadata,
 };
-use crate::binned::{BinStorage, BinnedMatrix};
+use crate::binned::{BinStorage, BinnedMatrix, MISSING_BIN_U8};
 use crate::config::{
     BoostingMode, EraSplitMode, LeafModelKind, LeafSolverKind, TrainParams, TreeGrowth,
 };
@@ -647,6 +647,23 @@ pub fn validate_binned_matrix(matrix: &BinnedMatrix) -> CoreResult<()> {
         return Err(CoreError::Validation(
             "storage_max_bin must be greater than 0".to_string(),
         ));
+    }
+    // `quantization.rs` and `backend_cpu` set `max_bin == nan_bin_index` when
+    // NaN rows are present so uniform histograms (`max_bin + 1`) cover the
+    // missing slot; reject only values exceeding `nan_bin_index`.
+    if matrix.max_bin > matrix.nan_bin_index || matrix.storage_max_bin > matrix.nan_bin_index {
+        return Err(CoreError::Validation(format!(
+            "max_bin ({}) and storage_max_bin ({}) must be <= nan_bin_index ({})",
+            matrix.max_bin, matrix.storage_max_bin, matrix.nan_bin_index
+        )));
+    }
+    if matches!(matrix.bins_col_adaptive, BinStorage::U8(_))
+        && matrix.nan_bin_index != u16::from(MISSING_BIN_U8)
+    {
+        return Err(CoreError::Validation(format!(
+            "U8 binned matrix nan_bin_index ({}) must equal MISSING_BIN_U8 ({MISSING_BIN_U8})",
+            matrix.nan_bin_index
+        )));
     }
     if let Some(map) = &matrix.feature_bundle_map
         && (map.original_feature_count() != matrix.feature_count

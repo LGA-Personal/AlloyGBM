@@ -8,6 +8,33 @@ pub(crate) struct NativeRuntimeInfo {
     name: String,
     #[pyo3(get)]
     version: String,
+    #[pyo3(get)]
+    compiled_simd: String,
+    #[pyo3(get)]
+    runtime_avx2: bool,
+}
+
+fn compiled_simd_label() -> &'static str {
+    if cfg!(target_feature = "avx2") {
+        "avx2"
+    } else if cfg!(target_feature = "sse2") {
+        "sse2"
+    } else if cfg!(target_feature = "neon") {
+        "neon"
+    } else {
+        "scalar"
+    }
+}
+
+fn runtime_avx2_detected() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 #[pymethods]
@@ -17,6 +44,8 @@ impl NativeRuntimeInfo {
         Self {
             name: "alloygbm".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            compiled_simd: compiled_simd_label().to_string(),
+            runtime_avx2: runtime_avx2_detected(),
         }
     }
 }

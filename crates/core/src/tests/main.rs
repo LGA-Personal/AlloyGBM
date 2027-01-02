@@ -2089,7 +2089,7 @@ fn exact_feature_bundles_decline_exhausted_u16_storage() {
         4,
         2,
         u16::MAX,
-        u16::MAX - 1,
+        u16::MAX,
         vec![1, 0, 0, 0, 0, 1, 0, 0],
     )
     .expect("matrix");
@@ -2507,4 +2507,29 @@ fn tree_depth_limit_caps_max_depth_at_the_node_id_capacity() {
         };
         assert_eq!(params.tree_depth_limit(), expected, "max_depth {max_depth}");
     }
+}
+
+#[test]
+fn validate_binned_matrix_enforces_missing_bin_invariant() {
+    // Equality is allowed because quantization.rs includes MISSING_BIN_U8 /
+    // nan_bin in max_bin whenever NaNs are present.
+    let mut matrix = BinnedMatrix::new(2, 1, 15, vec![0_u8, 15]).expect("valid u8 matrix");
+    matrix.max_bin = MISSING_BIN_U8 as u16;
+    assert!(validate_binned_matrix(&matrix).is_ok());
+
+    let mut matrix = BinnedMatrix::new(2, 1, 15, vec![0_u8, 15]).expect("valid u8 matrix");
+    matrix.max_bin = MISSING_BIN_U8 as u16 + 1;
+    assert!(validate_binned_matrix(&matrix).is_err());
+
+    let mut matrix = BinnedMatrix::new(2, 1, 15, vec![0_u8, 15]).expect("valid u8 matrix");
+    matrix.storage_max_bin = MISSING_BIN_U8 as u16 + 1;
+    assert!(validate_binned_matrix(&matrix).is_err());
+
+    let mut matrix = BinnedMatrix::new(2, 1, 15, vec![0_u8, 15]).expect("valid u8 matrix");
+    matrix.nan_bin_index = 20;
+    assert!(validate_binned_matrix(&matrix).is_err());
+
+    assert!(BinnedMatrix::new_u16(2, 1, 301, 300, vec![0_u16, 300]).is_err());
+    assert!(BinnedMatrix::new_u16(2, 1, 300, 300, vec![0_u16, 300]).is_ok());
+    assert!(BinnedMatrix::new_u16(2, 1, 300, 301, vec![0_u16, 300]).is_ok());
 }

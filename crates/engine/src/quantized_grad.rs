@@ -126,11 +126,15 @@ impl QuantizedGradients {
         let hess_scale = if max_hess > 0.0 {
             max_hess / hess_levels as f32
         } else {
-            1.0
+            0.0
         };
         let inv_grad = 1.0 / grad_scale;
-        let inv_hess = 1.0 / hess_scale;
-        let constant_hess = min_hess == max_hess;
+        let inv_hess = if max_hess > 0.0 {
+            1.0 / hess_scale
+        } else {
+            0.0
+        };
+        let constant_hess = min_hess == max_hess && max_hess > 0.0;
         let (uniforms, uniforms_reversed) = uniform_tables();
         // Each round reads the shared table from its own random offset, so
         // the rounding draws change from round to round.
@@ -153,12 +157,13 @@ impl QuantizedGradients {
                     let out = &mut out[done..done + run];
                     let u_grad = &uniforms[start..start + run];
                     if constant_hess {
+                        let const_hess_level = if max_hess > 0.0 { hess_levels } else { 0 };
                         for ((slot, pair), &u) in out.iter_mut().zip(pairs).zip(u_grad) {
                             let grad_level = stochastic_floor(pair.grad * inv_grad + u)
                                 .clamp(-grad_levels, grad_levels);
-                            // A constant Hessian maps to the top level
+                            // A constant positive Hessian maps to the top level
                             // exactly: no rounding noise in Hessians.
-                            *slot = (grad_level << 16) | hess_levels;
+                            *slot = (grad_level << 16) | const_hess_level;
                         }
                     } else {
                         // Hessian draws read the table in reverse, so they
@@ -883,5 +888,24 @@ mod tests {
         let gradients = pairs(&[(0.1, 0.2)]);
         assert!(QuantizedGradients::quantize(&gradients, 1, 0).is_err());
         assert!(QuantizedGradients::quantize(&gradients, 9, 0).is_err());
+    }
+
+    #[test]
+    fn all_zero_hessians_quantize_to_zero() {
+        let gradients = pairs(&[(0.0, 0.0), (0.0, 0.0), (1.0, 0.0)]);
+        let quantized = QuantizedGradients::quantize(&gradients, 4, 7).expect("quantize");
+        assert!(!quantized.constant_hess());
+        assert_eq!(quantized.hess_scale(), 0.0);
+        let packing =
+            QuantizedPacking::for_rows(gradients.len(), 4, quantized.constant_hess()).unwrap();
+        let mut sum = 0_i64;
+        for &packed in quantized.packed() {
+            assert_eq!(QuantizedGradients::hess_level(packed), 0);
+            assert_eq!(quantized.dequantize(packed).hess, 0.0);
+            sum += packing.expand(packed);
+        }
+        let (_, hess_levels, count) = packing.decode(sum);
+        assert_eq!(hess_levels, 0);
+        assert_eq!(count, gradients.len() as u32);
     }
 }

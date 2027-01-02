@@ -295,6 +295,23 @@ impl PartialEq for Predictor {
     }
 }
 
+/// Route a categorical feature value against a node's category bitset.
+/// Non-finite, negative, or out-of-range category IDs fall back to `default_left`.
+#[inline]
+pub(crate) fn categorical_goes_left(value: f32, bitset: &[u8], default_left: bool) -> bool {
+    if !value.is_finite() || value < 0.0 || value > f32::from(u16::MAX) {
+        return default_left;
+    }
+    let cat_id = value as usize;
+    let byte_idx = cat_id / 8;
+    let bit_idx = cat_id % 8;
+    if byte_idx < bitset.len() {
+        (bitset[byte_idx] & (1 << bit_idx)) != 0
+    } else {
+        default_left
+    }
+}
+
 /// Determine if a prediction row goes left at a tree node.
 /// Handles continuous (threshold comparison) and categorical (bitset membership) splits.
 #[inline]
@@ -307,13 +324,10 @@ fn predictor_went_left(
     if feature_value.is_nan() {
         node.default_left()
     } else if node.is_categorical() {
-        let cat_id = feature_value as u16;
         (node.categorical_index != NO_COMPACT_INDEX)
             .then(|| &tree.categorical_bitsets[node.categorical_index as usize])
             .map_or(node.default_left(), |bs| {
-                let byte_idx = (cat_id / 8) as usize;
-                let bit_idx = (cat_id % 8) as usize;
-                byte_idx < bs.len() && (bs[byte_idx] & (1 << bit_idx)) != 0
+                categorical_goes_left(feature_value, bs, node.default_left())
             })
     } else if use_float {
         feature_value < node.threshold_bin
@@ -951,6 +965,11 @@ impl Predictor {
         feature_maxs: &[f32],
         max_data_bin: u16,
     ) -> PredictorResult<()> {
+        if self.use_float_thresholds {
+            return Err(PredictorError::ContractViolation(
+                "bin thresholds have already been converted to float".to_string(),
+            ));
+        }
         let feature_count = self.metadata.feature_names.len();
         if feature_mins.len() != feature_count || feature_maxs.len() != feature_count {
             return Err(PredictorError::InvalidInput(format!(
@@ -1000,6 +1019,11 @@ impl Predictor {
         &mut self,
         feature_cuts: &[Vec<f32>],
     ) -> PredictorResult<()> {
+        if self.use_float_thresholds {
+            return Err(PredictorError::ContractViolation(
+                "bin thresholds have already been converted to float".to_string(),
+            ));
+        }
         let feature_count = self.metadata.feature_names.len();
         if feature_cuts.len() != feature_count {
             return Err(PredictorError::InvalidInput(format!(
@@ -1042,6 +1066,11 @@ impl Predictor {
     /// For pre-binned data, values are integers (0..max_bin) and split is `bin <= threshold_bin`.
     /// The float equivalent: `value < threshold_bin + 0.5`.
     pub fn convert_bin_thresholds_to_float_prebinned(&mut self) -> PredictorResult<()> {
+        if self.use_float_thresholds {
+            return Err(PredictorError::ContractViolation(
+                "bin thresholds have already been converted to float".to_string(),
+            ));
+        }
         for tree in &mut self.trees {
             for node in &mut tree.nodes {
                 node.threshold_bin += 0.5;
@@ -1445,6 +1474,11 @@ impl Predictor {
 
     /// Predict raw logits (before post-transform).
     pub fn predict_row_raw(&self, features: &[f32]) -> PredictorResult<f32> {
+        if self.is_multiclass() {
+            return Err(PredictorError::ContractViolation(
+                "use multiclass prediction methods for multi-class models".to_string(),
+            ));
+        }
         let feature_count = self.metadata.feature_names.len();
         if features.len() != feature_count {
             return Err(PredictorError::InvalidInput(format!(
@@ -1605,6 +1639,11 @@ impl Predictor {
 
     /// Predict raw logits in batch (before post-transform).
     pub fn predict_batch_raw(&self, rows: &[Vec<f32>]) -> PredictorResult<Vec<f32>> {
+        if self.is_multiclass() {
+            return Err(PredictorError::ContractViolation(
+                "use multiclass prediction methods for multi-class models".to_string(),
+            ));
+        }
         if rows.is_empty() {
             return Err(PredictorError::InvalidInput(
                 "rows cannot be empty".to_string(),
@@ -4161,5 +4200,68 @@ mod tests {
         let mut cat_class = eligible_class.clone();
         cat_class[0] = make_tree(true);
         assert!(build_class_quickscorers(&[eligible_class, cat_class], 2, false).is_none());
+    }
+
+    #[test]
+    fn multiclass_rejects_raw_single_output_prediction_methods() {
+        let artifact = train_multiclass_artifact();
+        let predictor = Predictor::from_artifact_bytes(&artifact).expect("load multiclass");
+        assert!(predictor.is_multiclass());
+        let row = vec![0.0; predictor.feature_count()];
+        let err = predictor
+            .predict_row_raw(&row)
+            .expect_err("multiclass must reject predict_row_raw");
+        assert!(matches!(err, PredictorError::ContractViolation(_)));
+        let err = predictor
+            .predict_batch_raw(&[row])
+            .expect_err("multiclass must reject predict_batch_raw");
+        assert!(matches!(err, PredictorError::ContractViolation(_)));
+    }
+
+    #[test]
+    fn convert_bin_thresholds_rejects_double_conversion() {
+        let artifact = build_categorical_artifact();
+        let mut predictor = Predictor::from_artifact_bytes(&artifact).expect("load");
+        predictor
+            .convert_bin_thresholds_to_float_prebinned()
+            .expect("first conversion succeeds");
+        assert!(matches!(
+            predictor.convert_bin_thresholds_to_float_prebinned(),
+            Err(PredictorError::ContractViolation(_))
+        ));
+        assert!(matches!(
+            predictor.convert_bin_thresholds_to_float(&[0.0, 0.0], &[1.0, 1.0], 15),
+            Err(PredictorError::ContractViolation(_))
+        ));
+        assert!(matches!(
+            predictor.convert_bin_thresholds_to_float_quantile(&[vec![0.5], vec![0.5]]),
+            Err(PredictorError::ContractViolation(_))
+        ));
+    }
+
+    #[test]
+    fn categorical_goes_left_handles_non_finite_negative_and_oob_ids() {
+        let bs = [0b0000_0011_u8]; // categories 0 and 1 go left
+        assert!(categorical_goes_left(0.0, &bs, false));
+        assert!(categorical_goes_left(1.0, &bs, false));
+        assert!(!categorical_goes_left(2.0, &bs, true));
+        for edge in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.01,
+            100.0,
+            70_000.0,
+        ] {
+            assert!(
+                categorical_goes_left(edge, &bs, true),
+                "edge={edge} should follow default_left=true"
+            );
+            assert!(
+                !categorical_goes_left(edge, &bs, false),
+                "edge={edge} should follow default_left=false"
+            );
+        }
     }
 }
