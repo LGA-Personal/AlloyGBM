@@ -33,3 +33,13 @@ def test_float_valued_category_column_matches_integer_labels():
     ints = pd.DataFrame({"c": pd.Categorical([3, 7, 11]), "x": np.zeros(3)})
     np.testing.assert_allclose(model.predict_proba(floats), model.predict_proba(ints))
     assert list(model.predict(floats)) == [0, 1, 2]
+
+
+def test_gain_importances_fold_target_encoded_columns():
+    labels = np.tile(["a", "b", "c"], 100)
+    cat_codes = np.tile([0, 1, 2], 100)
+    X = pd.DataFrame({"category": pd.Categorical(labels), "constant": np.ones(len(labels))})
+    model = GBMClassifier(n_estimators=8).fit(X, cat_codes)
+    assert model._ovr_target_encoding_
+    assert model.feature_importances_.shape == (model.n_features_in_,)
+    np.testing.assert_allclose(model.feature_importances_, [1.0, 0.0])

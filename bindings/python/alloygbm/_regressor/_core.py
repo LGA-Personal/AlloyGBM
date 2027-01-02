@@ -584,6 +584,13 @@ class _GBMEstimatorCore(
         benchmark_mode: str = "none",
         benchmark_budget: object = 0.0,
         benchmark_split_penalty: object = 0.0,
+        num_leaves: int | None = None,
+        subsample: float | None = None,
+        colsample_bytree: float | None = None,
+        reg_alpha: float | None = None,
+        reg_lambda: float | None = None,
+        random_state: object = None,
+        max_bins: int | None = None,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
         max_depth = _validate_max_depth(max_depth)
@@ -1001,6 +1008,13 @@ class _GBMEstimatorCore(
         self.benchmark_split_penalty = _validate_benchmark_split_penalty(
             benchmark_split_penalty
         )
+        self.num_leaves = num_leaves
+        self.subsample = subsample
+        self.colsample_bytree = colsample_bytree
+        self.reg_alpha = reg_alpha
+        self.reg_lambda = reg_lambda
+        self.random_state = random_state
+        self.max_bins = max_bins
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -1108,6 +1122,13 @@ class _GBMEstimatorCore(
         benchmark_mode: str = "none",
         benchmark_budget: object = 0.0,
         benchmark_split_penalty: object = 0.0,
+        num_leaves: int | None = None,
+        subsample: float | None = None,
+        colsample_bytree: float | None = None,
+        reg_alpha: float | None = None,
+        reg_lambda: float | None = None,
+        random_state: object = None,
+        max_bins: int | None = None,
     ) -> None:
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -1195,6 +1216,13 @@ class _GBMEstimatorCore(
         self.benchmark_mode = benchmark_mode
         self.benchmark_budget = benchmark_budget
         self.benchmark_split_penalty = benchmark_split_penalty
+        self.num_leaves = num_leaves
+        self.subsample = subsample
+        self.colsample_bytree = colsample_bytree
+        self.reg_alpha = reg_alpha
+        self.reg_lambda = reg_lambda
+        self.random_state = random_state
+        self.max_bins = max_bins
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -1394,6 +1422,13 @@ class _GBMEstimatorCore(
             "benchmark_mode": self.benchmark_mode,
             "benchmark_budget": self.benchmark_budget,
             "benchmark_split_penalty": self.benchmark_split_penalty,
+            "num_leaves": self.num_leaves,
+            "subsample": self.subsample,
+            "colsample_bytree": self.colsample_bytree,
+            "reg_alpha": self.reg_alpha,
+            "reg_lambda": self.reg_lambda,
+            "random_state": self.random_state,
+            "max_bins": self.max_bins,
         }
 
     def _validate_parameter_updates(self, **params: object) -> "_GBMEstimatorCore":
@@ -1485,6 +1520,13 @@ class _GBMEstimatorCore(
             "benchmark_mode",
             "benchmark_budget",
             "benchmark_split_penalty",
+            "num_leaves",
+            "subsample",
+            "colsample_bytree",
+            "reg_alpha",
+            "reg_lambda",
+            "random_state",
+            "max_bins",
         }
         unknown = sorted(set(params) - allowed)
         if unknown:
@@ -1626,6 +1668,17 @@ class _GBMEstimatorCore(
             self.benchmark_split_penalty = _validate_benchmark_split_penalty(
                 params["benchmark_split_penalty"]
             )
+        for _alias_name in (
+            "num_leaves",
+            "subsample",
+            "colsample_bytree",
+            "reg_alpha",
+            "reg_lambda",
+            "random_state",
+            "max_bins",
+        ):
+            if _alias_name in params:
+                setattr(self, _alias_name, params[_alias_name])
 
         if "row_subsample" in params:
             row_subsample = float(params["row_subsample"])
@@ -2194,6 +2247,57 @@ class _GBMEstimatorCore(
             **_GBMEstimatorCore.get_params(self, deep=False)
         )
 
+    @contextlib.contextmanager
+    def _applied_alias_overrides(self):
+        """Temporarily map LightGBM/XGBoost/sklearn migration aliases onto canonical attributes during fit."""
+        if getattr(self, "_alias_overrides_active", False):
+            yield
+            return
+        alias_specs = (
+            ("num_leaves", "max_leaves", None),
+            ("subsample", "row_subsample", 1.0),
+            ("colsample_bytree", "col_subsample", 1.0),
+            ("reg_alpha", "lambda_l1", 0.0),
+            ("reg_lambda", "lambda_l2", 0.0),
+            ("random_state", "seed", 0),
+            ("max_bins", "continuous_binning_max_bins", 256),
+        )
+        saved: dict[str, object] = {}
+        try:
+            for alias_name, canonical_name, default_val in alias_specs:
+                alias_val = getattr(self, alias_name, None)
+                if alias_val is None:
+                    continue
+                if alias_name == "random_state":
+                    if isinstance(alias_val, np.random.RandomState):
+                        resolved: object = int(alias_val.randint(0, 2**31 - 1))
+                    elif isinstance(alias_val, np.random.Generator):
+                        resolved = int(alias_val.integers(0, 2**31 - 1))
+                    elif isinstance(alias_val, (int, np.integer)) and not isinstance(
+                        alias_val, (bool, np.bool_)
+                    ):
+                        resolved = int(alias_val)
+                    else:
+                        raise ValueError(
+                            "random_state must be an integer, RandomState, Generator, or None"
+                        )
+                else:
+                    resolved = alias_val
+                current = getattr(self, canonical_name)
+                if current != default_val and current != resolved:
+                    raise ValueError(
+                        f"cannot specify both '{alias_name}' ({alias_val!r}) and "
+                        f"'{canonical_name}' ({current!r}) with conflicting values"
+                    )
+                saved[canonical_name] = current
+                setattr(self, canonical_name, resolved)
+            self._alias_overrides_active = True
+            yield
+        finally:
+            self.__dict__.pop("_alias_overrides_active", None)
+            for canonical_name, original in saved.items():
+                setattr(self, canonical_name, original)
+
     def fit(
         self,
         X: object,
@@ -2238,7 +2342,11 @@ class _GBMEstimatorCore(
         and ``benchmark_split_penalty``. Not needed at prediction time.
         """
         callbacks = validate_callbacks(callbacks)
-        with fit_budget(time_limit), fit_callbacks(self, callbacks):
+        X = self._coerce_sparse_matrix(X)
+        if eval_set is not None:
+            eval_X, eval_y = eval_set
+            eval_set = (self._coerce_sparse_matrix(eval_X), eval_y)
+        with self._applied_alias_overrides(), fit_budget(time_limit), fit_callbacks(self, callbacks):
             try:
                 return self._fit_with_auto_rounds(
                     X, y,
@@ -2371,6 +2479,18 @@ class _GBMEstimatorCore(
                 # Without eval_set, early_stopping_rounds only set the holdout's
                 # patience; with no holdout there is nothing to stop on.
                 patience = None
+                if (
+                    self.training_policy == "auto"
+                    and targets is not None
+                    and len(targets) >= _auto_rounds.AUTO_MIN_ROWS
+                ):
+                    warnings.warn(
+                        "n_estimators='auto' fell back to 100 fixed rounds because "
+                        "holdout auto-rounds is not supported for this configuration; "
+                        "pass an explicit n_estimators or eval_set to control rounds.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
         else:
             rounds, patience = self.n_estimators, self.early_stopping_rounds
         with self._round_overrides(rounds, learning_rate, patience):
@@ -3413,6 +3533,15 @@ class _GBMEstimatorCore(
         _effective_max_depth = self._resolved_max_depth()
         # The engine stops every tree at depth 16 (``MAX_TREE_DEPTH`` in
         # alloygbm-core), so report the depth that is actually used.
+        if _effective_max_depth > _MAX_TREE_DEPTH:
+            import warnings
+
+            warnings.warn(
+                f"max_depth={_effective_max_depth} exceeds the maximum supported depth "
+                f"of {_MAX_TREE_DEPTH}; capping max_depth to {_MAX_TREE_DEPTH}.",
+                UserWarning,
+                stacklevel=3,
+            )
         self.max_depth_ = min(_effective_max_depth, _MAX_TREE_DEPTH)
         self._morph_config_: dict | None = None
         if self.training_mode == "morph":
@@ -4607,8 +4736,97 @@ class _GBMEstimatorCore(
         if best is not None and 0 <= int(best) < len(values):
             self.best_score_ = float(values[int(best)])
 
-    def predict(self, X: object) -> np.ndarray:
+    @property
+    def feature_importances_(self) -> np.ndarray:
+        """Normalized split-gain feature importances of shape ``(n_features_in_,)``."""
+        self._require_fitted()
+        if self._artifact_bytes is None:
+            raise RuntimeError("GBMRegressor native artifact is not available")
+        if self._native_predictor_handle is None:
+            self._predictor_needs_rebuild = False
+            self._native_predictor_handle = self._build_native_predictor_handle(
+                self._artifact_bytes
+            )
+            self._convert_predictor_thresholds_to_float()
+        raw_gains = np.asarray(
+            self._native_predictor_handle.gain_feature_importances(),
+            dtype=np.float64,
+        )
+        total = float(raw_gains.sum())
+        if total > 0.0:
+            return raw_gains / total
+        return np.zeros_like(raw_gains, dtype=np.float64)
+
+    def _predict_with_options(
+        self,
+        X: object,
+        *,
+        num_iteration: int | None = None,
+        raw: bool = False,
+    ) -> np.ndarray:
+        self._require_fitted()
+        if self._artifact_bytes is None:
+            raise RuntimeError("GBMRegressor native artifact is not available")
+        if num_iteration is not None:
+            if isinstance(num_iteration, (bool, np.bool_)) or not isinstance(
+                num_iteration, (int, np.integer)
+            ):
+                raise ValueError("num_iteration must be a non-negative integer or None")
+            num_iteration = int(num_iteration)
+            if num_iteration < 0:
+                raise ValueError("num_iteration must be >= 0")
+        # Lazily reconstruct the native predictor after pickle roundtrip.
+        if self._native_predictor_handle is None and getattr(
+            self, "_predictor_needs_rebuild", False
+        ):
+            self._predictor_needs_rebuild = False
+            self._native_predictor_handle = self._build_native_predictor_handle(
+                self._artifact_bytes
+            )
+            self._convert_predictor_thresholds_to_float()
+        # Convert native categorical columns to integer IDs before prediction.
+        X = self._apply_native_cat_mappings_for_predict(X)
+        X = self._validate_numeric_features(X)
+        if self._float_thresholds_converted:
+            candidate = self._native_matrix_fast_path_candidate(X)
+            if candidate is not None:
+                arr = np.ascontiguousarray(candidate, dtype=np.float32)
+                self._check_prediction_feature_count(arr.shape[1])
+                fn = getattr(
+                    self._native_predictor_handle, "predict_numpy_with_options", None
+                )
+                if callable(fn):
+                    return self._prediction_array(fn(arr, num_iteration, raw))
+            dense_payload = self._native_matrix_flat_payload(X)
+            if dense_payload is not None:
+                flat_values, row_count, feature_count = dense_payload
+                self._check_prediction_feature_count(feature_count)
+                fn = getattr(
+                    self._native_predictor_handle, "predict_dense_with_options", None
+                )
+                if callable(fn):
+                    return self._prediction_array(
+                        fn(flat_values, row_count, feature_count, num_iteration, raw)
+                    )
+        # Fallback: convert validated rows to contiguous float32 (quantized if needed)
+        rows = self._validate_rows(X)
+        if self._uses_continuous_binning and not self._float_thresholds_converted:
+            rows = self._quantize_rows_for_prediction(rows)
+        arr = np.ascontiguousarray(rows, dtype=np.float32)
+        self._check_prediction_feature_count(arr.shape[1])
+        fn = getattr(self._native_predictor_handle, "predict_numpy_with_options", None)
+        if callable(fn):
+            return self._prediction_array(fn(arr, num_iteration, raw))
+        raise RuntimeError("Native predictor does not support prediction with options")
+
+    def _predict_raw(self, X: object, *, num_iteration: int | None = None) -> np.ndarray:
+        """Predict raw margins (before post-transform such as sigmoid or exp)."""
+        return self._predict_with_options(X, num_iteration=num_iteration, raw=True)
+
+    def predict(self, X: object, *, num_iteration: int | None = None) -> np.ndarray:
         """Predict using the fitted native artifact."""
+        if num_iteration is not None:
+            return self._predict_with_options(X, num_iteration=num_iteration, raw=False)
         self._require_fitted()
         if self._artifact_bytes is None:
             raise RuntimeError("GBMRegressor native artifact is not available")
@@ -4932,6 +5150,8 @@ class _GBMEstimatorCore(
             tags.non_deterministic = not self.deterministic
         if hasattr(tags, "input_tags") and hasattr(tags.input_tags, "allow_nan"):
             tags.input_tags.allow_nan = True
+        if hasattr(tags, "input_tags") and hasattr(tags.input_tags, "sparse"):
+            tags.input_tags.sparse = True
         return tags
 
     def _more_tags(self):
