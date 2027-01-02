@@ -231,6 +231,8 @@ pub struct EraSplitConfig {
     pub min_active_eras: usize,
     pub boltzmann_beta: f32,
     pub directional_power: f32,
+    pub screen_top_q: Option<usize>,
+    pub max_depth: Option<usize>,
 }
 
 impl Default for EraSplitConfig {
@@ -241,6 +243,8 @@ impl Default for EraSplitConfig {
             min_active_eras: 2,
             boltzmann_beta: 0.0,
             directional_power: 1.0,
+            screen_top_q: None,
+            max_depth: None,
         }
     }
 }

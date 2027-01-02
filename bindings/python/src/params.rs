@@ -510,6 +510,8 @@ pub(crate) fn parse_era_split_config(
     era_split_min_eras: usize,
     era_split_beta: f32,
     era_split_directional_power: f32,
+    era_screen_top_q: Option<usize>,
+    era_max_depth: Option<usize>,
 ) -> PyResult<Option<EraSplitConfig>> {
     let mode = EraSplitMode::parse(era_split_mode)
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
@@ -522,5 +524,7 @@ pub(crate) fn parse_era_split_config(
         min_active_eras: era_split_min_eras,
         boltzmann_beta: era_split_beta,
         directional_power: era_split_directional_power,
+        screen_top_q: era_screen_top_q,
+        max_depth: era_max_depth,
     }))
 }

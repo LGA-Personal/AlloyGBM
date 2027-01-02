@@ -176,6 +176,13 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
                 "era_split_directional_power must be finite and > 0".to_string(),
             ));
         }
+        if let Some(q) = cfg.screen_top_q
+            && q < 1
+        {
+            return Err(CoreError::InvalidConfig(
+                "era_screen_top_q must be >= 1".to_string(),
+            ));
+        }
         if params.leaf_model == LeafModelKind::Linear {
             return Err(CoreError::InvalidConfig(
                 "era_split_mode is not supported with leaf_model='linear'".to_string(),

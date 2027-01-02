@@ -1042,6 +1042,7 @@ fn compact_and_uniform_layouts_choose_identical_splits_case(
             &node,
             &tiles,
             false,
+            false,
             include_grad_sq,
         )
         .expect("histograms");
@@ -1058,6 +1059,7 @@ fn compact_and_uniform_layouts_choose_identical_splits_case(
                 &gradients,
                 &node,
                 &split_tiles,
+                parallel,
                 parallel,
                 include_grad_sq,
             )
@@ -1281,6 +1283,7 @@ fn build_histograms_parallel_tiles_match_sequential() {
         &feature_tiles,
         false,
         false,
+        false,
     )
     .expect("sequential histograms should build");
     let parallel = CpuBackend::build_histograms_internal(
@@ -1288,6 +1291,7 @@ fn build_histograms_parallel_tiles_match_sequential() {
         &gradients,
         &node,
         &feature_tiles,
+        true,
         true,
         false,
     )
@@ -4541,17 +4545,10 @@ fn dominant_bin_histograms_match_direct_sums() {
                 hess[slot] += gradients[row as usize].hess;
                 count[slot] += 1;
             }
-            let dominant =
-                matrix.dominant_bins()[feature].map(|bin| usize::from(bin).min(slots - 1));
             assert_eq!(view.counts(), count.as_slice(), "feature {feature} counts");
             for slot in 0..slots {
-                if Some(slot) == dominant {
-                    assert!((view.grad_sums()[slot] - grad[slot]).abs() <= 1e-3);
-                    assert!((view.hess_sums()[slot] - hess[slot]).abs() <= 1e-3);
-                } else {
-                    assert_eq!(view.grad_sums()[slot].to_bits(), grad[slot].to_bits());
-                    assert_eq!(view.hess_sums()[slot].to_bits(), hess[slot].to_bits());
-                }
+                assert!((view.grad_sums()[slot] - grad[slot]).abs() <= 1e-3);
+                assert!((view.hess_sums()[slot] - hess[slot]).abs() <= 1e-3);
             }
         }
     }
@@ -4873,6 +4870,7 @@ fn era_splitting_prefers_persistent_feature_over_regime_spike() {
                 min_active_eras: 2,
                 boltzmann_beta: beta,
                 directional_power: 1.0,
+                ..EraSplitConfig::default()
             },
             min_split_gain: 0.0,
             monotone_constraints: &[],
@@ -4901,6 +4899,7 @@ fn era_splitting_prefers_persistent_feature_over_regime_spike() {
             min_active_eras: 2,
             boltzmann_beta: 0.0,
             directional_power: 1.0,
+            ..EraSplitConfig::default()
         },
         min_split_gain: 0.0,
         monotone_constraints: &[],
@@ -4986,6 +4985,7 @@ fn era_splitting_handles_categorical_and_missing_values() {
             min_active_eras: 2,
             boltzmann_beta: 0.0,
             directional_power: 1.0,
+            ..EraSplitConfig::default()
         },
         min_split_gain: 0.0,
         monotone_constraints: &[],
@@ -5101,6 +5101,7 @@ fn era_splitting_end_to_end_level_leaf_multiclass_and_determinism() {
                 min_active_eras: 2,
                 boltzmann_beta: 0.0,
                 directional_power: 1.5,
+                ..EraSplitConfig::default()
             }),
             ..TrainParams::default()
         };
@@ -5140,6 +5141,7 @@ fn era_splitting_end_to_end_level_leaf_multiclass_and_determinism() {
             min_active_eras: 2,
             boltzmann_beta: 0.0,
             directional_power: 1.0,
+            ..EraSplitConfig::default()
         }),
         ..TrainParams::default()
     };
@@ -5157,4 +5159,204 @@ fn era_splitting_end_to_end_level_leaf_multiclass_and_determinism() {
         )
         .expect("multiclass era split fit");
     assert_eq!(mc_summary.rounds_completed, 4);
+}
+
+#[test]
+fn row_parallel_float_histogram_is_bit_identical_across_threads() {
+    let rows = 20_000_usize;
+    let pool1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let pool4 = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+
+    for &features in &[1usize, 4, 20] {
+        // Test u8 columns (max_bin = 63) and u16 columns (max_bin = 300).
+        let bins_u8: Vec<u8> = (0..rows * features)
+            .map(|i| ((i * 37 + 13) % 64) as u8)
+            .collect();
+        let matrix_u8 = BinnedMatrix::new(rows, features, 63, bins_u8).expect("u8 matrix");
+
+        let bins_u16: Vec<u16> = (0..rows * features)
+            .map(|i| ((i * 197 + 17) % 301) as u16)
+            .collect();
+        let matrix_u16 =
+            BinnedMatrix::new_u16(rows, features, 300, 301, bins_u16).expect("u16 matrix");
+
+        let gradients: Vec<GradientPair> = (0..rows)
+            .map(|r| {
+                GradientPair::new(
+                    ((r as f32) * 0.173).sin() * 2.5,
+                    0.25 + ((r * 11) % 13) as f32 * 0.1,
+                )
+                .unwrap()
+            })
+            .collect();
+        let node = NodeSlice::new(0, (0..rows as u32).collect()).expect("node");
+        let tiles = vec![FeatureTile::new(0, features as u32).expect("tile")];
+
+        for (label, matrix) in [("u8", &matrix_u8), ("u16", &matrix_u16)] {
+            let h1 = pool1.install(|| {
+                CpuBackend
+                    .build_histograms_with_execution(
+                        matrix,
+                        &gradients,
+                        &node,
+                        &tiles,
+                        true,
+                        HistogramExecution::Parallel,
+                    )
+                    .unwrap()
+            });
+            let h4 = pool4.install(|| {
+                CpuBackend
+                    .build_histograms_with_execution(
+                        matrix,
+                        &gradients,
+                        &node,
+                        &tiles,
+                        true,
+                        HistogramExecution::Parallel,
+                    )
+                    .unwrap()
+            });
+            assert_eq!(h1.feature_count(), h4.feature_count());
+            for (v1, v4) in h1.features().zip(h4.features()) {
+                assert_eq!(v1.counts(), v4.counts(), "F={features} {label} counts");
+                for (a, b) in v1.grad_sums().iter().zip(v4.grad_sums()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "F={features} {label} grad bits");
+                }
+                for (a, b) in v1.hess_sums().iter().zip(v4.hess_sums()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "F={features} {label} hess bits");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn era_screen_top_q_and_max_depth_behave_as_specified() {
+    use alloygbm_core::{EraSplitConfig, EraSplitMode};
+    use alloygbm_engine::EraSplitContext;
+
+    // Feature 0: spiky in era 0 (highest pooled gain, rejected by Directional).
+    // Feature 1: persistent across all eras (lower pooled gain, selected by Directional).
+    let num_eras = 10_usize;
+    let rows_per_era = 20_usize;
+    let rows = num_eras * rows_per_era;
+    let features = 2_usize;
+    let mut bins = Vec::with_capacity(rows * features);
+    let mut values = Vec::with_capacity(rows * features);
+    let mut gradients = Vec::with_capacity(rows);
+    let mut targets = Vec::with_capacity(rows);
+    let mut eras = Vec::with_capacity(rows);
+    let mut era_ids = Vec::with_capacity(rows);
+    for era in 0..num_eras {
+        let f0_eff = if era == 0 { 50.0_f32 } else { -2.0_f32 };
+        let f1_eff = 2.2_f32;
+        for r in 0..rows_per_era {
+            let f0 = if (r % 2) == 0 { 0_u8 } else { 1_u8 };
+            let f1 = if ((r / 2) % 2) == 0 { 0_u8 } else { 1_u8 };
+            let y =
+                (if f0 == 1 { f0_eff } else { -f0_eff }) + (if f1 == 1 { f1_eff } else { -f1_eff });
+            bins.extend([f0, f1]);
+            values.extend([f0 as f32, f1 as f32]);
+            gradients.push(GradientPair {
+                grad: -y,
+                hess: 1.0,
+            });
+            targets.push(y);
+            eras.push(era as u8);
+            era_ids.push(era as i64);
+        }
+    }
+    let matrix = BinnedMatrix::new(rows, features, 1, bins).expect("matrix");
+    let row_indices = (0..rows as u32).collect::<Vec<_>>();
+    let node = NodeSlice::new(0, row_indices.clone()).expect("node");
+    let tiles = vec![FeatureTile::new(0, features as u32).expect("tile")];
+    let hist = CpuBackend
+        .build_histograms(&matrix, &gradients, &node, &tiles)
+        .expect("hist");
+
+    let run_with_q = |screen_top_q: Option<usize>| {
+        let ctx = EraSplitContext {
+            binned_matrix: &matrix,
+            gradients: &gradients,
+            row_indices: &row_indices,
+            era_buckets: &eras,
+            num_buckets: num_eras,
+            config: EraSplitConfig {
+                mode: EraSplitMode::Directional,
+                max_buckets: 64,
+                min_active_eras: 2,
+                boltzmann_beta: 0.0,
+                directional_power: 1.0,
+                screen_top_q,
+                max_depth: None,
+            },
+            min_split_gain: 0.0,
+            monotone_constraints: &[],
+        };
+        CpuBackend
+            .best_split_era(
+                &hist,
+                SplitSelectionOptions::default(),
+                &[],
+                &[],
+                &ctx,
+                None,
+            )
+            .unwrap()
+    };
+
+    // Exact (None) and screen_top_q=Some(2) both pick persistent feature 1.
+    let exact = run_with_q(None).expect("exact split");
+    let top2 = run_with_q(Some(2)).expect("top2 split");
+    assert_eq!(exact.feature_index, 1);
+    assert_eq!(top2.feature_index, 1);
+    assert_eq!(top2.gain.to_bits(), exact.gain.to_bits());
+
+    // screen_top_q=Some(1) keeps only feature 0 (highest pooled gain), which
+    // Directional rejects, yielding None.
+    assert!(run_with_q(Some(1)).is_none());
+
+    // era_max_depth=Some(0) matches standard pooled training byte-identically.
+    let dataset = TrainingDataset {
+        matrix: DatasetMatrix::new(rows, features, values).expect("dm"),
+        targets,
+        sample_weights: None,
+        time_index: None,
+        group_id: None,
+        factor_exposures: None,
+    };
+    let pooled_bytes = Trainer::new(TrainParams {
+        max_depth: 3,
+        seed: 7,
+        ..TrainParams::default()
+    })
+    .unwrap()
+    .fit_iterations(&dataset, &matrix, &CpuBackend, &SquaredErrorObjective, 3)
+    .unwrap()
+    .to_artifact_bytes()
+    .unwrap();
+    let gated_zero_bytes = Trainer::new(TrainParams {
+        max_depth: 3,
+        seed: 7,
+        era_split_config: Some(EraSplitConfig {
+            mode: EraSplitMode::Directional,
+            max_depth: Some(0),
+            ..EraSplitConfig::default()
+        }),
+        ..TrainParams::default()
+    })
+    .unwrap()
+    .with_era_ids(era_ids)
+    .fit_iterations(&dataset, &matrix, &CpuBackend, &SquaredErrorObjective, 3)
+    .unwrap()
+    .to_artifact_bytes()
+    .unwrap();
+    assert_eq!(pooled_bytes, gated_zero_bytes);
 }

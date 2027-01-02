@@ -491,6 +491,33 @@ impl HistogramBundle {
         Ok(())
     }
 
+    /// Element-wise add another bundle with matching layout into `self`.
+    pub fn add_in_place(&mut self, other: &Self) -> CoreResult<()> {
+        if self.feature_indices != other.feature_indices
+            || self.offsets != other.offsets
+            || self.has_grad_sq_sums() != other.has_grad_sq_sums()
+        {
+            return Err(CoreError::Validation(
+                "cannot sum histograms with different layouts".to_string(),
+            ));
+        }
+        for (dst, &src) in self.grad_sums.iter_mut().zip(&other.grad_sums) {
+            *dst += src;
+        }
+        for (dst, &src) in self.hess_sums.iter_mut().zip(&other.hess_sums) {
+            *dst += src;
+        }
+        if let (Some(dst_sq), Some(src_sq)) = (&mut self.grad_sq_sums, &other.grad_sq_sums) {
+            for (dst, &src) in dst_sq.iter_mut().zip(src_sq) {
+                *dst += src;
+            }
+        }
+        for (dst, &src) in self.counts.iter_mut().zip(&other.counts) {
+            *dst += src;
+        }
+        Ok(())
+    }
+
     /// Reserve room for `additional` more bins in every column, so later
     /// appends do not reallocate.
     pub fn reserve_bins(&mut self, additional: usize) {

@@ -64,6 +64,18 @@ thread_local! {
 /// costs a membership lookup on top of the work a node row costs.
 const SPARSE_WALK_COST: usize = 3;
 
+/// Number of interleaved bin copies used by the float histogram kernel to break
+/// same-bin FP store-to-load latency on large nodes.
+const FLOAT_INTERLEAVE_COPIES: usize = 4;
+const FLOAT_INTERLEAVE_MIN_ROWS: usize = 256;
+const FLOAT_INTERLEAVE_MAX_BINS: usize = 1_024;
+
+/// Fixed chunking parameters for deterministic row-parallel histogram builds.
+/// Chunk boundaries are independent of thread count so results are bit-identical
+/// across `n_jobs`.
+const ROW_PARALLEL_MIN_ROWS: usize = 16_384;
+const ROW_PARALLEL_CHUNK_ROWS: usize = 8_192;
+
 /// Identifies one histogram build, so a thread's [`RowPositions`] knows
 /// whether it already holds that node's rows. Starts at 1: 0 marks a row
 /// stamped by no build.
@@ -291,6 +303,54 @@ impl CpuBackend {
         }
     }
 
+    /// Accumulate into [`FLOAT_INTERLEAVE_COPIES`] copies of the feature's bins
+    /// to break same-bin FP store-to-load latency, then sum copies in fixed
+    /// order (`0 + 1 + 2 + 3`) into `scratch[..feature_bins]` for determinism.
+    #[inline(always)]
+    fn accumulate_column_interleaved<T: Copy + Into<usize>, const INCLUDE_GRAD_SQ: bool>(
+        column: &[T],
+        node_gradients: &[GradientPair],
+        row_indices: &[u32],
+        scratch: &mut [BinAccumulator],
+        feature_bins: usize,
+        slot_cap: usize,
+    ) {
+        let (copy0, rest) =
+            scratch[..feature_bins * FLOAT_INTERLEAVE_COPIES].split_at_mut(feature_bins);
+        let (copy1, rest) = rest.split_at_mut(feature_bins);
+        let (copy2, copy3) = rest.split_at_mut(feature_bins);
+        let mut rows = row_indices.chunks_exact(FLOAT_INTERLEAVE_COPIES);
+        let mut grads = node_gradients.chunks_exact(FLOAT_INTERLEAVE_COPIES);
+        for (r, g) in (&mut rows).zip(&mut grads) {
+            let b0 = column[r[0] as usize].into().min(slot_cap);
+            let b1 = column[r[1] as usize].into().min(slot_cap);
+            let b2 = column[r[2] as usize].into().min(slot_cap);
+            let b3 = column[r[3] as usize].into().min(slot_cap);
+            Self::accumulate_slot::<INCLUDE_GRAD_SQ>(&mut copy0[b0], g[0]);
+            Self::accumulate_slot::<INCLUDE_GRAD_SQ>(&mut copy1[b1], g[1]);
+            Self::accumulate_slot::<INCLUDE_GRAD_SQ>(&mut copy2[b2], g[2]);
+            Self::accumulate_slot::<INCLUDE_GRAD_SQ>(&mut copy3[b3], g[3]);
+        }
+        Self::accumulate_column::<T, INCLUDE_GRAD_SQ>(
+            column,
+            grads.remainder(),
+            rows.remainder(),
+            copy0,
+            slot_cap,
+        );
+        for bin in 0..feature_bins {
+            let dst = &mut copy0[bin];
+            for src in [&copy1[bin], &copy2[bin], &copy3[bin]] {
+                dst.grad += src.grad;
+                dst.hess += src.hess;
+                if INCLUDE_GRAD_SQ {
+                    dst.grad_sq += src.grad_sq;
+                }
+                dst.count += src.count;
+            }
+        }
+    }
+
     /// [`Self::accumulate_column`] for a feature with a dominant bin: rows in
     /// `skip_slot` are left out, so that slot stays empty here and is filled
     /// in from the node totals afterwards.
@@ -495,22 +555,58 @@ impl CpuBackend {
                             );
                         }
                         (Some(BinColumn::U8(column)), None) => {
-                            Self::accumulate_column::<u8, INCLUDE_GRAD_SQ>(
-                                column,
-                                node_gradients,
-                                &node.row_indices,
-                                &mut arena.scratch,
-                                slot_cap,
-                            )
+                            if node.row_indices.len() >= FLOAT_INTERLEAVE_MIN_ROWS
+                                && feature_bins <= FLOAT_INTERLEAVE_MAX_BINS
+                            {
+                                let needed = feature_bins * FLOAT_INTERLEAVE_COPIES;
+                                if arena.scratch.len() < needed {
+                                    arena.scratch.resize(needed, BinAccumulator::default());
+                                }
+                                arena.scratch[feature_bins..needed].fill(BinAccumulator::default());
+                                Self::accumulate_column_interleaved::<u8, INCLUDE_GRAD_SQ>(
+                                    column,
+                                    node_gradients,
+                                    &node.row_indices,
+                                    &mut arena.scratch,
+                                    feature_bins,
+                                    slot_cap,
+                                );
+                            } else {
+                                Self::accumulate_column::<u8, INCLUDE_GRAD_SQ>(
+                                    column,
+                                    node_gradients,
+                                    &node.row_indices,
+                                    &mut arena.scratch,
+                                    slot_cap,
+                                );
+                            }
                         }
                         (Some(BinColumn::U16(column)), None) => {
-                            Self::accumulate_column::<u16, INCLUDE_GRAD_SQ>(
-                                column,
-                                node_gradients,
-                                &node.row_indices,
-                                &mut arena.scratch,
-                                slot_cap,
-                            )
+                            if node.row_indices.len() >= FLOAT_INTERLEAVE_MIN_ROWS
+                                && feature_bins <= FLOAT_INTERLEAVE_MAX_BINS
+                            {
+                                let needed = feature_bins * FLOAT_INTERLEAVE_COPIES;
+                                if arena.scratch.len() < needed {
+                                    arena.scratch.resize(needed, BinAccumulator::default());
+                                }
+                                arena.scratch[feature_bins..needed].fill(BinAccumulator::default());
+                                Self::accumulate_column_interleaved::<u16, INCLUDE_GRAD_SQ>(
+                                    column,
+                                    node_gradients,
+                                    &node.row_indices,
+                                    &mut arena.scratch,
+                                    feature_bins,
+                                    slot_cap,
+                                );
+                            } else {
+                                Self::accumulate_column::<u16, INCLUDE_GRAD_SQ>(
+                                    column,
+                                    node_gradients,
+                                    &node.row_indices,
+                                    &mut arena.scratch,
+                                    slot_cap,
+                                );
+                            }
                         }
                         (None, _) => {
                             for (position, &row_index) in node.row_indices.iter().enumerate() {
@@ -858,6 +954,7 @@ impl CpuBackend {
         node: &NodeSlice,
         feature_tiles: &[FeatureTile],
         parallel_tiles: bool,
+        allow_parallel_rows: bool,
         include_grad_sq: bool,
     ) -> EngineResult<HistogramBundle> {
         if gradients.len() != binned_matrix.row_count {
@@ -883,6 +980,7 @@ impl CpuBackend {
             node,
             feature_tiles,
             parallel_tiles,
+            allow_parallel_rows,
             include_grad_sq,
         )
     }
@@ -895,6 +993,7 @@ impl CpuBackend {
         node: &NodeSlice,
         feature_tiles: &[FeatureTile],
         parallel_tiles: bool,
+        allow_parallel_rows: bool,
         include_grad_sq: bool,
     ) -> EngineResult<HistogramBundle> {
         let bin_count = binned_matrix.max_bin as usize + 1;
@@ -916,6 +1015,122 @@ impl CpuBackend {
             });
         let sparse_node = sparse_node.as_ref();
         let total_bins = Self::node_bundle_bins(binned_matrix, feature_tiles, bin_count);
+
+        // Deterministic fixed-chunk row splitting for large dense col-major nodes.
+        // The same chunk boundaries and chunk reduction order are used whether
+        // executing in parallel or sequentially, so histograms are bit-identical
+        // across n_jobs and tile counts.
+        let use_row_chunks = node.row_indices.len() >= ROW_PARALLEL_MIN_ROWS
+            && binned_matrix.feature_bundle_map().is_none()
+            && binned_matrix.has_col_major()
+            && sparse_node.is_none();
+        if use_row_chunks {
+            let num_threads = rayon::current_num_threads();
+            let parallel_rows =
+                allow_parallel_rows && num_threads > 1 && feature_tiles.len() < num_threads;
+            let row_chunks: Vec<(&[u32], &[GradientPair])> = node
+                .row_indices
+                .chunks(ROW_PARALLEL_CHUNK_ROWS)
+                .zip(node_gradients.chunks(ROW_PARALLEL_CHUNK_ROWS))
+                .collect();
+            if parallel_rows {
+                let mut chunk_bundles = row_chunks
+                    .par_iter()
+                    .map(|&(chunk_rows, chunk_grads)| {
+                        let chunk_node = NodeSlice {
+                            node_id: node.node_id,
+                            row_indices: chunk_rows.to_vec(),
+                        };
+                        let mut bundle: Option<HistogramBundle> = None;
+                        for tile in feature_tiles {
+                            Self::build_tile_then(
+                                binned_matrix,
+                                chunk_grads,
+                                &chunk_node,
+                                tile,
+                                bin_count,
+                                include_grad_sq,
+                                None,
+                                |arena, start_feature| {
+                                    match &mut bundle {
+                                        Some(existing) => {
+                                            arena.append_onto(existing, start_feature)?
+                                        }
+                                        None => {
+                                            let mut created =
+                                                arena.to_bundle(node.node_id, start_feature)?;
+                                            created.reserve_bins(
+                                                total_bins
+                                                    .saturating_sub(created.total_bin_count()),
+                                            );
+                                            bundle = Some(created);
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                        }
+                        Ok(bundle.expect("feature tiles are non-empty"))
+                    })
+                    .collect::<EngineResult<Vec<_>>>()?;
+                let mut acc = chunk_bundles
+                    .drain(..1)
+                    .next()
+                    .expect("row chunks are non-empty");
+                for chunk in &chunk_bundles {
+                    acc.add_in_place(chunk).map_err(EngineError::from)?;
+                }
+                return Ok(acc);
+            }
+            let build_tile_chunked = |tile: &FeatureTile| -> EngineResult<HistogramBundle> {
+                let mut acc: Option<HistogramBundle> = None;
+                for &(chunk_rows, chunk_grads) in &row_chunks {
+                    let chunk_node = NodeSlice {
+                        node_id: node.node_id,
+                        row_indices: chunk_rows.to_vec(),
+                    };
+                    let chunk_bundle = Self::build_feature_histograms_for_tile(
+                        binned_matrix,
+                        chunk_grads,
+                        &chunk_node,
+                        tile,
+                        bin_count,
+                        include_grad_sq,
+                        None,
+                    )?;
+                    match &mut acc {
+                        Some(existing) => existing
+                            .add_in_place(&chunk_bundle)
+                            .map_err(EngineError::from)?,
+                        None => acc = Some(chunk_bundle),
+                    }
+                }
+                Ok(acc.expect("row chunks are non-empty"))
+            };
+            let mut per_tile_histograms = if parallel_tiles {
+                feature_tiles
+                    .par_iter()
+                    .map(build_tile_chunked)
+                    .collect::<Vec<_>>()
+            } else {
+                feature_tiles
+                    .iter()
+                    .map(build_tile_chunked)
+                    .collect::<Vec<_>>()
+            };
+            let mut histograms = per_tile_histograms
+                .drain(..1)
+                .next()
+                .expect("feature tiles are non-empty")?;
+            histograms.reserve_bins(total_bins.saturating_sub(histograms.total_bin_count()));
+            for tile_histograms in per_tile_histograms {
+                histograms
+                    .append(tile_histograms?)
+                    .map_err(EngineError::from)?;
+            }
+            return Ok(histograms);
+        }
+
         if parallel_tiles {
             let mut per_tile_histograms = feature_tiles
                 .par_iter()

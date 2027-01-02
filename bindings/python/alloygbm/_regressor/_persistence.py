@@ -114,6 +114,10 @@ class _PersistenceMixin:
             self.era_split_beta = 0.0
         if not hasattr(self, "era_split_directional_power"):
             self.era_split_directional_power = 1.0
+        if not hasattr(self, "era_screen_top_q"):
+            self.era_screen_top_q = None
+        if not hasattr(self, "era_max_depth"):
+            self.era_max_depth = None
         if not hasattr(self, "benchmark_mode"):
             self.benchmark_mode = "none"
         if not hasattr(self, "benchmark_budget"):

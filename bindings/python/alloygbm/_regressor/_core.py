@@ -448,6 +448,22 @@ def _validate_era_split_directional_power(value: object) -> float:
     return power
 
 
+def _validate_era_screen_top_q(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or int(value) < 1:
+        raise ValueError("era_screen_top_q must be None or an integer >= 1")
+    return int(value)
+
+
+def _validate_era_max_depth(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or int(value) < 0:
+        raise ValueError("era_max_depth must be None or an integer >= 0")
+    return int(value)
+
+
 def _validate_n_jobs(value: object) -> int | None:
     if value is None:
         return None
@@ -580,6 +596,8 @@ class _GBMEstimatorCore(
         era_split_min_eras: int = 2,
         era_split_beta: float = 0.0,
         era_split_directional_power: float = 1.0,
+        era_screen_top_q: int | None = None,
+        era_max_depth: int | None = None,
         categorical_encoding_folds: int = 5,
         benchmark_mode: str = "none",
         benchmark_budget: object = 0.0,
@@ -993,6 +1011,8 @@ class _GBMEstimatorCore(
         self.era_split_directional_power = _validate_era_split_directional_power(
             era_split_directional_power
         )
+        self.era_screen_top_q = _validate_era_screen_top_q(era_screen_top_q)
+        self.era_max_depth = _validate_era_max_depth(era_max_depth)
         self.categorical_encoding_folds = _validate_categorical_encoding_folds(
             categorical_encoding_folds
         )
@@ -1104,6 +1124,8 @@ class _GBMEstimatorCore(
         era_split_min_eras: int = 2,
         era_split_beta: float = 0.0,
         era_split_directional_power: float = 1.0,
+        era_screen_top_q: int | None = None,
+        era_max_depth: int | None = None,
         categorical_encoding_folds: int = 5,
         benchmark_mode: str = "none",
         benchmark_budget: object = 0.0,
@@ -1191,6 +1213,8 @@ class _GBMEstimatorCore(
         self.era_split_min_eras = era_split_min_eras
         self.era_split_beta = era_split_beta
         self.era_split_directional_power = era_split_directional_power
+        self.era_screen_top_q = era_screen_top_q
+        self.era_max_depth = era_max_depth
         self.categorical_encoding_folds = categorical_encoding_folds
         self.benchmark_mode = benchmark_mode
         self.benchmark_budget = benchmark_budget
@@ -1297,6 +1321,8 @@ class _GBMEstimatorCore(
             f"era_split_min_eras={self.era_split_min_eras}, "
             f"era_split_beta={self.era_split_beta}, "
             f"era_split_directional_power={self.era_split_directional_power}, "
+            f"era_screen_top_q={self.era_screen_top_q}, "
+            f"era_max_depth={self.era_max_depth}, "
             f"categorical_encoding_folds={self.categorical_encoding_folds}, "
             f"benchmark_mode='{self.benchmark_mode}', "
             f"benchmark_budget={self.benchmark_budget!r}, "
@@ -1390,6 +1416,8 @@ class _GBMEstimatorCore(
             "era_split_min_eras": self.era_split_min_eras,
             "era_split_beta": self.era_split_beta,
             "era_split_directional_power": self.era_split_directional_power,
+            "era_screen_top_q": self.era_screen_top_q,
+            "era_max_depth": self.era_max_depth,
             "categorical_encoding_folds": self.categorical_encoding_folds,
             "benchmark_mode": self.benchmark_mode,
             "benchmark_budget": self.benchmark_budget,
@@ -1481,6 +1509,8 @@ class _GBMEstimatorCore(
             "era_split_min_eras",
             "era_split_beta",
             "era_split_directional_power",
+            "era_screen_top_q",
+            "era_max_depth",
             "categorical_encoding_folds",
             "benchmark_mode",
             "benchmark_budget",
@@ -1614,6 +1644,12 @@ class _GBMEstimatorCore(
             self.era_split_directional_power = _validate_era_split_directional_power(
                 params["era_split_directional_power"]
             )
+        if "era_screen_top_q" in params:
+            self.era_screen_top_q = _validate_era_screen_top_q(
+                params["era_screen_top_q"]
+            )
+        if "era_max_depth" in params:
+            self.era_max_depth = _validate_era_max_depth(params["era_max_depth"])
         if "categorical_encoding_folds" in params:
             self.categorical_encoding_folds = _validate_categorical_encoding_folds(
                 params["categorical_encoding_folds"]
@@ -2160,6 +2196,8 @@ class _GBMEstimatorCore(
             "era_split_min_eras",
             "era_split_beta",
             "era_split_directional_power",
+            "era_screen_top_q",
+            "era_max_depth",
         }
         for full_name, value in params.items():
             name, delimiter, nested_name = full_name.partition("__")
@@ -2669,6 +2707,8 @@ class _GBMEstimatorCore(
             "era_split_min_eras": int(self.era_split_min_eras),
             "era_split_beta": float(self.era_split_beta),
             "era_split_directional_power": float(self.era_split_directional_power),
+            "era_screen_top_q": self.era_screen_top_q,
+            "era_max_depth": self.era_max_depth,
             "eras": effective_eras,
         }
 
