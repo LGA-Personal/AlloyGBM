@@ -4,6 +4,11 @@
 
 ### Changed
 
+- Ranking validation uses its own query boundaries even when the training
+  and validation sets contain the same number of rows. Ranking objectives now
+  support sample weights. Pairwise objectives average the two document weights
+  for each pair, and listwise metrics weight queries by their mean row weight.
+
 - **Faster benchmark-orthogonal boosting and split-penalty search, same models.**
   With `benchmark_mode="leaf"` or `"both"`, the leaf projection writes the
   round's predictions during its single leaf-routing pass using a compact
