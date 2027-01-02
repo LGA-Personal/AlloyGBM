@@ -10,7 +10,9 @@ use rayon::prelude::*;
 
 mod quickscorer;
 pub mod soft;
-use quickscorer::{MIN_QUICKSCORER_ROWS, QuickScorerEnsemble, eval_dense_multiclass};
+use quickscorer::{
+    HybridQuickScorer, MIN_QUICKSCORER_ROWS, QuickScorerEnsemble, eval_dense_multiclass,
+};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -124,6 +126,121 @@ impl LinearLeafCompact {
             .extend(other.feature_means.iter().copied());
         self.feature_inv_stds
             .extend(other.feature_inv_stds.iter().copied());
+        self.merge_by_feature();
+    }
+
+    fn merge_by_feature(&mut self) {
+        let n = self.feature_indices.len();
+        if n <= 1 {
+            return;
+        }
+        let mut grouped: BTreeMap<usize, Vec<(f32, f32, f32)>> = BTreeMap::new();
+        let mut has_dup = false;
+        for slot in 0..n {
+            let fi = self.feature_indices[slot];
+            let w = self.weights[slot];
+            let mean = self.feature_means.get(slot).copied().unwrap_or(0.0);
+            let inv_std = self.feature_inv_stds.get(slot).copied().unwrap_or(1.0);
+            let entry = grouped.entry(fi).or_default();
+            if !entry.is_empty() {
+                has_dup = true;
+            }
+            entry.push((w, mean, inv_std));
+        }
+        if !has_dup {
+            return;
+        }
+
+        let mut weights = Vec::with_capacity(grouped.len());
+        let mut feature_indices = Vec::with_capacity(grouped.len());
+        let mut feature_means = Vec::with_capacity(grouped.len());
+        let mut feature_inv_stds = Vec::with_capacity(grouped.len());
+
+        for (fi, terms) in grouped {
+            if terms.len() == 1 {
+                let (w, mean, inv_std) = terms[0];
+                if w != 0.0 {
+                    feature_indices.push(fi);
+                    weights.push(w);
+                    feature_means.push(mean);
+                    feature_inv_stds.push(inv_std);
+                }
+                continue;
+            }
+
+            let (m0, s0) = (terms[0].1, terms[0].2);
+            let same_stats = terms
+                .iter()
+                .all(|&(_, m, s)| m.to_bits() == m0.to_bits() && s.to_bits() == s0.to_bits());
+            if same_stats {
+                let sum_w: f64 = terms.iter().map(|&(w, _, _)| f64::from(w)).sum();
+                let merged_w = sum_w as f32;
+                if merged_w != 0.0 {
+                    feature_indices.push(fi);
+                    weights.push(merged_w);
+                    feature_means.push(m0);
+                    feature_inv_stds.push(s0);
+                }
+                continue;
+            }
+
+            // Rewrite sum_i w_i * (x - mean_i) * inv_std_i as slope * (x - offset/slope) * 1.0
+            // so the term stays attached to `fi` and preserves the NaN/inf -> 0.0 policy.
+            let mut slope = 0.0_f64;
+            let mut offset = 0.0_f64;
+            let mut max_abs_slope = 0.0_f64;
+            for &(w, m, s) in &terms {
+                let ws = f64::from(w) * f64::from(s);
+                slope += ws;
+                offset += ws * f64::from(m);
+                max_abs_slope = max_abs_slope.max(ws.abs());
+            }
+            if slope == 0.0 && offset == 0.0 {
+                continue;
+            }
+
+            let merged_w = slope as f32;
+            let merged_mean = (offset / slope) as f32;
+            if slope != 0.0
+                && slope.abs() >= 1e-4 * max_abs_slope
+                && merged_w.is_finite()
+                && merged_mean.is_finite()
+            {
+                if merged_w != 0.0 {
+                    feature_indices.push(fi);
+                    weights.push(merged_w);
+                    feature_means.push(merged_mean);
+                    feature_inv_stds.push(1.0);
+                }
+            } else {
+                // Near-exact slope cancellation: group only by identical (mean, inv_std)
+                // to preserve precision and non-finite handling.
+                let mut by_stats: Vec<(f64, f32, f32)> = Vec::new();
+                for (w, m, s) in terms {
+                    if let Some(existing) = by_stats.iter_mut().find(|(_, em, es)| {
+                        em.to_bits() == m.to_bits() && es.to_bits() == s.to_bits()
+                    }) {
+                        existing.0 += f64::from(w);
+                    } else {
+                        by_stats.push((f64::from(w), m, s));
+                    }
+                }
+                for (sum_w, m, s) in by_stats {
+                    let w = sum_w as f32;
+                    if w != 0.0 {
+                        feature_indices.push(fi);
+                        weights.push(w);
+                        feature_means.push(m);
+                        feature_inv_stds.push(s);
+                    }
+                }
+            }
+        }
+
+        self.weights = weights;
+        self.feature_indices = feature_indices;
+        self.feature_means = feature_means;
+        self.feature_inv_stds = feature_inv_stds;
     }
 }
 
@@ -258,8 +375,8 @@ pub struct Predictor {
     /// Derived runtime caches populated lazily on the first batch of at least
     /// `MIN_QUICKSCORER_ROWS` rows; excluded from `PartialEq` because they
     /// contain `f32::NAN` sentinel thresholds.
-    quickscorer: OnceLock<Option<QuickScorerEnsemble>>,
-    class_quickscorers: OnceLock<Option<Vec<QuickScorerEnsemble>>>,
+    quickscorer: OnceLock<Option<HybridQuickScorer>>,
+    class_quickscorers: OnceLock<Option<Vec<HybridQuickScorer>>>,
     post_transform: PostTransformKind,
 }
 
@@ -590,14 +707,144 @@ fn build_class_quickscorers(
     class_trees: &[Vec<PredictorTree>],
     feature_count: usize,
     use_float_thresholds: bool,
-) -> Option<Vec<QuickScorerEnsemble>> {
+) -> Option<Vec<HybridQuickScorer>> {
     class_trees
         .iter()
-        .map(|trees| {
-            QuickScorerEnsemble::try_build(trees, feature_count, use_float_thresholds)
-                .filter(QuickScorerEnsemble::all_single_word)
-        })
+        .map(|trees| HybridQuickScorer::try_build(trees, feature_count, use_float_thresholds))
         .collect()
+}
+
+fn eval_hybrid_rows(
+    hqs: &HybridQuickScorer,
+    trees: &[PredictorTree],
+    rows: &[Vec<f32>],
+    baseline: f32,
+    use_float: bool,
+    post_transform: PostTransformKind,
+) -> Vec<f32> {
+    if hqs.fallback_tree_indices.is_empty() {
+        return hqs.qs.eval_rows(rows, baseline, post_transform);
+    }
+    hqs.eval_mixed(
+        rows.len(),
+        |r| &rows[r],
+        baseline,
+        post_transform,
+        |mut acc, range, row| {
+            for tree in &trees[range] {
+                acc += predict_tree_contribution(tree, row, use_float);
+            }
+            acc
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_hybrid_dense(
+    hqs: &HybridQuickScorer,
+    trees: &[PredictorTree],
+    values: &[f32],
+    row_count: usize,
+    feature_count: usize,
+    baseline: f32,
+    use_float: bool,
+    post_transform: PostTransformKind,
+) -> Vec<f32> {
+    if hqs.fallback_tree_indices.is_empty() {
+        return hqs
+            .qs
+            .eval_dense(values, row_count, feature_count, baseline, post_transform);
+    }
+    hqs.eval_mixed(
+        row_count,
+        |r| &values[r * feature_count..(r + 1) * feature_count],
+        baseline,
+        post_transform,
+        |mut acc, range, row| {
+            for tree in &trees[range] {
+                acc += predict_tree_contribution(tree, row, use_float);
+            }
+            acc
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_hybrid_dense_bytes(
+    hqs: &HybridQuickScorer,
+    trees: &[PredictorTree],
+    bytes: &[u8],
+    row_count: usize,
+    feature_count: usize,
+    baseline: f32,
+    use_float: bool,
+    post_transform: PostTransformKind,
+) -> Vec<f32> {
+    if hqs.fallback_tree_indices.is_empty() {
+        return hqs
+            .qs
+            .eval_dense_bytes(bytes, row_count, feature_count, baseline, post_transform);
+    }
+    // Decode bounded batches for the tree walker as well as QuickScorer.
+    let chunk_rows = (65_536 / feature_count).max(1);
+    let mut output = Vec::with_capacity(row_count);
+    let mut values = Vec::with_capacity(chunk_rows * feature_count);
+    for chunk in bytes.chunks(chunk_rows * feature_count * size_of::<f32>()) {
+        values.clear();
+        values.extend(
+            chunk
+                .chunks_exact(size_of::<f32>())
+                .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])),
+        );
+        output.extend(eval_hybrid_dense(
+            hqs,
+            trees,
+            &values,
+            values.len() / feature_count,
+            feature_count,
+            baseline,
+            use_float,
+            post_transform,
+        ));
+    }
+    output
+}
+
+fn eval_hybrid_dense_multiclass(
+    class_qs: &[HybridQuickScorer],
+    class_trees: &[Vec<PredictorTree>],
+    baselines: &[f32],
+    values: &[f32],
+    row_count: usize,
+    feature_count: usize,
+    use_float: bool,
+) -> Vec<f32> {
+    if class_qs.iter().all(|h| h.fallback_tree_indices.is_empty()) {
+        let qs_refs: Vec<&QuickScorerEnsemble> = class_qs.iter().map(|h| &h.qs).collect();
+        return eval_dense_multiclass(&qs_refs, baselines, values, row_count, feature_count);
+    }
+
+    let k = class_qs.len();
+    let mut output = vec![0.0; row_count * k];
+    for (class, hqs) in class_qs.iter().enumerate() {
+        let logits = eval_hybrid_dense(
+            hqs,
+            &class_trees[class],
+            values,
+            row_count,
+            feature_count,
+            baselines[class],
+            use_float,
+            PostTransformKind::Identity,
+        );
+        for (row, logit) in output.chunks_exact_mut(k).zip(logits) {
+            row[class] = logit;
+        }
+    }
+    for row in output.chunks_exact_mut(k) {
+        softmax_in_place(row);
+    }
+    output
 }
 
 impl Predictor {
@@ -606,23 +853,22 @@ impl Predictor {
         self.class_quickscorers = OnceLock::new();
     }
 
-    fn get_or_init_quickscorer(&self) -> Option<&QuickScorerEnsemble> {
+    fn get_or_init_quickscorer(&self) -> Option<&HybridQuickScorer> {
         self.quickscorer
             .get_or_init(|| {
                 if self.class_trees.is_some() {
                     return None;
                 }
-                QuickScorerEnsemble::try_build(
+                HybridQuickScorer::try_build(
                     &self.trees,
                     self.metadata.feature_names.len(),
                     self.use_float_thresholds,
                 )
-                .filter(QuickScorerEnsemble::all_single_word)
             })
             .as_ref()
     }
 
-    fn get_or_init_class_quickscorers(&self) -> Option<&[QuickScorerEnsemble]> {
+    fn get_or_init_class_quickscorers(&self) -> Option<&[HybridQuickScorer]> {
         self.class_quickscorers
             .get_or_init(|| {
                 let class_trees = self.class_trees.as_deref()?;
@@ -1128,9 +1374,16 @@ impl Predictor {
         }
 
         if rows.len() >= MIN_QUICKSCORER_ROWS
-            && let Some(qs) = self.get_or_init_quickscorer()
+            && let Some(hqs) = self.get_or_init_quickscorer()
         {
-            return Ok(qs.eval_rows(rows, self.baseline_prediction, self.post_transform));
+            return Ok(eval_hybrid_rows(
+                hqs,
+                &self.trees,
+                rows,
+                self.baseline_prediction,
+                self.use_float_thresholds,
+                self.post_transform,
+            ));
         }
 
         if should_parallel_predict_batch(rows.len(), self.trees.len()) {
@@ -1179,13 +1432,16 @@ impl Predictor {
         }
 
         if row_count >= MIN_QUICKSCORER_ROWS
-            && let Some(qs) = self.get_or_init_quickscorer()
+            && let Some(hqs) = self.get_or_init_quickscorer()
         {
-            return Ok(qs.eval_dense(
+            return Ok(eval_hybrid_dense(
+                hqs,
+                &self.trees,
                 values,
                 row_count,
                 feature_count,
                 self.baseline_prediction,
+                self.use_float_thresholds,
                 self.post_transform,
             ));
         }
@@ -1263,13 +1519,16 @@ impl Predictor {
             )));
         }
         if row_count >= MIN_QUICKSCORER_ROWS
-            && let Some(qs) = self.get_or_init_quickscorer()
+            && let Some(hqs) = self.get_or_init_quickscorer()
         {
-            return Ok(qs.eval_dense_bytes(
+            return Ok(eval_hybrid_dense_bytes(
+                hqs,
+                &self.trees,
                 bytes,
                 row_count,
                 feature_count,
                 self.baseline_prediction,
+                self.use_float_thresholds,
                 self.post_transform,
             ));
         }
@@ -1573,12 +1832,14 @@ impl Predictor {
         if row_count >= MIN_QUICKSCORER_ROWS
             && let Some(class_qs) = self.get_or_init_class_quickscorers()
         {
-            return Ok(eval_dense_multiclass(
+            return Ok(eval_hybrid_dense_multiclass(
                 class_qs,
+                class_trees,
                 baselines,
                 values,
                 row_count,
                 feature_count,
+                use_float,
             ));
         }
         let mut output = Vec::with_capacity(output_count);
@@ -4128,7 +4389,7 @@ mod tests {
     }
 
     #[test]
-    fn quickscorer_multiclass_mixed_eligibility_returns_none() {
+    fn quickscorer_multiclass_mixed_eligibility_handles_hybrid_and_short_class() {
         let make_tree = |categorical: bool| CompactPredictorTree {
             nodes: vec![CompactPredictorNode {
                 feature_index: 0,
@@ -4160,6 +4421,308 @@ mod tests {
 
         let mut cat_class = eligible_class.clone();
         cat_class[0] = make_tree(true);
-        assert!(build_class_quickscorers(&[eligible_class, cat_class], 2, false).is_none());
+        let hybrid = build_class_quickscorers(&[eligible_class, cat_class], 2, false)
+            .expect("19 eligible + 1 categorical should compile hybrid QuickScorer");
+        assert!(hybrid[0].fallback_tree_indices.is_empty());
+        assert_eq!(hybrid[1].fallback_tree_indices, vec![0]);
+    }
+
+    fn make_full_numeric_tree(depth: usize, feature_count: usize, seed: u64) -> PredictorTree {
+        let mut s = seed.wrapping_add(0x517C_C1B7_2722_0A95);
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s
+        };
+        fn build(
+            d: usize,
+            max_d: usize,
+            fc: usize,
+            next: &mut impl FnMut() -> u64,
+            nodes: &mut Vec<CompactPredictorNode>,
+        ) -> u32 {
+            let idx = nodes.len() as u32;
+            nodes.push(CompactPredictorNode {
+                feature_index: 0,
+                threshold_bin: 0.0,
+                left_child: NO_COMPACT_INDEX,
+                right_child: NO_COMPACT_INDEX,
+                left_leaf_value: 0.0,
+                right_leaf_value: 0.0,
+                categorical_index: NO_COMPACT_INDEX,
+                left_linear_index: NO_COMPACT_INDEX,
+                right_linear_index: NO_COMPACT_INDEX,
+                flags: 0,
+            });
+            let fi = (next() as usize % fc) as u32;
+            let thr = ((next() % 11) as f32) * 0.5 - 2.0;
+            let default_left = (next() & 1) != 0;
+            let (lc, ll) = if d + 1 < max_d {
+                (build(d + 1, max_d, fc, next, nodes), 0.0)
+            } else {
+                (NO_COMPACT_INDEX, ((next() % 101) as f32 - 50.0) * 0.011)
+            };
+            let (rc, rl) = if d + 1 < max_d {
+                (build(d + 1, max_d, fc, next, nodes), 0.0)
+            } else {
+                (NO_COMPACT_INDEX, ((next() % 101) as f32 - 50.0) * 0.013)
+            };
+            nodes[idx as usize] = CompactPredictorNode {
+                feature_index: fi,
+                threshold_bin: thr,
+                left_child: lc,
+                right_child: rc,
+                left_leaf_value: ll,
+                right_leaf_value: rl,
+                categorical_index: NO_COMPACT_INDEX,
+                left_linear_index: NO_COMPACT_INDEX,
+                right_linear_index: NO_COMPACT_INDEX,
+                flags: if default_left {
+                    NODE_FLAG_DEFAULT_LEFT
+                } else {
+                    0
+                },
+            };
+            idx
+        }
+        let mut nodes = Vec::new();
+        let root = build(0, depth, feature_count, &mut next, &mut nodes);
+        CompactPredictorTree {
+            nodes,
+            categorical_bitsets: Vec::new(),
+            linear_leaves: Vec::new(),
+            root_index: root,
+            tree_weight: 1.0,
+        }
+    }
+
+    fn make_categorical_tree(feature_index: u32, bitset: Vec<u8>) -> PredictorTree {
+        CompactPredictorTree {
+            nodes: vec![CompactPredictorNode {
+                feature_index,
+                threshold_bin: 0.0,
+                left_child: NO_COMPACT_INDEX,
+                right_child: NO_COMPACT_INDEX,
+                left_leaf_value: -0.23,
+                right_leaf_value: 0.31,
+                categorical_index: 0,
+                left_linear_index: NO_COMPACT_INDEX,
+                right_linear_index: NO_COMPACT_INDEX,
+                flags: NODE_FLAG_CATEGORICAL | NODE_FLAG_DEFAULT_LEFT,
+            }],
+            categorical_bitsets: vec![bitset],
+            linear_leaves: Vec::new(),
+            root_index: 0,
+            tree_weight: 1.0,
+        }
+    }
+
+    #[test]
+    fn hybrid_quickscorer_single_output_and_multiclass_match_compact_walker() {
+        let fc = 4;
+        let build_mixed = |seed_base: u64| -> Vec<PredictorTree> {
+            let mut trees: Vec<PredictorTree> = (0..20)
+                .map(|i| {
+                    let mut t = make_full_numeric_tree(3, fc, seed_base + i);
+                    t.tree_weight = if i % 4 == 0 { 0.65 } else { 1.0 };
+                    collapse_tree_branch_contributions(&mut t);
+                    t
+                })
+                .collect();
+            let mut cat1 = make_categorical_tree(0, vec![0b0000_0101]);
+            cat1.tree_weight = 0.8;
+            collapse_tree_branch_contributions(&mut cat1);
+            let mut deep = make_full_numeric_tree(7, fc, seed_base + 500);
+            deep.tree_weight = 0.55;
+            collapse_tree_branch_contributions(&mut deep);
+            let mut cat2 = make_categorical_tree(2, vec![0b0000_0010]);
+            cat2.tree_weight = 1.25;
+            collapse_tree_branch_contributions(&mut cat2);
+            trees.insert(3, cat1);
+            trees.insert(12, deep);
+            trees.push(cat2);
+            trees
+        };
+
+        let row_count = 32;
+        let data: Vec<f32> = (0..row_count)
+            .flat_map(|r| {
+                [
+                    if r % 9 == 0 {
+                        f32::NAN
+                    } else {
+                        (r % 5) as f32 - 1.0
+                    },
+                    (r % 7) as f32 * 0.5 - 1.5,
+                    if r % 11 == 0 {
+                        f32::NAN
+                    } else {
+                        (r % 4) as f32
+                    },
+                    (r % 6) as f32 - 2.0,
+                ]
+            })
+            .collect();
+        let row_vecs: Vec<Vec<f32>> = data.chunks(fc).map(<[f32]>::to_vec).collect();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_ne_bytes()).collect();
+
+        for objective in ["squared_error", "binary_crossentropy", "poisson"] {
+            let metadata = ModelMetadata {
+                format_version: MODEL_FORMAT_V1,
+                feature_names: (0..fc).map(|i| format!("f{i}")).collect(),
+                trained_device: Device::Cpu,
+                objective: objective.to_string(),
+                num_classes: None,
+            };
+            let mut p = Predictor::new(metadata);
+            p.baseline_prediction = 0.15;
+            p.trees = build_mixed(10);
+            p.use_float_thresholds = true;
+            p.reset_quickscorers();
+
+            let hqs = p
+                .get_or_init_quickscorer()
+                .expect("mixed model must build HybridQuickScorer");
+            assert_eq!(hqs.qs.num_trees(), 20);
+            assert_eq!(hqs.fallback_tree_indices, vec![3, 12, 22]);
+
+            let expected: Vec<f32> = row_vecs
+                .iter()
+                .map(|row| p.predict_row(row).unwrap())
+                .collect();
+            let actual_rows = p.predict_batch(&row_vecs).unwrap();
+            let actual_dense = p.predict_batch_dense(&data, row_count, fc).unwrap();
+            let actual_bytes = p.predict_batch_dense_bytes(&bytes, row_count, fc).unwrap();
+
+            assert_eq!(actual_rows, expected, "row batch: {objective}");
+            assert_eq!(actual_dense, expected, "dense batch: {objective}");
+            assert_eq!(actual_bytes, expected, "byte batch: {objective}");
+        }
+
+        // Multiclass hybrid parity
+        let k = 3;
+        let mc_meta = ModelMetadata {
+            format_version: MODEL_FORMAT_V1,
+            feature_names: (0..fc).map(|i| format!("f{i}")).collect(),
+            trained_device: Device::Cpu,
+            objective: "multiclass_softmax".to_string(),
+            num_classes: Some(k as u32),
+        };
+        let mut mc = Predictor::new(mc_meta);
+        mc.num_classes = Some(k);
+        mc.baseline_predictions = Some(vec![0.1, -0.2, 0.3]);
+        mc.class_trees = Some((0..k).map(|c| build_mixed(100 + c as u64 * 50)).collect());
+        mc.use_float_thresholds = true;
+        mc.reset_quickscorers();
+
+        let class_qs = mc
+            .get_or_init_class_quickscorers()
+            .expect("mixed multiclass model must build hybrid QuickScorers");
+        for hqs in class_qs {
+            assert_eq!(hqs.qs.num_trees(), 20);
+            assert_eq!(hqs.fallback_tree_indices, vec![3, 12, 22]);
+        }
+
+        let expected_mc = mc.predict_batch_multiclass(&row_vecs).unwrap();
+        let actual_mc = mc
+            .predict_batch_dense_multiclass(&data, row_count, fc)
+            .unwrap();
+        assert_eq!(actual_mc.len(), expected_mc.len());
+        assert_eq!(actual_mc, expected_mc);
+    }
+
+    #[test]
+    fn collapsed_pl_tree_merges_duplicate_features_and_preserves_predictions() {
+        // Depth-4 spine (4 internal nodes) where every ancestor and terminal leaf
+        // uses overlapping features [0, 1] with distinct (mean, inv_std).
+        let make_ll = |depth: usize| LinearLeafCompact {
+            intercept: 0.1 * (depth as f32 + 1.0),
+            weights: vec![0.25 + 0.05 * depth as f32, -0.15 - 0.03 * depth as f32],
+            feature_indices: vec![0, 1],
+            feature_means: vec![0.2 * depth as f32, -0.1 * depth as f32],
+            feature_inv_stds: vec![1.0 + 0.25 * depth as f32, 0.8 + 0.2 * depth as f32],
+        };
+
+        let raw_leaves: Vec<LinearLeafCompact> = (0..5).map(make_ll).collect();
+        let mut nodes = Vec::new();
+        for d in 0..4 {
+            nodes.push(CompactPredictorNode {
+                feature_index: (d % 2) as u32,
+                threshold_bin: d as f32 + 0.5,
+                left_child: if d < 3 {
+                    (d + 1) as u32
+                } else {
+                    NO_COMPACT_INDEX
+                },
+                right_child: NO_COMPACT_INDEX,
+                left_leaf_value: 0.0,
+                right_leaf_value: 0.05 * d as f32,
+                categorical_index: NO_COMPACT_INDEX,
+                left_linear_index: d as u32,
+                right_linear_index: if d == 3 { 4 } else { NO_COMPACT_INDEX },
+                flags: NODE_FLAG_DEFAULT_LEFT,
+            });
+        }
+        let tree_weight = 0.7_f32;
+        let mut tree = CompactPredictorTree {
+            nodes,
+            categorical_bitsets: Vec::new(),
+            linear_leaves: raw_leaves.clone(),
+            root_index: 0,
+            tree_weight,
+        };
+
+        // Compute uncollapsed reference sum along every possible path.
+        let uncollapsed_eval = |row: &[f32]| -> f32 {
+            let mut sum = 0.0_f32;
+            for d in 0..4 {
+                let go_left = if row[d % 2].is_nan() {
+                    true
+                } else {
+                    row[d % 2] < d as f32 + 0.5
+                };
+                if go_left {
+                    sum += tree_weight * raw_leaves[d].eval(row);
+                } else {
+                    sum += if d == 3 {
+                        tree_weight * raw_leaves[4].eval(row)
+                    } else {
+                        tree_weight * (0.05 * d as f32)
+                    };
+                    break;
+                }
+            }
+            sum
+        };
+
+        collapse_tree_branch_contributions(&mut tree);
+
+        // Uncollapsed depth-4 left terminal leaf would have 4 * 2 = 8 terms;
+        // merged leaf has at most 2 unique feature terms.
+        let terminal_left = tree.linear_leaf(tree.nodes[3].left_linear_index).unwrap();
+        assert_eq!(terminal_left.feature_indices.len(), 2);
+        assert!(terminal_left.feature_indices.len() < 8);
+        let terminal_right = tree.linear_leaf(tree.nodes[3].right_linear_index).unwrap();
+        assert_eq!(terminal_right.feature_indices.len(), 2);
+
+        let test_rows = [
+            [0.0_f32, 0.0],
+            [0.1, 0.2],
+            [1.0, 2.0],
+            [0.2, 3.0],
+            [0.1, 1.0],
+            [f32::NAN, 0.5],
+            [0.1, f32::NAN],
+            [f32::NAN, f32::NAN],
+        ];
+        for row in &test_rows {
+            let expected = uncollapsed_eval(row);
+            let actual = predict_tree_contribution(&tree, row, true);
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "row={row:?}: actual={actual} expected={expected}"
+            );
+        }
     }
 }

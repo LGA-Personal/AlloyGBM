@@ -15,6 +15,10 @@
   support sample weights. Pairwise objectives average the two document weights
   for each pair, and listwise metrics weight queries by their mean row weight.
 
+- Batch prediction can use QuickScorer on eligible trees within a mixed
+  ensemble while preserving the original tree summation order. Compaction
+  of piecewise-linear leaf terms can change the last bits of their predictions.
+
 - **Faster benchmark-orthogonal boosting and split-penalty search, same models.**
   With `benchmark_mode="leaf"` or `"both"`, the leaf projection writes the
   round's predictions during its single leaf-routing pass using a compact
@@ -1959,7 +1963,6 @@ when the new features are not opted into.
   RNG-driven dropouts are intentionally not persisted; new rounds
   start fresh dropout bookkeeping (matching the v0.10.0 binary path).
 
-### Changed
 
 - **`MultiLabelGBMRanker.__init__` accepts `multi_label_mode`.**
   Defaults to `"independent"`; `"joint"` opts into the new shared
