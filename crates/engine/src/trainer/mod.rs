@@ -1949,7 +1949,7 @@ impl Trainer {
                         round_split_options,
                         &self.params,
                         &controls,
-                                candidate_predictions,
+                                Some(candidate_predictions),
                         &self.params.feature_weights,
                                 &self.categorical_features,
                                 morph_tree_ctx,
@@ -1973,7 +1973,7 @@ impl Trainer {
                                 round_split_options,
                                 &self.params,
                                 &controls,
-                                candidate_predictions,
+                                Some(candidate_predictions),
                                 &self.params.feature_weights,
                                 &self.categorical_features,
                                 morph_tree_ctx,
@@ -3412,13 +3412,27 @@ impl Trainer {
             }
             // Benchmark-orthogonal boosting: steer the split search away from
             // benchmark directions the budget does not allow.
-            if let Some(state) = benchmark_state.as_ref() {
+            // The ensemble's benchmark exposure is fixed for the whole round,
+            // so it is computed once and shared by steering, the split
+            // penalty and the leaf projection.
+            let benchmark_exposure = benchmark_state
+                .as_ref()
+                .map(|state| state.exposure(&predictions));
+            if let (Some(state), Some(exposure)) =
+                (benchmark_state.as_ref(), benchmark_exposure.as_deref())
+            {
                 let round_lr = morph_state
                     .as_ref()
                     .map_or(self.params.learning_rate, |ms| {
                         ms.lr_for_iter(effective_round_index)
                     });
-                state.steer_gradients(round_index, &predictions, &mut gradient_buffer, round_lr)?;
+                state.steer_gradients(
+                    round_index,
+                    &predictions,
+                    exposure,
+                    &mut gradient_buffer,
+                    round_lr,
+                )?;
             }
             let grn_lambda = grn_round_lambda(
                 self.params.grn_strength,
@@ -3493,6 +3507,7 @@ impl Trainer {
                 state.split_round(
                     round_index,
                     &predictions,
+                    benchmark_exposure.as_deref()?,
                     round_lr,
                     gradients,
                     &root_row_indices,
@@ -3567,6 +3582,11 @@ impl Trainer {
                     )?;
                     let backend =
                         &QuantizedHistogramBackend::new(backend, gradients, quantized.as_ref());
+                    let builder_candidate = if requires_full_replay {
+                        None
+                    } else {
+                        Some(&mut candidate_predictions[..])
+                    };
                     Ok(if self.params.tree_growth == TreeGrowth::Leaf {
                         build_tree_leaf_wise(
                             backend,
@@ -3578,7 +3598,7 @@ impl Trainer {
                             round_split_options,
                             &self.params,
                             &controls,
-                            &mut candidate_predictions,
+                            builder_candidate,
                             &self.params.feature_weights,
                             &execution.categorical_features,
                             morph_tree_ctx,
@@ -3599,7 +3619,7 @@ impl Trainer {
                             round_split_options,
                             &self.params,
                             &controls,
-                            &mut candidate_predictions,
+                            builder_candidate,
                             &self.params.feature_weights,
                             &execution.categorical_features,
                             morph_tree_ctx,
@@ -3669,21 +3689,50 @@ impl Trainer {
                 )?;
             }
 
-            if let Some(state) = benchmark_state.as_ref()
+            // The projection also writes the full candidate predictions (the
+            // same values the replay below would produce), saving a second
+            // pass over the tree.
+            let mut candidate_written = false;
+            if let (Some(state), Some(exposure)) =
+                (benchmark_state.as_ref(), benchmark_exposure.as_deref())
                 && state.leaf_projection()
             {
-                state.project_round(
-                    &mut candidate_round_stumps,
-                    binned_matrix,
-                    gradients,
-                    &predictions,
-                    round_index,
-                    round_split_options.l2_lambda,
-                    controls.max_abs_leaf_value,
-                )?;
+                candidate_written = state
+                    .project_round(
+                        &mut candidate_round_stumps,
+                        binned_matrix,
+                        gradients,
+                        &predictions,
+                        exposure,
+                        &mut candidate_predictions,
+                        round_index,
+                        round_split_options.l2_lambda,
+                        controls.max_abs_leaf_value,
+                    )?
+                    .is_some();
             }
 
-            if requires_full_replay {
+            if candidate_written {
+                // Written by the leaf projection above. Debug builds check it
+                // against the replay it replaces, bit for bit.
+                if cfg!(debug_assertions) {
+                    let mut replayed = predictions.clone();
+                    apply_weighted_round_to_predictions(
+                        &mut replayed,
+                        binned_matrix,
+                        &candidate_round_stumps,
+                        raw_features_opt,
+                        1.0,
+                    )?;
+                    debug_assert!(
+                        replayed
+                            .iter()
+                            .zip(&candidate_predictions)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "benchmark projection candidate differs from the round replay"
+                    );
+                }
+            } else if requires_full_replay {
                 // DART and quantile leaf refinement replace builder-side
                 // candidate updates, so preserve their full replay lifecycle.
                 candidate_predictions.copy_from_slice(&predictions);
