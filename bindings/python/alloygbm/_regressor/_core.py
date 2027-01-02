@@ -2657,6 +2657,7 @@ class _GBMEstimatorCore(
             return self.multiclass_strategy
         supported = not (
             self.training_mode == "morph"
+            or self.path_smooth > 0.0
             or self.leaf_model == "linear"
             or self.leaf_solver == "dro"
             or self.neutralization == "split_penalty"

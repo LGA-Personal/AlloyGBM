@@ -106,6 +106,12 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         ));
     }
 
+    if params.path_smooth > 0.0 && params.leaf_model != LeafModelKind::Constant {
+        return Err(CoreError::InvalidConfig(
+            "path_smooth requires leaf_model='constant'".to_string(),
+        ));
+    }
+
     if !params.huber_delta.is_finite() || params.huber_delta <= 0.0 {
         return Err(CoreError::InvalidConfig(
             "huber_delta must be finite and > 0".to_string(),

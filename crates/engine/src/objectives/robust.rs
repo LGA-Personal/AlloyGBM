@@ -454,3 +454,51 @@ impl ObjectiveOps for AbsoluteErrorObjective {
         Ok((loss_sum / weight_sum) as f32)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn robust_gradients_match_loss_and_reusable_buffer() {
+        for objective in [
+            &HuberObjective::default() as &dyn ObjectiveOps,
+            &PseudoHuberObjective::default(),
+        ] {
+            let targets = [0.0; 3];
+            let predictions = [-2.0, 0.4, 3.0];
+            let weights = [2.0, 3.0, 0.0];
+            let gradients = objective
+                .compute_gradients(&predictions, &targets, Some(&weights))
+                .unwrap();
+            let mut reused = Vec::new();
+            objective
+                .compute_gradients_into(&predictions, &targets, Some(&weights), &mut reused)
+                .unwrap();
+            assert_eq!(reused, gradients);
+            let eps = 0.001;
+            for index in 0..targets.len() {
+                let mut upper = predictions;
+                let mut lower = predictions;
+                upper[index] += eps;
+                lower[index] -= eps;
+                let finite_difference = (objective.loss(&upper, &targets, Some(&weights)).unwrap()
+                    - objective.loss(&lower, &targets, Some(&weights)).unwrap())
+                    / (2.0 * eps);
+                assert!((finite_difference * 5.0 - gradients[index].grad).abs() < 0.001);
+                assert_eq!(gradients[index].hess, weights[index]);
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_error_initial_prediction_is_weighted_median() {
+        let targets = [30.0, 1.0, 5.0];
+        assert_eq!(
+            AbsoluteErrorObjective
+                .initial_prediction(&targets, Some(&[10.0, 1.0, 2.0]))
+                .unwrap(),
+            30.0
+        );
+    }
+}

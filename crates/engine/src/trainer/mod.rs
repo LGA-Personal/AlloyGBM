@@ -2945,6 +2945,12 @@ impl Trainer {
                 categorical_feature.feature_index
             )));
         }
+        if self.params.path_smooth > 0.0 && objective.quantile_alpha().is_some() {
+            return Err(EngineError::InvalidConfig(
+                "path_smooth is not supported with quantile or absolute_error objectives"
+                    .to_string(),
+            ));
+        }
         if let Some(qa) = objective.quantile_alpha()
             && (!qa.is_finite() || qa <= 0.0 || qa >= 1.0)
         {
@@ -4172,6 +4178,7 @@ impl Trainer {
         }
 
         if experiment_leaf_refinement_enabled()
+            && self.params.path_smooth == 0.0
             && objective.supports_leaf_refinement()
             && gradient_neutralization_config(&self.params).is_none()
             && !has_active_exposure_penalty(&self.params)

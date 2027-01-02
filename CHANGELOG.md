@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add Huber, pseudo-Huber, and absolute-error regression objectives.
+- Add `path_smooth` to shrink constant child leaf outputs toward their
+  parent's output after choosing a split. Shrinkage is Hessian-weighted.
+- Add deterministic `boosting_mode="bayesian_bootstrap"` for single-output
+  and multiclass fits. The joint multi-label trainer rejects this mode.
+
 ## 1.2.0 (2026-12-31)
 
 ### Added

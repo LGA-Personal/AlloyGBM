@@ -746,12 +746,13 @@ fn propose_level_node<B: BackendOps>(
         && context.params.leaf_model == LeafModelKind::Constant
     {
         let ps = context.params.path_smooth;
-        let parent_raw = parent_leaf_value / leaf_scale;
-        let raw_left_abs = (-left_grad + parent_raw * ps)
-            / (left_stats.hess_sum + context.split_options.l2_lambda + ps + LEAF_EPSILON);
-        let raw_right_abs = (-right_grad + parent_raw * ps)
-            / (right_stats.hess_sum + context.split_options.l2_lambda + ps + LEAF_EPSILON);
-        (leaf_scale * raw_left_abs, leaf_scale * raw_right_abs)
+        let parent_prior = parent_leaf_value * ps;
+        (
+            (-leaf_scale * left_grad + parent_prior)
+                / (left_stats.hess_sum + context.split_options.l2_lambda + ps + LEAF_EPSILON),
+            (-leaf_scale * right_grad + parent_prior)
+                / (right_stats.hess_sum + context.split_options.l2_lambda + ps + LEAF_EPSILON),
+        )
     } else {
         (
             -leaf_scale * left_grad
@@ -1542,12 +1543,13 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         let (raw_left_leaf_value, raw_right_leaf_value) =
             if params.path_smooth > 0.0 && params.leaf_model == LeafModelKind::Constant {
                 let ps = params.path_smooth;
-                let parent_raw = parent_leaf_value / leaf_scale;
-                let raw_left_abs = (-left_grad + parent_raw * ps)
-                    / (left_stats.hess_sum + split_options.l2_lambda + ps + LEAF_EPSILON);
-                let raw_right_abs = (-right_grad + parent_raw * ps)
-                    / (right_stats.hess_sum + split_options.l2_lambda + ps + LEAF_EPSILON);
-                (leaf_scale * raw_left_abs, leaf_scale * raw_right_abs)
+                let parent_prior = parent_leaf_value * ps;
+                (
+                    (-leaf_scale * left_grad + parent_prior)
+                        / (left_stats.hess_sum + split_options.l2_lambda + ps + LEAF_EPSILON),
+                    (-leaf_scale * right_grad + parent_prior)
+                        / (right_stats.hess_sum + split_options.l2_lambda + ps + LEAF_EPSILON),
+                )
             } else {
                 (
                     -leaf_scale * left_grad

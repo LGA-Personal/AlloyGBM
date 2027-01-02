@@ -928,3 +928,26 @@ mod pivot_tests {
         assert_eq!(selection_pivot(&hashes, 250), keys[250]);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn bayesian_bootstrap_weights_are_deterministic_and_shared_across_outputs() {
+    let original = vec![
+        GradientPair {
+            grad: 2.0,
+            hess: 1.0
+        };
+        16_384
+    ];
+    let mut first = original.clone();
+    apply_bayesian_bootstrap_weights(&mut [&mut first], 7, 3, 0.0);
+    assert_eq!(first, original);
+    let mut second = original;
+    apply_bayesian_bootstrap_weights(&mut [&mut first, &mut second], 7, 3, 1.0);
+    assert_eq!(first, second);
+    let mean = first.iter().map(|pair| pair.hess).sum::<f32>() / first.len() as f32;
+    assert!(
+        (mean - 1.0).abs() < 0.03,
+        "mean bootstrap weight was {mean}"
+    );
+}
