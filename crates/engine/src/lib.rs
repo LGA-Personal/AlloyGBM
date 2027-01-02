@@ -64,11 +64,11 @@ pub use traits::{
 mod objectives;
 mod profiling;
 pub use objectives::{
-    BinaryCrossEntropyObjective, GammaObjective, LambdaMARTObjective, MultiClassSoftmaxObjective,
-    PairwiseRankingObjective, PoissonObjective, QuantileObjective, QueryRMSEObjective,
-    SmoothedNdcgObjective, SquaredErrorObjective, TweedieObjective, XeNDCGObjective,
-    YETIRANK_DEFAULT_DECAY, YETIRANK_DEFAULT_PERMUTATIONS, YetiRankObjective,
-    compute_group_boundaries,
+    AbsoluteErrorObjective, BinaryCrossEntropyObjective, GammaObjective, HuberObjective,
+    LambdaMARTObjective, MultiClassSoftmaxObjective, PairwiseRankingObjective, PoissonObjective,
+    PseudoHuberObjective, QuantileObjective, QueryRMSEObjective, SmoothedNdcgObjective,
+    SquaredErrorObjective, TweedieObjective, XeNDCGObjective, YETIRANK_DEFAULT_DECAY,
+    YETIRANK_DEFAULT_PERMUTATIONS, YetiRankObjective, compute_group_boundaries,
 };
 pub use profiling::{TrainingProfileSnapshot, TreeStage, time_tree_stage};
 mod multiclass_model;

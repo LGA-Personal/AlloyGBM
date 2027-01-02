@@ -436,6 +436,7 @@ fn train_joint_multi_label_ranker_in_fit_pool(
         dart_sample_type.as_deref(),
         dart_skip_drop,
         mvs_reg,
+        None,
     )?;
     // v0.10.5: DRO leaf solver — mirrors the single-output path.
     let parsed_leaf_solver = parse_leaf_solver(&leaf_solver)?;

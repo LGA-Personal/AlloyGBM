@@ -100,6 +100,18 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         ));
     }
 
+    if !params.path_smooth.is_finite() || params.path_smooth < 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "path_smooth must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if !params.huber_delta.is_finite() || params.huber_delta <= 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "huber_delta must be finite and > 0".to_string(),
+        ));
+    }
+
     if !params.min_child_hessian.is_finite() || params.min_child_hessian < 0.0 {
         return Err(CoreError::InvalidConfig(
             "min_child_hessian must be finite and >= 0".to_string(),
@@ -434,6 +446,15 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
             {
                 return Err(CoreError::InvalidConfig(format!(
                     "boosting_mode='mvs' requires mvs_reg >= 0 and finite, got {r}"
+                )));
+            }
+        }
+        BoostingMode::BayesianBootstrap {
+            bagging_temperature,
+        } => {
+            if !bagging_temperature.is_finite() || bagging_temperature < 0.0 {
+                return Err(CoreError::InvalidConfig(format!(
+                    "boosting_mode='bayesian_bootstrap' requires bagging_temperature >= 0 and finite, got {bagging_temperature}"
                 )));
             }
         }

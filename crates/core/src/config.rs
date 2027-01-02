@@ -318,6 +318,12 @@ pub enum BoostingMode {
         /// `None` uses the adaptive per-round estimate `max(sum(g^2) / max(sum(h^2), 1e-12), 1e-6)`.
         reg: Option<f32>,
     },
+    /// Bayesian bootstrap (CatBoost-style): multiply every row's `(grad, hess)`
+    /// by `(-ln(u_i))^bagging_temperature` with deterministic `u_i in (0, 1)`,
+    /// keeping all rows so era/query-group balance is preserved.
+    BayesianBootstrap {
+        bagging_temperature: f32,
+    },
 }
 
 impl BoostingMode {
@@ -330,6 +336,7 @@ impl BoostingMode {
             Self::Goss { .. } => "goss",
             Self::Dart { .. } => "dart",
             Self::Mvs { .. } => "mvs",
+            Self::BayesianBootstrap { .. } => "bayesian_bootstrap",
         }
     }
 }
@@ -492,6 +499,10 @@ pub struct TrainParams {
     /// Optional era-aware split selection config (DeLise, arXiv:2309.14496).
     /// `None` (default) uses standard pooled split scoring.
     pub era_split_config: Option<EraSplitConfig>,
+    /// LightGBM-style hierarchical leaf smoothing (`0.0` disables).
+    pub path_smooth: f32,
+    /// Transition scale for Huber and Pseudo-Huber objectives (`> 0.0`, default `1.0`).
+    pub huber_delta: f32,
 }
 
 impl TrainParams {
@@ -547,6 +558,8 @@ impl Default for TrainParams {
             multiclass_sketch: MulticlassSketch::None,
             multiclass_sketch_dim: 5,
             era_split_config: None,
+            path_smooth: 0.0,
+            huber_delta: 1.0,
         }
     }
 }

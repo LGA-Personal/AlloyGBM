@@ -211,6 +211,8 @@ pub(crate) fn build_train_params(
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
         era_split_config: None,
+        path_smooth: 0.0,
+        huber_delta: 1.0,
     }
 }
 
@@ -238,6 +240,7 @@ pub(crate) fn parse_boosting_mode(
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
     mvs_reg: Option<f32>,
+    bagging_temperature: Option<f32>,
 ) -> PyResult<BoostingMode> {
     match boosting_mode {
         "standard" => Ok(alloygbm_core::BoostingMode::Standard),
@@ -293,8 +296,11 @@ pub(crate) fn parse_boosting_mode(
             })
         }
         "mvs" => Ok(alloygbm_core::BoostingMode::Mvs { reg: mvs_reg }),
+        "bayesian_bootstrap" => Ok(alloygbm_core::BoostingMode::BayesianBootstrap {
+            bagging_temperature: bagging_temperature.unwrap_or(1.0),
+        }),
         other => Err(PyValueError::new_err(format!(
-            "boosting_mode must be 'standard', 'goss', 'dart', or 'mvs', got {other:?}"
+            "boosting_mode must be 'standard', 'goss', 'dart', 'mvs', or 'bayesian_bootstrap', got {other:?}"
         ))),
     }
 }

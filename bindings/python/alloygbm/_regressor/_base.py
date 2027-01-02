@@ -32,7 +32,7 @@ _VALID_CONTINUOUS_BINNING_STRATEGIES = {"linear", "rank", "quantile"}
 # sampling, "dart" (v0.9.0+) is Dropouts-meet-MART, "mvs" is Minimal
 # Variance Sampling (Ibragimov & Gusev, NeurIPS 2019).  See
 # crates/core/src/config.rs::BoostingMode.
-_VALID_BOOSTING_MODES = {"standard", "goss", "dart", "mvs"}
+_VALID_BOOSTING_MODES = {"standard", "goss", "dart", "mvs", "bayesian_bootstrap"}
 _LINEAR_TAIL_RANK_ENV_VAR = "ALLOYGBM_EXPERIMENT_LINEAR_TAIL_RANK"
 _LINEAR_TAIL_CORE_SPAN_RATIO_ENV_VAR = "ALLOYGBM_EXPERIMENT_LINEAR_TAIL_CORE_SPAN_RATIO"
 _DEFAULT_LINEAR_TAIL_CORE_SPAN_RATIO_THRESHOLD = 0.10

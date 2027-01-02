@@ -3,6 +3,7 @@ mod glm;
 mod multiclass;
 mod quantile;
 mod ranking;
+mod robust;
 mod squared;
 
 pub use binary::BinaryCrossEntropyObjective;
@@ -16,6 +17,7 @@ pub use ranking::{
     XeNDCGObjective, YETIRANK_DEFAULT_DECAY, YETIRANK_DEFAULT_PERMUTATIONS, YetiRankObjective,
     compute_group_boundaries,
 };
+pub use robust::{AbsoluteErrorObjective, HuberObjective, PseudoHuberObjective};
 pub use squared::SquaredErrorObjective;
 
 use alloygbm_core::GradientPair;

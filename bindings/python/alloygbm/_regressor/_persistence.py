@@ -131,6 +131,12 @@ class _PersistenceMixin:
             self._fit_neutralization_per_era = None
         if not hasattr(self, "mvs_reg"):
             self.mvs_reg = None
+        if not hasattr(self, "bagging_temperature"):
+            self.bagging_temperature = 1.0
+        if not hasattr(self, "huber_delta"):
+            self.huber_delta = 1.0
+        if not hasattr(self, "path_smooth"):
+            self.path_smooth = 0.0
         if not hasattr(self, "feature_bundling"):
             self.feature_bundling = "off"
         if not hasattr(self, "tail_bin_fraction"):

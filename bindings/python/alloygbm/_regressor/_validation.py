@@ -363,6 +363,12 @@ class _ValidationMixin:
             return "tweedie_deviance"
         if objective == "quantile":
             return "quantile"
+        if objective == "huber":
+            return "huber"
+        if objective == "pseudo_huber":
+            return "pseudo_huber"
+        if objective in ("absolute_error", "l1", "mae"):
+            return "mae"
         if objective == "custom":
             return "loss"
         return "mse"

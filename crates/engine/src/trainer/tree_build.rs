@@ -742,10 +742,24 @@ fn propose_level_node<B: BackendOps>(
     let leaf_scale = context.morph.map_or(context.params.learning_rate, |morph| {
         morph.leaf_scale_for_depth(child_depth).total
     });
-    let raw_left_leaf_value = -leaf_scale * left_grad
-        / (left_stats.hess_sum + context.split_options.l2_lambda + LEAF_EPSILON);
-    let raw_right_leaf_value = -leaf_scale * right_grad
-        / (right_stats.hess_sum + context.split_options.l2_lambda + LEAF_EPSILON);
+    let (raw_left_leaf_value, raw_right_leaf_value) = if context.params.path_smooth > 0.0
+        && context.params.leaf_model == LeafModelKind::Constant
+    {
+        let ps = context.params.path_smooth;
+        let parent_raw = parent_leaf_value / leaf_scale;
+        let raw_left_abs = (-left_grad + parent_raw * ps)
+            / (left_stats.hess_sum + context.split_options.l2_lambda + ps + LEAF_EPSILON);
+        let raw_right_abs = (-right_grad + parent_raw * ps)
+            / (right_stats.hess_sum + context.split_options.l2_lambda + ps + LEAF_EPSILON);
+        (leaf_scale * raw_left_abs, leaf_scale * raw_right_abs)
+    } else {
+        (
+            -leaf_scale * left_grad
+                / (left_stats.hess_sum + context.split_options.l2_lambda + LEAF_EPSILON),
+            -leaf_scale * right_grad
+                / (right_stats.hess_sum + context.split_options.l2_lambda + LEAF_EPSILON),
+        )
+    };
     let morph_scale = context.morph.map_or(1.0, |morph| {
         morph.leaf_scale_for_depth(child_depth).multiplier
     });
@@ -1525,10 +1539,23 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         let leaf_scale = morph.map_or(params.learning_rate, |m| {
             m.leaf_scale_for_depth(child_depth).total
         });
-        let raw_left_leaf_value = -leaf_scale * left_grad
-            / (left_stats.hess_sum + split_options.l2_lambda + LEAF_EPSILON);
-        let raw_right_leaf_value = -leaf_scale * right_grad
-            / (right_stats.hess_sum + split_options.l2_lambda + LEAF_EPSILON);
+        let (raw_left_leaf_value, raw_right_leaf_value) =
+            if params.path_smooth > 0.0 && params.leaf_model == LeafModelKind::Constant {
+                let ps = params.path_smooth;
+                let parent_raw = parent_leaf_value / leaf_scale;
+                let raw_left_abs = (-left_grad + parent_raw * ps)
+                    / (left_stats.hess_sum + split_options.l2_lambda + ps + LEAF_EPSILON);
+                let raw_right_abs = (-right_grad + parent_raw * ps)
+                    / (right_stats.hess_sum + split_options.l2_lambda + ps + LEAF_EPSILON);
+                (leaf_scale * raw_left_abs, leaf_scale * raw_right_abs)
+            } else {
+                (
+                    -leaf_scale * left_grad
+                        / (left_stats.hess_sum + split_options.l2_lambda + LEAF_EPSILON),
+                    -leaf_scale * right_grad
+                        / (right_stats.hess_sum + split_options.l2_lambda + LEAF_EPSILON),
+                )
+            };
 
         // Morph leaf modifications: depth penalty + per-round shrinkage.
         // Children land at `depth + 1` in the tree.

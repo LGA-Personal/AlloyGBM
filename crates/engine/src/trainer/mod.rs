@@ -1809,7 +1809,10 @@ impl Trainer {
                 }
             }
 
-            let is_mvs = matches!(self.params.boosting_mode, BoostingMode::Mvs { .. });
+            let is_mvs = matches!(
+                self.params.boosting_mode,
+                BoostingMode::Mvs { .. } | BoostingMode::BayesianBootstrap { .. }
+            );
             // Under MVS, capture MorphBoost EMA stats and pre-reweight
             // gradient diagnostics before in-place 1/p scaling mutates
             // `class_gradient_buffers` (matching `joint/fit.rs`). Other
@@ -3429,7 +3432,10 @@ impl Trainer {
                 Some(lambda) if self.params.grn_form == GrnForm::PerRow => lambda,
                 _ => 0.0,
             };
-            let is_mvs = matches!(self.params.boosting_mode, BoostingMode::Mvs { .. });
+            let is_mvs = matches!(
+                self.params.boosting_mode,
+                BoostingMode::Mvs { .. } | BoostingMode::BayesianBootstrap { .. }
+            );
             // Under MVS, capture pre-reweight diagnostics and MorphBoost EMA
             // before in-place 1/p scaling mutates `gradient_buffer` (matching
             // `joint/fit.rs`). Other boosting modes keep their existing order

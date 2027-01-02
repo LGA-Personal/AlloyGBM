@@ -181,6 +181,8 @@ fn fixture_params() -> TrainParams {
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
         era_split_config: None,
+        path_smooth: 0.0,
+        huber_delta: 1.0,
     }
 }
 
