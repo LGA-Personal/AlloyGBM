@@ -4,8 +4,6 @@
 
 ### Changed
 
-### Changed
-
 - Correct MorphBoost's imbalance penalty and initialize its gradient EMA from
   the first valid round. Newly fitted MorphBoost models can differ from 1.2.0,
   including when `balance_penalty=False`, which still uses the corrected EMA.
@@ -36,6 +34,12 @@
   parent's output after choosing a split. Shrinkage is Hessian-weighted.
 - Add deterministic `boosting_mode="bayesian_bootstrap"` for single-output
   and multiclass fits. The joint multi-label trainer rejects this mode.
+
+- Add external initial margins (`init_score`, `eval_init_score`) and record
+  in the model artifact when prediction needs the external margin.
+- Add `colsample_bylevel`, `extra_trees`, and native categorical split
+  regularization. `cat_l2` affects split selection. Leaf outputs still use
+  the model's `lambda_l2`.
 
 - **Faster benchmark-orthogonal boosting and split-penalty search, same models.**
   With `benchmark_mode="leaf"` or `"both"`, the leaf projection writes the

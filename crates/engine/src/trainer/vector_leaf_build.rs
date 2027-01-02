@@ -1272,6 +1272,9 @@ pub(crate) fn validate_vector_leaf_support(
     if params.path_smooth > 0.0 {
         return unsupported("path_smooth");
     }
+    if params.extra_trees {
+        return unsupported("extra_trees");
+    }
     if params.morph_config.is_some() {
         return unsupported("training_mode='morph'");
     }

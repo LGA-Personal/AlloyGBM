@@ -661,6 +661,7 @@ fn propose_level_node<B: BackendOps>(
         node_active_groups,
         context.colsample_bynode,
         node_id as u64,
+        (local_node_id + 1).ilog2() as usize,
     );
     let Some(SelectedNodeSplit {
         mut split,
@@ -1424,6 +1425,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
         node_active_groups.get(&0).copied(),
         colsample_bynode,
         root_node_id as u64,
+        0,
     );
     let root_selection = select_node_split(
         backend,
@@ -1917,6 +1919,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 child_active_groups,
                 colsample_bynode,
                 smaller_node_id as u64,
+                child_depth,
             );
             if smaller_node.row_indices.len() >= min_split_rows
                 && let Some(SelectedNodeSplit {
@@ -1978,6 +1981,7 @@ pub(crate) fn build_tree_leaf_wise<B: BackendOps>(
                 child_active_groups,
                 colsample_bynode,
                 larger_node_id as u64,
+                child_depth,
             );
             if larger_node.row_indices.len() >= min_split_rows
                 && let Some(SelectedNodeSplit {
@@ -2324,6 +2328,7 @@ mod linear_leaf_path_tests {
             min_leaf_magnitude: 0.0,
             dro_config: None,
             missing_bin_index: 255,
+            ..SplitSelectionOptions::default()
         };
         select_node_split(
             backend,

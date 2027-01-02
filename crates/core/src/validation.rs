@@ -53,6 +53,30 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         ));
     }
 
+    if !(0.0..=1.0).contains(&params.colsample_bylevel) || params.colsample_bylevel == 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "colsample_bylevel must be in (0.0, 1.0]".to_string(),
+        ));
+    }
+
+    if !params.cat_l2.is_finite() || params.cat_l2 < 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "cat_l2 must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if !params.cat_smooth.is_finite() || params.cat_smooth < 0.0 {
+        return Err(CoreError::InvalidConfig(
+            "cat_smooth must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if params.min_data_per_group == 0 {
+        return Err(CoreError::InvalidConfig(
+            "min_data_per_group must be >= 1".to_string(),
+        ));
+    }
+
     if let Some(strength) = params.split_noise_strength
         && !(strength.is_finite() && strength >= 0.0)
     {
@@ -170,9 +194,45 @@ pub fn validate_train_params(params: &TrainParams) -> CoreResult<()> {
         ));
     }
 
+    if params.tree_growth == TreeGrowth::Symmetric
+        && (params.extra_trees
+            || params.cat_l2 != 0.0
+            || params.cat_smooth != 0.0
+            || params.min_data_per_group != 1
+            || params.max_cat_to_onehot != 0)
+    {
+        return Err(CoreError::InvalidConfig(
+            "symmetric growth does not support extra_trees or categorical split regularization"
+                .to_string(),
+        ));
+    }
+    if params.extra_trees
+        && (params.morph_config.is_some()
+            || (params.leaf_model == LeafModelKind::Linear && params.pl_split_candidates > 0))
+    {
+        return Err(CoreError::InvalidConfig(
+            "extra_trees is not supported with MorphBoost or linear-leaf split rescoring"
+                .to_string(),
+        ));
+    }
+
     if let Some(cfg) = params.era_split_config
         && cfg.mode != EraSplitMode::None
     {
+        if params.extra_trees {
+            return Err(CoreError::InvalidConfig(
+                "extra_trees is not supported with era splitting".to_string(),
+            ));
+        }
+        if params.cat_l2 != 0.0
+            || params.cat_smooth != 0.0
+            || params.min_data_per_group != 1
+            || params.max_cat_to_onehot != 0
+        {
+            return Err(CoreError::InvalidConfig(
+                "categorical split regularization is not supported with era splitting".to_string(),
+            ));
+        }
         if !(1..=256).contains(&cfg.max_buckets) {
             return Err(CoreError::InvalidConfig(format!(
                 "era_split_buckets must be in 1..=256 (got {})",

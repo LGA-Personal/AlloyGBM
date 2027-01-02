@@ -663,6 +663,12 @@ class _GBMEstimatorCore(
         reg_lambda: float | None = None,
         random_state: object = None,
         max_bins: int | None = None,
+        colsample_bylevel: float = 1.0,
+        extra_trees: bool = False,
+        cat_l2: float = 0.0,
+        cat_smooth: float = 0.0,
+        min_data_per_group: int = 1,
+        max_cat_to_onehot: int = 0,
     ) -> None:
         learning_rate = _auto_rounds.validate_learning_rate(learning_rate)
         max_depth = _validate_max_depth(max_depth)
@@ -1092,6 +1098,24 @@ class _GBMEstimatorCore(
         self.reg_lambda = reg_lambda
         self.random_state = random_state
         self.max_bins = max_bins
+        if not (isinstance(colsample_bylevel, (int, float)) and not isinstance(colsample_bylevel, bool) and np.isfinite(colsample_bylevel) and 0.0 < float(colsample_bylevel) <= 1.0):
+            raise ValueError("colsample_bylevel must be in (0.0, 1.0]")
+        self.colsample_bylevel = float(colsample_bylevel)
+        if not isinstance(extra_trees, (bool, np.bool_)):
+            raise ValueError("extra_trees must be a bool")
+        self.extra_trees = bool(extra_trees)
+        if not (isinstance(cat_l2, (int, float)) and not isinstance(cat_l2, bool) and np.isfinite(cat_l2) and float(cat_l2) >= 0.0):
+            raise ValueError("cat_l2 must be finite and >= 0.0")
+        self.cat_l2 = float(cat_l2)
+        if not (isinstance(cat_smooth, (int, float)) and not isinstance(cat_smooth, bool) and np.isfinite(cat_smooth) and float(cat_smooth) >= 0.0):
+            raise ValueError("cat_smooth must be finite and >= 0.0")
+        self.cat_smooth = float(cat_smooth)
+        if isinstance(min_data_per_group, bool) or not isinstance(min_data_per_group, (int, np.integer)) or int(min_data_per_group) < 1:
+            raise ValueError("min_data_per_group must be an integer >= 1")
+        self.min_data_per_group = int(min_data_per_group)
+        if isinstance(max_cat_to_onehot, bool) or not isinstance(max_cat_to_onehot, (int, np.integer)) or int(max_cat_to_onehot) < 0:
+            raise ValueError("max_cat_to_onehot must be an integer >= 0")
+        self.max_cat_to_onehot = int(max_cat_to_onehot)
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -1211,6 +1235,12 @@ class _GBMEstimatorCore(
         reg_lambda: float | None = None,
         random_state: object = None,
         max_bins: int | None = None,
+        colsample_bylevel: float = 1.0,
+        extra_trees: bool = False,
+        cat_l2: float = 0.0,
+        cat_smooth: float = 0.0,
+        min_data_per_group: int = 1,
+        max_cat_to_onehot: int = 0,
     ) -> None:
         self.learning_rate = learning_rate
         self.max_depth = max_depth
@@ -1310,6 +1340,12 @@ class _GBMEstimatorCore(
         self.reg_lambda = reg_lambda
         self.random_state = random_state
         self.max_bins = max_bins
+        self.colsample_bylevel = colsample_bylevel
+        self.extra_trees = extra_trees
+        self.cat_l2 = cat_l2
+        self.cat_smooth = cat_smooth
+        self.min_data_per_group = min_data_per_group
+        self.max_cat_to_onehot = max_cat_to_onehot
         self._fit_neutralization: str | None = None
         self._fit_factor_neutralization_lambda: float | None = None
         self._fit_factor_penalty: float | None = None
@@ -1420,7 +1456,13 @@ class _GBMEstimatorCore(
             f"categorical_encoding_folds={self.categorical_encoding_folds}, "
             f"benchmark_mode='{self.benchmark_mode}', "
             f"benchmark_budget={self.benchmark_budget!r}, "
-            f"benchmark_split_penalty={self.benchmark_split_penalty!r}"
+            f"benchmark_split_penalty={self.benchmark_split_penalty!r}, "
+            f"colsample_bylevel={self.colsample_bylevel}, "
+            f"extra_trees={self.extra_trees}, "
+            f"cat_l2={self.cat_l2}, "
+            f"cat_smooth={self.cat_smooth}, "
+            f"min_data_per_group={self.min_data_per_group}, "
+            f"max_cat_to_onehot={self.max_cat_to_onehot}"
             ")"
         )
 
@@ -1526,6 +1568,12 @@ class _GBMEstimatorCore(
             "reg_lambda": self.reg_lambda,
             "random_state": self.random_state,
             "max_bins": self.max_bins,
+            "colsample_bylevel": self.colsample_bylevel,
+            "extra_trees": self.extra_trees,
+            "cat_l2": self.cat_l2,
+            "cat_smooth": self.cat_smooth,
+            "min_data_per_group": self.min_data_per_group,
+            "max_cat_to_onehot": self.max_cat_to_onehot,
         }
 
     def _validate_parameter_updates(self, **params: object) -> "_GBMEstimatorCore":
@@ -1629,6 +1677,12 @@ class _GBMEstimatorCore(
             "reg_lambda",
             "random_state",
             "max_bins",
+            "colsample_bylevel",
+            "extra_trees",
+            "cat_l2",
+            "cat_smooth",
+            "min_data_per_group",
+            "max_cat_to_onehot",
         }
         unknown = sorted(set(params) - allowed)
         if unknown:
@@ -1805,6 +1859,35 @@ class _GBMEstimatorCore(
             if not (0.0 < colsample_bynode <= 1.0):
                 raise ValueError("colsample_bynode must be in (0.0, 1.0]")
             self.colsample_bynode = colsample_bynode
+        if "colsample_bylevel" in params:
+            colsample_bylevel = float(params["colsample_bylevel"])
+            if not (np.isfinite(colsample_bylevel) and 0.0 < colsample_bylevel <= 1.0):
+                raise ValueError("colsample_bylevel must be in (0.0, 1.0]")
+            self.colsample_bylevel = colsample_bylevel
+        if "extra_trees" in params:
+            if not isinstance(params["extra_trees"], (bool, np.bool_)):
+                raise ValueError("extra_trees must be a bool")
+            self.extra_trees = bool(params["extra_trees"])
+        if "cat_l2" in params:
+            cat_l2 = float(params["cat_l2"])
+            if not (np.isfinite(cat_l2) and cat_l2 >= 0.0):
+                raise ValueError("cat_l2 must be finite and >= 0.0")
+            self.cat_l2 = cat_l2
+        if "cat_smooth" in params:
+            cat_smooth = float(params["cat_smooth"])
+            if not (np.isfinite(cat_smooth) and cat_smooth >= 0.0):
+                raise ValueError("cat_smooth must be finite and >= 0.0")
+            self.cat_smooth = cat_smooth
+        if "min_data_per_group" in params:
+            v = params["min_data_per_group"]
+            if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) < 1:
+                raise ValueError("min_data_per_group must be an integer >= 1")
+            self.min_data_per_group = int(v)
+        if "max_cat_to_onehot" in params:
+            v = params["max_cat_to_onehot"]
+            if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) < 0:
+                raise ValueError("max_cat_to_onehot must be an integer >= 0")
+            self.max_cat_to_onehot = int(v)
 
         if "early_stopping_rounds" in params:
             if params["early_stopping_rounds"] is None:
@@ -2460,6 +2543,8 @@ class _GBMEstimatorCore(
         time_limit: float | None = None,
         callbacks: object | None = None,
         benchmark: object | None = None,
+        init_score: object | None = None,
+        eval_init_score: object | None = None,
     ) -> "GBMRegressor":
         """Fit with an optional positive wall-clock budget in seconds.
 
@@ -2481,7 +2566,19 @@ class _GBMEstimatorCore(
         periods taken from ``eras``, falling back to ``time_index``, or a
         single period if both are omitted). Controlled by ``benchmark_budget``
         and ``benchmark_split_penalty``. Not needed at prediction time.
+
+        ``init_score`` supplies external raw margins, one per row for
+        single-output models or shape ``(n_rows, n_classes)`` for multiclass.
+        Supply corresponding ``eval_init_score`` margins with ``eval_set``.
+        Predictions contain the learned contribution; add the external margin
+        before applying the objective's inverse link. Warm starts are unsupported
+        with external margins. Automatic rounds without ``eval_set`` use the
+        fixed-round fallback when initial margins are supplied.
         """
+        if eval_init_score is not None and eval_set is None:
+            raise ValueError("eval_init_score requires eval_set to be provided")
+        if eval_set is not None and (init_score is None) != (eval_init_score is None):
+            raise ValueError("init_score and eval_init_score must both be supplied with eval_set")
         callbacks = validate_callbacks(callbacks)
         X = self._coerce_sparse_matrix(X)
         if eval_set is not None:
@@ -2504,7 +2601,9 @@ class _GBMEstimatorCore(
                     init_model=init_model,
                     eval_metric=eval_metric,
                     factor_exposures=factor_exposures,
-                    benchmark=benchmark
+                    benchmark=benchmark,
+                    init_score=init_score,
+                    eval_init_score=eval_init_score,
                 )
             except TimeoutError:
                 self._reset_fitted_state()
@@ -2535,6 +2634,8 @@ class _GBMEstimatorCore(
         eval_metric: object | None = None,
         factor_exposures: object | None = None,
         benchmark: object | None = None,
+        init_score: object | None = None,
+        eval_init_score: object | None = None,
     ) -> "GBMRegressor":
         """Fit native-backed regression model artifact state.
 
@@ -2580,6 +2681,8 @@ class _GBMEstimatorCore(
             "eval_metric": eval_metric,
             "factor_exposures": factor_exposures,
             "benchmark": benchmark,
+            "init_score": init_score,
+            "eval_init_score": eval_init_score,
         }
         targets = (
             np.asarray(self._validate_targets(y))
@@ -2666,6 +2769,7 @@ class _GBMEstimatorCore(
         holdout_unsupported = (
             self.neutralization != "none"
             or fit_kwargs["factor_exposures"] is not None
+            or fit_kwargs.get("init_score") is not None
             or self.categorical_time_aware
             or len(targets) < _auto_rounds.AUTO_MIN_ROWS
         )
@@ -2839,6 +2943,7 @@ class _GBMEstimatorCore(
         supported = not (
             self.training_mode == "morph"
             or self.path_smooth > 0.0
+            or self.extra_trees
             or self.leaf_model == "linear"
             or self.leaf_solver == "dro"
             or self.neutralization == "split_penalty"
@@ -3228,6 +3333,8 @@ class _GBMEstimatorCore(
         factor_exposures: object | None = None,
         eval_categorical_feature_values_list: object | None = None,
         benchmark: object | None = None,
+        init_score: object | None = None,
+        eval_init_score: object | None = None,
     ) -> "GBMRegressor":
         """One native fit with concrete ``n_estimators`` and ``learning_rate``.
 
@@ -3547,6 +3654,36 @@ class _GBMEstimatorCore(
                 benchmark, row_count, validated_eras, validated_time_index
             )
         )
+        if float(self.colsample_bylevel) < 1.0:
+            era_split_kwargs["colsample_bylevel"] = float(self.colsample_bylevel)
+        if bool(self.extra_trees):
+            era_split_kwargs["extra_trees"] = True
+        if float(self.cat_l2) > 0.0:
+            era_split_kwargs["cat_l2"] = float(self.cat_l2)
+        if float(self.cat_smooth) > 0.0:
+            era_split_kwargs["cat_smooth"] = float(self.cat_smooth)
+        if int(self.min_data_per_group) > 1:
+            era_split_kwargs["min_data_per_group"] = int(self.min_data_per_group)
+        if int(self.max_cat_to_onehot) > 0:
+            era_split_kwargs["max_cat_to_onehot"] = int(self.max_cat_to_onehot)
+        score_classes = getattr(self, "_num_classes_for_training", None)
+        if score_classes is not None and score_classes < 3:
+            score_classes = None
+        for name, scores, rows in (
+            ("init_score", init_score, row_count),
+            ("eval_init_score", eval_init_score, len(eval_set[1]) if eval_set else 0),
+        ):
+            if scores is None:
+                continue
+            import numpy as offset_np
+
+            score_array = offset_np.asarray(scores, dtype=offset_np.float32)
+            expected = (rows,) if score_classes is None else (rows, score_classes)
+            if score_array.shape != expected:
+                raise ValueError(f"{name} must have shape {expected}")
+            if not offset_np.all(offset_np.isfinite(score_array)):
+                raise ValueError(f"{name} must contain only finite values")
+            era_split_kwargs[name] = score_array.ravel().tolist()
 
         validation_X: object | None = None
         validation_targets: list[float] | None = None

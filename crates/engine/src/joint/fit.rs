@@ -206,6 +206,15 @@ fn fit_joint_inner(
     if params.path_smooth != 0.0 {
         return Err("joint training does not support path_smooth".into());
     }
+    if params.extra_trees
+        || params.colsample_bylevel != 1.0
+        || params.cat_l2 != 0.0
+        || params.cat_smooth != 0.0
+        || params.min_data_per_group != 1
+        || params.max_cat_to_onehot != 0
+    {
+        return Err("joint training does not support extra_trees, colsample_bylevel, or categorical split regularization".into());
+    }
     let n_outputs = targets_per_output.len();
     if per_output_objective.len() != n_outputs {
         return Err(format!(
@@ -985,6 +994,7 @@ fn fit_joint_inner(
         });
 
     let model = TrainedModel {
+        requires_init_score: false,
         baseline_prediction: 0.0, // Joint model uses per-output baselines (see summary)
         feature_count,
         stumps: all_stumps,
@@ -1040,6 +1050,7 @@ pub fn build_joint_metadata(
         baseline_summary,
     );
     ModelMetadata {
+        requires_init_score: false,
         format_version: alloygbm_core::MODEL_FORMAT_V1,
         feature_names,
         trained_device: Device::Cpu,

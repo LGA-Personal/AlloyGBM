@@ -1379,7 +1379,7 @@ impl CpuBackend {
         options: SplitSelectionOptions,
         factor_context: Option<&FactorSplitContext<'_>>,
     ) -> Option<SplitCandidate> {
-        if factor_context.is_some() {
+        if factor_context.is_some() || options.extra_trees_seed.is_some() {
             return Self::best_split_for_feature_inner(
                 feature_histogram,
                 node_id,
@@ -1898,6 +1898,35 @@ impl CpuBackend {
         // Scan only non-missing bins (0..min(num_bins-1, MISSING_BIN-1)).
         let scan_limit = feature_histogram.len().min(missing_bin_idx);
         let edge_limit = feature_histogram.edge_scan_limit(scan_limit);
+
+        // When extra_trees is enabled, pick one deterministic random threshold
+        // between the first and last populated non-missing bin for this
+        // (seed, node_id, feature_index).
+        let extra_trees_target_bin: Option<usize> = options.extra_trees_seed.and_then(|et_seed| {
+            let mut first_non_empty: Option<usize> = None;
+            let mut last_non_empty: Option<usize> = None;
+            for (idx, bin) in feature_histogram.bins().enumerate().take(scan_limit) {
+                if bin.count > 0 {
+                    if first_non_empty.is_none() {
+                        first_non_empty = Some(idx);
+                    }
+                    last_non_empty = Some(idx);
+                }
+            }
+            let (first, last) = (first_non_empty?, last_non_empty?);
+            if first >= last {
+                return Some(first);
+            }
+            let span = (last - first) as u64;
+            let mut z = et_seed
+                ^ (node_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (feature_histogram.feature_index() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            Some(first + (z % span) as usize)
+        });
+
         for (threshold_bin, bin) in feature_histogram.bins().enumerate().take(scan_limit) {
             left_grad += bin.grad_sum;
             left_hess += bin.hess_sum;
@@ -1905,6 +1934,12 @@ impl CpuBackend {
             left_count += bin.count;
             if let Some(scratch) = factor_scratch.as_deref_mut() {
                 scratch.add_numeric_threshold_bin_to_left(threshold_bin);
+            }
+
+            if let Some(target_bin) = extra_trees_target_bin
+                && threshold_bin != target_bin
+            {
+                continue;
             }
 
             // Skip if this isn't a valid split point (need at least the
@@ -2246,12 +2281,13 @@ impl CpuBackend {
         let mut nm_total_grad_sq = 0.0_f32;
         let mut nm_total_count = 0_u32;
 
+        let min_cat_count = options.min_data_per_group.max(1);
         let scan_limit = num_categories
             .min(feature_histogram.len())
             .min(missing_bin_idx);
         for bin_id in 0..scan_limit {
             let bin = feature_histogram.bin(bin_id).expect("bounded bin");
-            if bin.count > 0 {
+            if bin.count as usize >= min_cat_count {
                 categories.push((
                     bin_id as u16,
                     bin.grad_sum,
@@ -2266,7 +2302,13 @@ impl CpuBackend {
             nm_total_count += bin.count;
         }
 
-        if categories.len() < 2 {
+        let eligible_count = categories.iter().map(|category| category.4).sum::<u32>();
+        let prefix_count = if eligible_count < nm_total_count {
+            categories.len()
+        } else {
+            categories.len().saturating_sub(1)
+        };
+        if prefix_count == 0 {
             return None;
         }
 
@@ -2278,9 +2320,19 @@ impl CpuBackend {
             return None;
         }
 
+        let cat_options = SplitSelectionOptions {
+            l2_lambda: options.l2_lambda + options.cat_l2,
+            ..options
+        };
+
         let total_count = nm_total_count + missing_count;
-        let parent_gain_term =
-            split_gain_term(total_grad, total_hess, total_grad_sq, total_count, &options);
+        let parent_gain_term = split_gain_term(
+            total_grad,
+            total_hess,
+            total_grad_sq,
+            total_count,
+            &cat_options,
+        );
         let parent_grad_for_morph = if matches!(&strategy, GainStrategy::Morph(_)) {
             leaf_effective_gradient(
                 total_grad,
@@ -2298,6 +2350,7 @@ impl CpuBackend {
         // ordering. For DRO mode, the robust effective gradient can reorder
         // categories when gradient dispersion changes the leaf signal.
         let dro_sort_config = options.dro_config.filter(|config| config.radius > 0.0);
+        let sort_reg = cat_options.l2_lambda + options.cat_smooth + EPSILON;
         categories.sort_by(|a, b| {
             let grad_a = if dro_sort_config.is_some() {
                 leaf_effective_gradient(a.1, a.3, a.4, options.l1_alpha, dro_sort_config.as_ref())
@@ -2309,8 +2362,8 @@ impl CpuBackend {
             } else {
                 b.1
             };
-            let score_a = grad_a / (a.2 + options.l2_lambda + EPSILON);
-            let score_b = grad_b / (b.2 + options.l2_lambda + EPSILON);
+            let score_a = grad_a / (a.2 + sort_reg);
+            let score_b = grad_b / (b.2 + sort_reg);
             score_a
                 .partial_cmp(&score_b)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -2334,8 +2387,9 @@ impl CpuBackend {
             );
         }
 
-        // Try splits: first k categories go left, rest go right (k = 1..len-1).
-        for k in 0..categories.len() - 1 {
+        // Rare categories stay on the right, including when the prefix contains
+        // every eligible category.
+        for k in 0..prefix_count {
             let (_, g, h, q, c) = categories[k];
             left_grad += g;
             left_hess += h;
@@ -2416,8 +2470,8 @@ impl CpuBackend {
                     options.l1_alpha,
                     options.dro_config.as_ref(),
                 );
-                let left_denom = left.hess + options.l2_lambda + EPSILON;
-                let right_denom = right.hess + options.l2_lambda + EPSILON;
+                let left_denom = left.hess + cat_options.l2_lambda + EPSILON;
+                let right_denom = right.hess + cat_options.l2_lambda + EPSILON;
 
                 // Apply min_leaf_magnitude filter uniformly.
                 if options.min_leaf_magnitude > 0.0 {
@@ -2432,15 +2486,19 @@ impl CpuBackend {
 
                 let mut gain = match &strategy {
                     GainStrategy::Standard => {
-                        split_gain_term(left.grad, left.hess, left.grad_sq, left.count, &options)
-                            + split_gain_term(
-                                right.grad,
-                                right.hess,
-                                right.grad_sq,
-                                right.count,
-                                &options,
-                            )
-                            - parent_gain_term
+                        split_gain_term(
+                            left.grad,
+                            left.hess,
+                            left.grad_sq,
+                            left.count,
+                            &cat_options,
+                        ) + split_gain_term(
+                            right.grad,
+                            right.hess,
+                            right.grad_sq,
+                            right.count,
+                            &cat_options,
+                        ) - parent_gain_term
                     }
                     GainStrategy::Morph(morph) => {
                         use crate::morph::{MorphGainInputs, SplitSideStats, compute_morph_gain};
@@ -2467,7 +2525,7 @@ impl CpuBackend {
                             total_iterations: morph.total_iterations.max(1),
                             grad_mean: morph.grad_mean,
                             grad_std: morph.grad_std,
-                            lambda_l2: options.l2_lambda,
+                            lambda_l2: cat_options.l2_lambda,
                         };
                         compute_morph_gain(inputs, &morph.config, &morph.precomputed)
                     }
@@ -2486,7 +2544,7 @@ impl CpuBackend {
                     let benchmark = ctx.benchmark.map(|terms| {
                         // The parent's own Newton value over both children.
                         let parent_leaf_value = -(left_grad_for_gain + right_grad_for_gain)
-                            / (left.hess + right.hess + options.l2_lambda + EPSILON);
+                            / (left.hess + right.hess + cat_options.l2_lambda + EPSILON);
                         (terms, parent_leaf_value)
                     });
                     gain -= scratch.categorical_prefix_penalty(
@@ -2531,6 +2589,170 @@ impl CpuBackend {
                             row_count: right.count,
                         },
                     });
+                }
+            }
+        }
+
+        // One-vs-rest single-category splits for low-cardinality categoricals
+        // when `max_cat_to_onehot > 0 && num_categories <= max_cat_to_onehot`.
+        if options.max_cat_to_onehot > 0
+            && num_categories <= options.max_cat_to_onehot
+            && factor_context.is_none()
+        {
+            let bitset_bytes = num_categories.div_ceil(8).max(1);
+            for &(cat_bin, g, h, q, c) in &categories {
+                let right_grad = nm_total_grad - g;
+                let right_hess = nm_total_hess - h;
+                let right_grad_sq = nm_total_grad_sq - q;
+                let right_count = nm_total_count.saturating_sub(c);
+
+                let candidates = [
+                    MissingDirectionCandidate {
+                        left: ScalarSideStats {
+                            grad: g + missing_grad,
+                            hess: h + missing_hess,
+                            grad_sq: q + missing_grad_sq,
+                            count: c + missing_count,
+                        },
+                        right: ScalarSideStats {
+                            grad: right_grad,
+                            hess: right_hess,
+                            grad_sq: right_grad_sq,
+                            count: right_count,
+                        },
+                        default_left: true,
+                    },
+                    MissingDirectionCandidate {
+                        left: ScalarSideStats {
+                            grad: g,
+                            hess: h,
+                            grad_sq: q,
+                            count: c,
+                        },
+                        right: ScalarSideStats {
+                            grad: right_grad + missing_grad,
+                            hess: right_hess + missing_hess,
+                            grad_sq: right_grad_sq + missing_grad_sq,
+                            count: right_count + missing_count,
+                        },
+                        default_left: false,
+                    },
+                ];
+
+                for candidate in candidates {
+                    let left = candidate.left;
+                    let right = candidate.right;
+                    let min_rows = options.min_rows_per_leaf as u32;
+                    if left.count < min_rows
+                        || right.count < min_rows
+                        || left.hess <= options.min_child_hessian
+                        || right.hess <= options.min_child_hessian
+                    {
+                        continue;
+                    }
+                    let left_grad_for_gain = leaf_effective_gradient(
+                        left.grad,
+                        left.grad_sq,
+                        left.count,
+                        options.l1_alpha,
+                        options.dro_config.as_ref(),
+                    );
+                    let right_grad_for_gain = leaf_effective_gradient(
+                        right.grad,
+                        right.grad_sq,
+                        right.count,
+                        options.l1_alpha,
+                        options.dro_config.as_ref(),
+                    );
+                    let left_denom = left.hess + cat_options.l2_lambda + EPSILON;
+                    let right_denom = right.hess + cat_options.l2_lambda + EPSILON;
+                    if options.min_leaf_magnitude > 0.0 {
+                        let left_mag = left_grad_for_gain.abs() / left_denom;
+                        let right_mag = right_grad_for_gain.abs() / right_denom;
+                        if left_mag < options.min_leaf_magnitude
+                            && right_mag < options.min_leaf_magnitude
+                        {
+                            continue;
+                        }
+                    }
+                    let gain = match &strategy {
+                        GainStrategy::Standard => {
+                            split_gain_term(
+                                left.grad,
+                                left.hess,
+                                left.grad_sq,
+                                left.count,
+                                &cat_options,
+                            ) + split_gain_term(
+                                right.grad,
+                                right.hess,
+                                right.grad_sq,
+                                right.count,
+                                &cat_options,
+                            ) - parent_gain_term
+                        }
+                        GainStrategy::Morph(morph) => {
+                            use crate::morph::{
+                                MorphGainInputs, SplitSideStats, compute_morph_gain,
+                            };
+                            let inputs = MorphGainInputs {
+                                parent: SplitSideStats {
+                                    gain_gradient_sum: parent_grad_for_morph,
+                                    info_gradient_sum: parent_grad_for_morph,
+                                    hessian_sum: total_hess,
+                                    count: total_count,
+                                },
+                                left: SplitSideStats {
+                                    gain_gradient_sum: left_grad_for_gain,
+                                    info_gradient_sum: left_grad_for_gain,
+                                    hessian_sum: left.hess,
+                                    count: left.count,
+                                },
+                                right: SplitSideStats {
+                                    gain_gradient_sum: right_grad_for_gain,
+                                    info_gradient_sum: right_grad_for_gain,
+                                    hessian_sum: right.hess,
+                                    count: right.count,
+                                },
+                                iteration: morph.iteration,
+                                total_iterations: morph.total_iterations.max(1),
+                                grad_mean: morph.grad_mean,
+                                grad_std: morph.grad_std,
+                                lambda_l2: cat_options.l2_lambda,
+                            };
+                            compute_morph_gain(inputs, &morph.config, &morph.precomputed)
+                        }
+                    };
+                    if !gain.is_finite() {
+                        continue;
+                    }
+                    if gain_materially_exceeds(gain, best_gain) {
+                        let mut bitset = vec![0u8; bitset_bytes];
+                        let idx = cat_bin as usize;
+                        bitset[idx / 8] |= 1u8 << (idx % 8);
+                        best_gain = gain;
+                        best_candidate = Some(SplitCandidate {
+                            node_id,
+                            feature_index: feature_histogram.feature_index(),
+                            threshold_bin: 0,
+                            gain,
+                            default_left: candidate.default_left,
+                            is_categorical: true,
+                            categorical_bitset: Some(bitset),
+                            left_stats: NodeStats {
+                                grad_sum: left.grad,
+                                hess_sum: left.hess,
+                                grad_sq_sum: left.grad_sq,
+                                row_count: left.count,
+                            },
+                            right_stats: NodeStats {
+                                grad_sum: right.grad,
+                                hess_sum: right.hess,
+                                grad_sq_sum: right.grad_sq,
+                                row_count: right.count,
+                            },
+                        });
+                    }
                 }
             }
         }

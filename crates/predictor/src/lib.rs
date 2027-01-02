@@ -2692,6 +2692,7 @@ mod tests {
     #[test]
     fn dense_prediction_rejects_element_count_overflow() {
         let predictor = Predictor::new(ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: vec!["f0".to_string(), "f1".to_string()],
             trained_device: Device::Cpu,
@@ -2805,6 +2806,7 @@ mod tests {
 
     fn predictor_stub() -> Predictor {
         let metadata = ModelMetadata {
+            requires_init_score: false,
             format_version: 1,
             feature_names: vec!["f0".to_string()],
             trained_device: Device::Cpu,
@@ -2921,8 +2923,7 @@ mod tests {
             multiclass_sketch: alloygbm_core::MulticlassSketch::None,
             multiclass_sketch_dim: 5,
             era_split_config: None,
-            path_smooth: 0.0,
-            huber_delta: 1.0,
+            ..TrainParams::default()
         }
     }
 
@@ -3222,6 +3223,7 @@ mod tests {
     fn predictor_rejects_excessive_local_node_id() {
         let excessive_local_node_id = 65_536;
         let model = TrainedModel {
+            requires_init_score: false,
             baseline_prediction: 0.0,
             feature_count: 1,
             stumps: vec![TrainedStump::new_unweighted(
@@ -3303,6 +3305,7 @@ mod tests {
 
     fn same_tree_depth_model(tree_weight: f32) -> TrainedModel {
         TrainedModel {
+            requires_init_score: false,
             baseline_prediction: 1.0,
             feature_count: 2,
             stumps: vec![
@@ -3349,6 +3352,7 @@ mod tests {
     #[allow(clippy::excessive_precision)]
     fn monotone_rounding_boundary_model() -> TrainedModel {
         TrainedModel {
+            requires_init_score: false,
             baseline_prediction: 298353.90625,
             feature_count: 1,
             stumps: vec![
@@ -3394,6 +3398,7 @@ mod tests {
             multi_output_leaf_values: None,
         };
         TrainedModel {
+            requires_init_score: false,
             baseline_prediction: 0.0,
             feature_count: 1,
             stumps: vec![
@@ -3527,6 +3532,7 @@ mod tests {
     #[test]
     fn predictor_rejects_split_feature_index_at_load() {
         let model = TrainedModel {
+            requires_init_score: false,
             baseline_prediction: 0.0,
             feature_count: 1,
             stumps: vec![TrainedStump::new_unweighted(
@@ -3945,6 +3951,7 @@ mod tests {
     /// cats 2,3 right → leaf 0.1) and baseline 0.5.
     fn build_categorical_artifact() -> Vec<u8> {
         let model = TrainedModel {
+            requires_init_score: false,
             baseline_prediction: 0.5,
             feature_count: 2,
             stumps: vec![TrainedStump {
@@ -4031,6 +4038,7 @@ mod tests {
     fn test_predict_categorical_and_continuous_mixed() {
         // Build an artifact with one categorical stump (feature 0) and one continuous stump (feature 1).
         let model = TrainedModel {
+            requires_init_score: false,
             baseline_prediction: 0.0,
             feature_count: 2,
             stumps: vec![
@@ -4213,6 +4221,7 @@ mod tests {
     #[test]
     fn pl_tree_predictor_uses_scaled_linear_leaf_metadata_after_artifact_roundtrip() {
         let model = TrainedModel {
+            requires_init_score: false,
             baseline_prediction: 0.1,
             feature_count: 2,
             stumps: vec![TrainedStump {
@@ -4330,6 +4339,7 @@ mod tests {
             });
         }
         let model = TrainedModel {
+            requires_init_score: false,
             baseline_prediction: 0.25,
             feature_count: 3,
             stumps,
@@ -4441,6 +4451,7 @@ mod tests {
 
         let lin = Predictor::from_artifact_bytes(
             &TrainedModel {
+                requires_init_score: false,
                 baseline_prediction: 0.0,
                 feature_count: 2,
                 stumps: (0..20)
@@ -4785,6 +4796,7 @@ mod tests {
 
         for objective in ["squared_error", "binary_crossentropy", "poisson"] {
             let metadata = ModelMetadata {
+                requires_init_score: false,
                 format_version: MODEL_FORMAT_V1,
                 feature_names: (0..fc).map(|i| format!("f{i}")).collect(),
                 trained_device: Device::Cpu,
@@ -4819,6 +4831,7 @@ mod tests {
         // Multiclass hybrid parity
         let k = 3;
         let mc_meta = ModelMetadata {
+            requires_init_score: false,
             format_version: MODEL_FORMAT_V1,
             feature_names: (0..fc).map(|i| format!("f{i}")).collect(),
             trained_device: Device::Cpu,

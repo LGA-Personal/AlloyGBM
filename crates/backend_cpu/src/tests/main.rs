@@ -181,8 +181,7 @@ fn fixture_params() -> TrainParams {
         multiclass_sketch: alloygbm_core::MulticlassSketch::None,
         multiclass_sketch_dim: 5,
         era_split_config: None,
-        path_smooth: 0.0,
-        huber_delta: 1.0,
+        ..TrainParams::default()
     }
 }
 
@@ -1447,6 +1446,7 @@ fn best_split_with_l2_regularization_reduces_gain_magnitude() {
                 min_leaf_magnitude: 0.0,
                 dro_config: None,
                 missing_bin_index: 255,
+                ..SplitSelectionOptions::default()
             },
             &[],
             &[],
@@ -1486,6 +1486,7 @@ fn best_split_with_l1_regularization_reduces_gain_magnitude() {
                 min_leaf_magnitude: 0.0,
                 dro_config: None,
                 missing_bin_index: 255,
+                ..SplitSelectionOptions::default()
             },
             &[],
             &[],
@@ -1716,6 +1717,7 @@ fn best_split_with_min_child_hessian_can_prune_all_splits() {
                 min_leaf_magnitude: 0.0,
                 dro_config: None,
                 missing_bin_index: 255,
+                ..SplitSelectionOptions::default()
             },
             &[],
             &[],
@@ -1797,6 +1799,7 @@ fn best_split_with_min_leaf_magnitude_skips_weak_leaf_updates() {
                 min_leaf_magnitude: 0.06,
                 dro_config: None,
                 missing_bin_index: 255,
+                ..SplitSelectionOptions::default()
             },
             &[],
             &[],
@@ -2236,6 +2239,7 @@ fn test_best_split_categorical_basic() {
         min_leaf_magnitude: 0.0,
         dro_config: None,
         missing_bin_index: nan_bin,
+        ..SplitSelectionOptions::default()
     };
 
     let result = with_histogram_feature(&fh, |view| {
@@ -2482,6 +2486,7 @@ fn best_split_morph_at_warmup_matches_best_split_with_options() {
         min_leaf_magnitude: 0.0,
         dro_config: None,
         missing_bin_index: 255,
+        ..SplitSelectionOptions::default()
     };
 
     let cfg = MorphConfig {
@@ -2548,6 +2553,7 @@ fn best_split_morph_at_warmup_matches_with_l1_l2_regularization() {
         min_leaf_magnitude: 0.1,
         dro_config: None,
         missing_bin_index: 3,
+        ..SplitSelectionOptions::default()
     };
 
     let cfg = MorphConfig {
@@ -2638,6 +2644,7 @@ fn best_split_morph_with_dro_uses_robust_gradient_gain_signal() {
             metric: DroMetric::Wasserstein,
         }),
         missing_bin_index: 255,
+        ..SplitSelectionOptions::default()
     };
 
     let cfg = MorphConfig {
@@ -2790,6 +2797,7 @@ fn best_split_morph_at_warmup_matches_categorical_split() {
         min_leaf_magnitude: 0.05,
         dro_config: None,
         missing_bin_index: nan_bin,
+        ..SplitSelectionOptions::default()
     };
 
     let cat_features = vec![CategoricalFeatureInfo {
@@ -2864,6 +2872,7 @@ fn make_options(
         min_leaf_magnitude,
         dro_config: None,
         missing_bin_index,
+        ..SplitSelectionOptions::default()
     }
 }
 
@@ -3707,6 +3716,7 @@ fn dro_scan_options(
             metric: alloygbm_core::DroMetric::Wasserstein,
         }),
         missing_bin_index,
+        ..SplitSelectionOptions::default()
     }
 }
 
@@ -4306,6 +4316,7 @@ fn dro_categorical_production_dispatch_retains_scalar_fallback() {
             metric: alloygbm_core::DroMetric::Wasserstein,
         }),
         missing_bin_index: 4,
+        ..SplitSelectionOptions::default()
     };
     let categorical_features = [CategoricalFeatureInfo {
         feature_index: 0,

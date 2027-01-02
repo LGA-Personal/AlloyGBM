@@ -509,6 +509,29 @@ pub struct TrainParams {
     pub path_smooth: f32,
     /// Transition scale for Huber and Pseudo-Huber objectives (`> 0.0`, default `1.0`).
     pub huber_delta: f32,
+    /// Per-level feature subsampling fraction (`colsample_bylevel`). At each
+    /// tree depth an independent deterministic subset of this fraction of
+    /// features is drawn as candidates, composing with `col_subsample`
+    /// (per-tree), `colsample_bynode` (per-node), and interaction constraints.
+    /// `1.0` disables it (inert).
+    pub colsample_bylevel: f32,
+    /// Extremely randomized trees (`extra_trees`): when `true`, each numeric
+    /// feature evaluates a single deterministic random threshold between its
+    /// min and max populated bins at each node instead of scanning all bins.
+    pub extra_trees: bool,
+    /// Additional L2 regularization for native categorical split search
+    /// (`cat_l2`). Leaf outputs still use `lambda_l2`. Defaults to `0.0`.
+    pub cat_l2: f32,
+    /// Smoothing term added to the denominator when Fisher-sorting native
+    /// categorical bins (`cat_smooth`, LightGBM convention). Defaults to `0.0`.
+    pub cat_smooth: f32,
+    /// Minimum number of rows required for a category to participate in native
+    /// categorical Fisher-sort partitions (`min_data_per_group`). Defaults to `1`.
+    pub min_data_per_group: usize,
+    /// Maximum number of categories for which one-vs-rest single-category
+    /// splits are evaluated in addition to Fisher-sort partitions
+    /// (`max_cat_to_onehot`). `0` disables one-vs-rest evaluation.
+    pub max_cat_to_onehot: usize,
 }
 
 impl TrainParams {
@@ -566,6 +589,12 @@ impl Default for TrainParams {
             era_split_config: None,
             path_smooth: 0.0,
             huber_delta: 1.0,
+            colsample_bylevel: 1.0,
+            extra_trees: false,
+            cat_l2: 0.0,
+            cat_smooth: 0.0,
+            min_data_per_group: 1,
+            max_cat_to_onehot: 0,
         }
     }
 }

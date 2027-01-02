@@ -142,6 +142,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
         time_limit: float | None = None,
         callbacks: object | None = None,
         benchmark: object | None = None,
+        init_score: object | None = None,
+        eval_init_score: object | None = None,
     ) -> "GBMClassifier":
         """Fit the classifier.
 
@@ -235,6 +237,11 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
                     "or set colsample_bynode=1.0."
                 )
 
+            if self._is_multiclass and self.colsample_bylevel < 1.0:
+                raise ValueError(
+                    "colsample_bylevel is not supported for multiclass classification"
+                )
+
             # v0.10.1: multiclass GOSS (per-row score `s_i = sum_k |g_{i,k}|`,
             # LightGBM convention) and multiclass DART (per-class dropout
             # bookkeeping across the K-stumps-per-round pool) are now both
@@ -280,6 +287,8 @@ class GBMClassifier(_ClassifierMixin, _GBMEstimatorCore):
                 time_limit=remaining,
                 callbacks=callbacks,
                 benchmark=benchmark,
+                init_score=init_score,
+                eval_init_score=eval_init_score,
             )
             self.classes_ = np.asarray(sorted_classes)
             self.n_classes_ = n_classes
