@@ -71,6 +71,96 @@ pub(crate) struct QuickScorerEnsemble {
     max_multi_words: usize,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct HybridQuickScorer {
+    pub(crate) qs: QuickScorerEnsemble,
+    pub(crate) fallback_tree_indices: Vec<usize>,
+}
+
+/// Checks whether a single tree satisfies QuickScorer's single-word requirements:
+/// non-empty, numeric-only, constant leaves, finite thresholds, valid feature
+/// indices, cycle-free, and at most 64 leaves.
+pub(crate) fn is_tree_eligible_for_quickscorer(
+    tree: &CompactPredictorTree,
+    feature_count: usize,
+) -> bool {
+    if feature_count == 0
+        || !tree.linear_leaves.is_empty()
+        || !tree.categorical_bitsets.is_empty()
+        || tree.nodes.is_empty()
+    {
+        return false;
+    }
+    if tree.nodes.get(tree.root_index as usize).is_none() {
+        return false;
+    }
+    let mut visited = vec![false; tree.nodes.len()];
+    let mut stack = vec![(tree.root_index, 0usize)];
+    let mut num_leaves = 0usize;
+    while let Some((node_idx, depth)) = stack.pop() {
+        if depth > tree.nodes.len() {
+            return false;
+        }
+        let idx = node_idx as usize;
+        let Some(&node) = tree.nodes.get(idx) else {
+            return false;
+        };
+        if visited[idx] {
+            return false;
+        }
+        visited[idx] = true;
+        if node.is_categorical() || !node.threshold_bin.is_finite() {
+            return false;
+        }
+        if node.feature_index as usize >= feature_count {
+            return false;
+        }
+        for child in [node.right_child, node.left_child] {
+            if tree.nodes.get(child as usize).is_some() {
+                stack.push((child, depth + 1));
+            } else {
+                num_leaves += 1;
+                if num_leaves > 64 {
+                    return false;
+                }
+            }
+        }
+    }
+    num_leaves > 0
+}
+
+impl HybridQuickScorer {
+    pub(crate) fn try_build(
+        trees: &[CompactPredictorTree],
+        feature_count: usize,
+        use_float_thresholds: bool,
+    ) -> Option<Self> {
+        let mut eligible_indices = Vec::new();
+        let mut fallback_tree_indices = Vec::new();
+        for (idx, tree) in trees.iter().enumerate() {
+            if is_tree_eligible_for_quickscorer(tree, feature_count) {
+                eligible_indices.push(idx);
+            } else {
+                fallback_tree_indices.push(idx);
+            }
+        }
+        if eligible_indices.len() < MIN_QUICKSCORER_TREES {
+            return None;
+        }
+        let eligible_trees: Vec<CompactPredictorTree> = eligible_indices
+            .into_iter()
+            .map(|idx| trees[idx].clone())
+            .collect();
+        let qs =
+            QuickScorerEnsemble::try_build(&eligible_trees, feature_count, use_float_thresholds)
+                .filter(QuickScorerEnsemble::all_single_word)?;
+        Some(Self {
+            qs,
+            fallback_tree_indices,
+        })
+    }
+}
+
 struct RawSplit {
     feature: u32,
     threshold: f32,
@@ -970,14 +1060,36 @@ impl QuickScorerEnsemble {
 /// transposed L1 active-feature tile across all classes and avoiding per-row
 /// heap allocations.
 pub(crate) fn eval_dense_multiclass(
-    class_qs: &[QuickScorerEnsemble],
+    class_qs: &[&QuickScorerEnsemble],
+    baselines: &[f32],
+    values: &[f32],
+    row_count: usize,
+    feature_count: usize,
+) -> Vec<f32> {
+    eval_dense_multiclass_impl::<true>(class_qs, baselines, values, row_count, feature_count)
+}
+
+/// Evaluate a multiclass ensemble into raw logits (prior to softmax), allowing
+/// callers to add fallback tree contributions before normalizing.
+pub(crate) fn eval_dense_multiclass_raw(
+    class_qs: &[&QuickScorerEnsemble],
+    baselines: &[f32],
+    values: &[f32],
+    row_count: usize,
+    feature_count: usize,
+) -> Vec<f32> {
+    eval_dense_multiclass_impl::<false>(class_qs, baselines, values, row_count, feature_count)
+}
+
+fn eval_dense_multiclass_impl<const APPLY_SOFTMAX: bool>(
+    class_qs: &[&QuickScorerEnsemble],
     baselines: &[f32],
     values: &[f32],
     row_count: usize,
     feature_count: usize,
 ) -> Vec<f32> {
     let k = class_qs.len();
-    let total_trees: usize = class_qs.iter().map(QuickScorerEnsemble::num_trees).sum();
+    let total_trees: usize = class_qs.iter().map(|qs| qs.num_trees()).sum();
     let use_float = class_qs[0].use_float_thresholds;
 
     let mut used = vec![false; feature_count];
@@ -1015,7 +1127,7 @@ pub(crate) fn eval_dense_multiclass(
         let chunk_rows = out_chunk.len() / k;
         let slice = &values[row_start * feature_count..(row_start + chunk_rows) * feature_count];
         if use_float {
-            eval_multiclass_chunk_impl::<true>(
+            eval_multiclass_chunk_impl::<true, APPLY_SOFTMAX>(
                 class_qs,
                 baselines,
                 &union_features,
@@ -1026,7 +1138,7 @@ pub(crate) fn eval_dense_multiclass(
                 out_chunk,
             );
         } else {
-            eval_multiclass_chunk_impl::<false>(
+            eval_multiclass_chunk_impl::<false, APPLY_SOFTMAX>(
                 class_qs,
                 baselines,
                 &union_features,
@@ -1054,8 +1166,8 @@ pub(crate) fn eval_dense_multiclass(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_multiclass_chunk_impl<const USE_FLOAT: bool>(
-    class_qs: &[QuickScorerEnsemble],
+fn eval_multiclass_chunk_impl<const USE_FLOAT: bool, const APPLY_SOFTMAX: bool>(
+    class_qs: &[&QuickScorerEnsemble],
     baselines: &[f32],
     union_features: &[usize],
     remaps: &[Vec<u32>],
@@ -1100,9 +1212,11 @@ fn eval_multiclass_chunk_impl<const USE_FLOAT: bool>(
                 out_chunk[(tile_start + r) * k + c] = logit;
             }
         }
-        for r in 0..tile_rows {
-            let dst = &mut out_chunk[(tile_start + r) * k..(tile_start + r + 1) * k];
-            softmax_in_place(dst);
+        if APPLY_SOFTMAX {
+            for r in 0..tile_rows {
+                let dst = &mut out_chunk[(tile_start + r) * k..(tile_start + r + 1) * k];
+                softmax_in_place(dst);
+            }
         }
         tile_start += tile_rows;
     }
@@ -1492,8 +1606,14 @@ mod tests {
                     softmax_in_place(&mut logits);
                     expected.extend_from_slice(&logits);
                 }
-                let actual =
-                    eval_dense_multiclass(&class_qs, &baselines, &data, row_count, feature_count);
+                let class_qs_refs: Vec<&QuickScorerEnsemble> = class_qs.iter().collect();
+                let actual = eval_dense_multiclass(
+                    &class_qs_refs,
+                    &baselines,
+                    &data,
+                    row_count,
+                    feature_count,
+                );
                 assert_bit_exact(
                     &actual,
                     &expected,
