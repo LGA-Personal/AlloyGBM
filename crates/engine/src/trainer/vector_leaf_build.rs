@@ -1269,6 +1269,9 @@ pub(crate) fn validate_vector_leaf_support(
              use multiclass_strategy='per_class_trees'"
         )))
     };
+    if params.path_smooth > 0.0 {
+        return unsupported("path_smooth");
+    }
     if params.morph_config.is_some() {
         return unsupported("training_mode='morph'");
     }

@@ -112,7 +112,19 @@ AUTO_MAX_DEPTH = "auto"
 AUTO_MAX_DEPTH_REGRESSION = 4
 DEFAULT_MAX_DEPTH = 6
 _REGRESSION_FAMILY_OBJECTIVES = frozenset(
-    {"squared_error", "poisson", "gamma", "tweedie", "quantile", "custom"}
+    {
+        "squared_error",
+        "poisson",
+        "gamma",
+        "tweedie",
+        "quantile",
+        "huber",
+        "pseudo_huber",
+        "absolute_error",
+        "l1",
+        "mae",
+        "custom",
+    }
 )
 
 
@@ -188,6 +200,45 @@ def _validate_mvs_reg(value: object) -> float | None:
     if not math.isfinite(reg) or reg < 0.0:
         raise ValueError(message)
     return reg
+
+
+def _validate_bagging_temperature(value: object) -> float:
+    message = "bagging_temperature must be a finite float >= 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        temp = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(temp) or temp < 0.0:
+        raise ValueError(message)
+    return temp
+
+
+def _validate_huber_delta(value: object) -> float:
+    message = "huber_delta must be a finite float > 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        delta = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(delta) or delta <= 0.0:
+        raise ValueError(message)
+    return delta
+
+
+def _validate_path_smooth(value: object) -> float:
+    message = "path_smooth must be a finite float >= 0"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    try:
+        smooth = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(smooth) or smooth < 0.0:
+        raise ValueError(message)
+    return smooth
 
 
 def _validate_grn_form(value: object) -> str:
@@ -577,9 +628,12 @@ class _GBMEstimatorCore(
         dart_sample_type: str = "uniform",
         dart_skip_drop: float = 0.5,
         mvs_reg: float | None = None,
+        bagging_temperature: float = 1.0,
         tweedie_variance_power: float = 1.5,
         poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
+        huber_delta: float = 1.0,
+        path_smooth: float = 0.0,
         n_jobs: int | None = None,
         random_strength: float | None = None,
         multiclass_strategy: str = "auto",
@@ -997,9 +1051,12 @@ class _GBMEstimatorCore(
         self.dart_sample_type = str(dart_sample_type)
         self.dart_skip_drop = float(dart_skip_drop)
         self.mvs_reg = _validate_mvs_reg(mvs_reg)
+        self.bagging_temperature = _validate_bagging_temperature(bagging_temperature)
         self.tweedie_variance_power = float(tweedie_variance_power)
         self.poisson_max_delta_step = float(poisson_max_delta_step)
         self.quantile_alpha = float(quantile_alpha)
+        self.huber_delta = _validate_huber_delta(huber_delta)
+        self.path_smooth = _validate_path_smooth(path_smooth)
         self.n_jobs = _validate_n_jobs(n_jobs)
         self.random_strength = _validate_random_strength(random_strength)
         self.multiclass_strategy = _validate_multiclass_strategy(multiclass_strategy)
@@ -1119,9 +1176,12 @@ class _GBMEstimatorCore(
         dart_sample_type: str = "uniform",
         dart_skip_drop: float = 0.5,
         mvs_reg: float | None = None,
+        bagging_temperature: float = 1.0,
         tweedie_variance_power: float = 1.5,
         poisson_max_delta_step: float = 0.7,
         quantile_alpha: float = 0.5,
+        huber_delta: float = 1.0,
+        path_smooth: float = 0.0,
         n_jobs: int | None = None,
         random_strength: float | None = None,
         multiclass_strategy: str = "auto",
@@ -1215,9 +1275,12 @@ class _GBMEstimatorCore(
         self.dart_sample_type = dart_sample_type
         self.dart_skip_drop = dart_skip_drop
         self.mvs_reg = mvs_reg
+        self.bagging_temperature = bagging_temperature
         self.tweedie_variance_power = tweedie_variance_power
         self.poisson_max_delta_step = poisson_max_delta_step
         self.quantile_alpha = quantile_alpha
+        self.huber_delta = huber_delta
+        self.path_smooth = path_smooth
         self.n_jobs = n_jobs
         self.random_strength = random_strength
         self.multiclass_strategy = multiclass_strategy
@@ -1331,8 +1394,11 @@ class _GBMEstimatorCore(
             f"dart_sample_type='{self.dart_sample_type}', "
             f"dart_skip_drop={self.dart_skip_drop}, "
             f"mvs_reg={self.mvs_reg}, "
+            f"bagging_temperature={self.bagging_temperature}, "
             f"poisson_max_delta_step={self.poisson_max_delta_step}, "
             f"quantile_alpha={self.quantile_alpha}, "
+            f"huber_delta={self.huber_delta}, "
+            f"path_smooth={self.path_smooth}, "
             f"n_jobs={self.n_jobs}, "
             f"random_strength={self.random_strength}, "
             f"multiclass_strategy='{self.multiclass_strategy}', "
@@ -1425,9 +1491,12 @@ class _GBMEstimatorCore(
             "dart_sample_type": self.dart_sample_type,
             "dart_skip_drop": self.dart_skip_drop,
             "mvs_reg": self.mvs_reg,
+            "bagging_temperature": self.bagging_temperature,
             "tweedie_variance_power": self.tweedie_variance_power,
             "poisson_max_delta_step": self.poisson_max_delta_step,
             "quantile_alpha": self.quantile_alpha,
+            "huber_delta": self.huber_delta,
+            "path_smooth": self.path_smooth,
             "n_jobs": self.n_jobs,
             "random_strength": self.random_strength,
             "multiclass_strategy": self.multiclass_strategy,
@@ -1525,9 +1594,12 @@ class _GBMEstimatorCore(
             "dart_sample_type",
             "dart_skip_drop",
             "mvs_reg",
+            "bagging_temperature",
             "tweedie_variance_power",
             "poisson_max_delta_step",
             "quantile_alpha",
+            "huber_delta",
+            "path_smooth",
             "n_jobs",
             "random_strength",
             "multiclass_strategy",
@@ -2158,6 +2230,10 @@ class _GBMEstimatorCore(
             self.dart_skip_drop = value
         if "mvs_reg" in params:
             self.mvs_reg = _validate_mvs_reg(params["mvs_reg"])
+        if "bagging_temperature" in params:
+            self.bagging_temperature = _validate_bagging_temperature(
+                params["bagging_temperature"]
+            )
         if "tweedie_variance_power" in params:
             v = float(params["tweedie_variance_power"])
             self.tweedie_variance_power = v
@@ -2170,6 +2246,10 @@ class _GBMEstimatorCore(
             qa = float(params["quantile_alpha"])
             _validate_quantile_alpha(qa)
             self.quantile_alpha = qa
+        if "huber_delta" in params:
+            self.huber_delta = _validate_huber_delta(params["huber_delta"])
+        if "path_smooth" in params:
+            self.path_smooth = _validate_path_smooth(params["path_smooth"])
         # Cross-field validation for goss top+other rates.
         if self.boosting_mode == "goss" and (
             self.goss_top_rate + self.goss_other_rate > 1.0
@@ -2758,6 +2838,7 @@ class _GBMEstimatorCore(
             return self.multiclass_strategy
         supported = not (
             self.training_mode == "morph"
+            or self.path_smooth > 0.0
             or self.leaf_model == "linear"
             or self.leaf_solver == "dro"
             or self.neutralization == "split_penalty"
@@ -3769,6 +3850,11 @@ class _GBMEstimatorCore(
                     mvs_reg=(
                         self.mvs_reg if self.boosting_mode == "mvs" else None
                     ),
+                    bagging_temperature=(
+                        _validate_bagging_temperature(self.bagging_temperature)
+                        if self.boosting_mode == "bayesian_bootstrap"
+                        else None
+                    ),
                     tweedie_variance_power=(
                         self.tweedie_variance_power
                         if self._objective_name() == "tweedie"
@@ -3784,6 +3870,12 @@ class _GBMEstimatorCore(
                         if self._objective_name() == "quantile"
                         else None
                     ),
+                    huber_delta=(
+                        _validate_huber_delta(self.huber_delta)
+                        if self._objective_name() in ("huber", "pseudo_huber")
+                        else None
+                    ),
+                    path_smooth=_validate_path_smooth(self.path_smooth),
                     n_jobs=self.n_jobs,
                     **self._early_stopping_relative_kwargs(),
                 **native_budget_kwargs(),
@@ -3952,6 +4044,11 @@ class _GBMEstimatorCore(
                 mvs_reg=(
                     self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
+                bagging_temperature=(
+                    _validate_bagging_temperature(self.bagging_temperature)
+                    if self.boosting_mode == "bayesian_bootstrap"
+                    else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
@@ -3967,6 +4064,12 @@ class _GBMEstimatorCore(
                     if self._objective_name() == "quantile"
                     else None
                 ),
+                huber_delta=(
+                    _validate_huber_delta(self.huber_delta)
+                    if self._objective_name() in ("huber", "pseudo_huber")
+                    else None
+                ),
+                path_smooth=_validate_path_smooth(self.path_smooth),
                 n_jobs=self.n_jobs,
                 **self._early_stopping_relative_kwargs(),
                 **native_budget_kwargs(),
@@ -4079,6 +4182,11 @@ class _GBMEstimatorCore(
                 mvs_reg=(
                     self.mvs_reg if self.boosting_mode == "mvs" else None
                 ),
+                bagging_temperature=(
+                    _validate_bagging_temperature(self.bagging_temperature)
+                    if self.boosting_mode == "bayesian_bootstrap"
+                    else None
+                ),
                 tweedie_variance_power=(
                     self.tweedie_variance_power
                     if self._objective_name() == "tweedie"
@@ -4094,6 +4202,12 @@ class _GBMEstimatorCore(
                     if self._objective_name() == "quantile"
                     else None
                 ),
+                huber_delta=(
+                    _validate_huber_delta(self.huber_delta)
+                    if self._objective_name() in ("huber", "pseudo_huber")
+                    else None
+                ),
+                path_smooth=_validate_path_smooth(self.path_smooth),
                 n_jobs=self.n_jobs,
                 **self._early_stopping_relative_kwargs(),
                 **native_budget_kwargs(),

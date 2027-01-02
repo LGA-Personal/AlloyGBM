@@ -385,6 +385,6 @@ pub(super) fn select_joint_row_indices_for_round(
             merged.sort_unstable();
             Some(merged)
         }
-        BM::Standard | BM::Dart { .. } => None,
+        BM::Standard | BM::Dart { .. } | BM::BayesianBootstrap { .. } => None,
     }
 }

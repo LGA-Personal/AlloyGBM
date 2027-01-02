@@ -31,6 +31,12 @@
   `ALLOYGBM_EXPERIMENT_FLOAT_HISTOGRAMS=1`. Their summation order can change
   fitted models, and throughput depends on the data shape and thread count.
 
+- Add Huber, pseudo-Huber, and absolute-error regression objectives.
+- Add `path_smooth` to shrink constant child leaf outputs toward their
+  parent's output after choosing a split. Shrinkage is Hessian-weighted.
+- Add deterministic `boosting_mode="bayesian_bootstrap"` for single-output
+  and multiclass fits. The joint multi-label trainer rejects this mode.
+
 - **Faster benchmark-orthogonal boosting and split-penalty search, same models.**
   With `benchmark_mode="leaf"` or `"both"`, the leaf projection writes the
   round's predictions during its single leaf-routing pass using a compact

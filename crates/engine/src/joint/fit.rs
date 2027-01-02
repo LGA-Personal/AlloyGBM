@@ -197,6 +197,15 @@ fn fit_joint_inner(
     raw_features: Option<&[f32]>,
     time_index: Option<&[i64]>,
 ) -> Result<JointTrainingSummary, String> {
+    if matches!(
+        params.boosting_mode,
+        alloygbm_core::BoostingMode::BayesianBootstrap { .. }
+    ) {
+        return Err("joint training does not support boosting_mode='bayesian_bootstrap'".into());
+    }
+    if params.path_smooth != 0.0 {
+        return Err("joint training does not support path_smooth".into());
+    }
     let n_outputs = targets_per_output.len();
     if per_output_objective.len() != n_outputs {
         return Err(format!(

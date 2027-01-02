@@ -32,13 +32,14 @@ use alloygbm_core::{
     discover_exact_feature_bundles,
 };
 use alloygbm_engine::{
-    BinaryCrossEntropyObjective, CategoricalFeatureInfo, CategoricalTargetEncodingSpec,
-    EngineError, GammaObjective, IterationRunSummary, LambdaMARTObjective,
-    MultiClassIterationRunSummary, MultiClassSoftmaxObjective, MultiClassTrainedModel,
-    MultiClassWarmStartState, ObjectiveFamily, PairwiseRankingObjective, PerRoundMetricCallback,
-    PoissonObjective, QuantileObjective, QueryRMSEObjective, SmoothedNdcgObjective,
-    SquaredErrorObjective, TrainedModel, Trainer, TrainingPolicyMode, TweedieObjective,
-    WarmStartState, XeNDCGObjective, YETIRANK_DEFAULT_PERMUTATIONS, YetiRankObjective,
+    AbsoluteErrorObjective, BinaryCrossEntropyObjective, CategoricalFeatureInfo,
+    CategoricalTargetEncodingSpec, EngineError, GammaObjective, HuberObjective,
+    IterationRunSummary, LambdaMARTObjective, MultiClassIterationRunSummary,
+    MultiClassSoftmaxObjective, MultiClassTrainedModel, MultiClassWarmStartState, ObjectiveFamily,
+    PairwiseRankingObjective, PerRoundMetricCallback, PoissonObjective, PseudoHuberObjective,
+    QuantileObjective, QueryRMSEObjective, SmoothedNdcgObjective, SquaredErrorObjective,
+    TrainedModel, Trainer, TrainingPolicyMode, TweedieObjective, WarmStartState, XeNDCGObjective,
+    YETIRANK_DEFAULT_PERMUTATIONS, YetiRankObjective,
 };
 use numpy::{PyArray2, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -591,6 +592,7 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
     let poisson_max_delta_step = params.poisson_max_delta_step;
     let glm_hessian = params.glm_hessian;
     let quantile_alpha = params.quantile_alpha;
+    let huber_delta = params.huber_delta;
     let remaining = max_fit_seconds.map(|limit| limit - bridge_start.elapsed().as_secs_f64());
     if remaining.is_some_and(|limit| limit <= 0.0) {
         return Err(EngineError::TimeLimitExceeded);
@@ -716,6 +718,15 @@ pub(crate) fn train_regression_artifact_with_summary_dense_impl(
             let obj = TweedieObjective::new(tweedie_variance_power)?.with_glm_hessian(glm_hessian);
             run_training!(&obj)
         }
+        "huber" => {
+            let obj = HuberObjective::new(huber_delta)?;
+            run_training!(&obj)
+        }
+        "pseudo_huber" => {
+            let obj = PseudoHuberObjective::new(huber_delta)?;
+            run_training!(&obj)
+        }
+        "absolute_error" | "l1" | "mae" => run_training!(&AbsoluteErrorObjective),
         "queryrmse" | "rank_pairwise" | "rank_ndcg" | "rank_xendcg" | "rank_ndcg_smoothed"
         | "yetirank" => {
             let group_id = prepared.dataset.group_id.as_ref().ok_or_else(|| {
@@ -1163,6 +1174,7 @@ pub(crate) fn train_regression_artifact(
         dart_sample_type,
         dart_skip_drop,
         mvs_reg,
+        None,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -1441,6 +1453,7 @@ pub(crate) fn train_regression_artifact_dense(
         dart_sample_type,
         dart_skip_drop,
         mvs_reg,
+        None,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -1624,9 +1637,12 @@ pub(crate) fn train_regression_artifact_dense(
     dart_sample_type=None,
     dart_skip_drop=None,
     mvs_reg=None,
+    bagging_temperature=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
+    huber_delta=None,
+    path_smooth=0.0,
     ranking_sigma=1.0,
     lambdarank_truncation_level=None::<usize>,
     lambdarank_normalize=false,
@@ -1739,9 +1755,12 @@ pub(crate) fn train_regression_artifact_with_summary(
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
     mvs_reg: Option<f32>,
+    bagging_temperature: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    huber_delta: Option<f32>,
+    path_smooth: f32,
     ranking_sigma: f32,
     lambdarank_truncation_level: Option<usize>,
     lambdarank_normalize: bool,
@@ -1820,6 +1839,7 @@ pub(crate) fn train_regression_artifact_with_summary(
         dart_sample_type,
         dart_skip_drop,
         mvs_reg,
+        bagging_temperature,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -1854,6 +1874,8 @@ pub(crate) fn train_regression_artifact_with_summary(
         colsample_bynode,
     );
     params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
+    params.huber_delta = huber_delta.unwrap_or(1.0);
+    params.path_smooth = path_smooth;
     params.split_noise_strength = split_noise_strength;
     params.multiclass_strategy =
         parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
@@ -2114,9 +2136,12 @@ mod tests {
     dart_sample_type=None,
     dart_skip_drop=None,
     mvs_reg=None,
+    bagging_temperature=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
+    huber_delta=None,
+    path_smooth=0.0,
     ranking_sigma=1.0,
     lambdarank_truncation_level=None::<usize>,
     lambdarank_normalize=false,
@@ -2232,9 +2257,12 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
     mvs_reg: Option<f32>,
+    bagging_temperature: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    huber_delta: Option<f32>,
+    path_smooth: f32,
     ranking_sigma: f32,
     lambdarank_truncation_level: Option<usize>,
     lambdarank_normalize: bool,
@@ -2313,6 +2341,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         dart_sample_type,
         dart_skip_drop,
         mvs_reg,
+        bagging_temperature,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -2347,6 +2376,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary(
         colsample_bynode,
     );
     params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
+    params.huber_delta = huber_delta.unwrap_or(1.0);
+    params.path_smooth = path_smooth;
     params.split_noise_strength = split_noise_strength;
     params.multiclass_strategy =
         parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;
@@ -2548,9 +2579,12 @@ fn dense_input_to_f32_vec(input: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
     dart_sample_type=None,
     dart_skip_drop=None,
     mvs_reg=None,
+    bagging_temperature=None,
     tweedie_variance_power=None,
     poisson_max_delta_step=None,
     quantile_alpha=None,
+    huber_delta=None,
+    path_smooth=0.0,
     ranking_sigma=1.0,
     lambdarank_truncation_level=None::<usize>,
     lambdarank_normalize=false,
@@ -2666,9 +2700,12 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
     dart_sample_type: Option<&str>,
     dart_skip_drop: Option<f32>,
     mvs_reg: Option<f32>,
+    bagging_temperature: Option<f32>,
     tweedie_variance_power: Option<f32>,
     poisson_max_delta_step: Option<f32>,
     quantile_alpha: Option<f32>,
+    huber_delta: Option<f32>,
+    path_smooth: f32,
     ranking_sigma: f32,
     lambdarank_truncation_level: Option<usize>,
     lambdarank_normalize: bool,
@@ -2753,6 +2790,7 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         dart_sample_type,
         dart_skip_drop,
         mvs_reg,
+        bagging_temperature,
     )?;
     let mut params = build_train_params(
         learning_rate,
@@ -2787,6 +2825,8 @@ pub(crate) fn train_regression_artifact_dense_with_summary_bytes(
         colsample_bynode,
     );
     params.early_stopping_relative_tolerance = early_stopping_relative_tolerance;
+    params.huber_delta = huber_delta.unwrap_or(1.0);
+    params.path_smooth = path_smooth;
     params.split_noise_strength = split_noise_strength;
     params.multiclass_strategy =
         parse_multiclass_strategy(multiclass_strategy).map_err(engine_error_to_pyerr)?;

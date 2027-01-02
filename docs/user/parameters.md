@@ -89,7 +89,7 @@ otherwise, except where an entry says a non-default value raises.
 
 `boosting_mode: str = "standard"`
 : Row selection per round: `"standard"` (uniform, by `row_subsample`),
-  `"goss"`, `"dart"` or `"mvs"`. See
+  `"goss"`, `"dart"`, `"mvs"`, or `"bayesian_bootstrap"`. See
   [Specialized training modes](special-modes.md#boosting-modes).
 
 `goss_top_rate: float = 0.2`, `goss_other_rate: float = 0.1`
@@ -107,6 +107,16 @@ otherwise, except where an entry says a non-default value raises.
 `mvs_reg: float | None = None`
 : Hessian weight in the MVS importance score; `None` picks it each round from
   the data. Must be at least 0.
+
+`bagging_temperature: float = 1.0`
+: Strength of Bayesian bootstrap row weights. Zero gives every row weight 1.
+  Supported for single-output and multiclass fits.
+
+`path_smooth: float = 0.0`
+: After a split has been selected, shrink each constant leaf output toward
+  its parent in proportion to its Hessian sum. A root's children shrink
+  toward zero. Use zero for vector leaves, joint training, and the quantile
+  and absolute-error objectives.
 
 `random_strength: float | None = None`
 : Split-score noise, like CatBoost's `random_strength`. Each feature's best
@@ -138,10 +148,16 @@ otherwise, except where an entry says a non-default value raises.
 
 `objective: str | callable | None = None`
 : `GBMRegressor`: `None` or `"squared_error"`, `"poisson"`, `"gamma"`,
-  `"tweedie"`, `"quantile"`, or a callable custom objective. `GBMClassifier`
+  `"tweedie"`, `"quantile"`, `"huber"`, `"pseudo_huber"`,
+  `"absolute_error"`, or a callable custom objective. `GBMClassifier`
   detects binary or multiclass from the labels and only accepts `None` or a
   callable for binary targets. `GBMRanker` uses `ranking_objective` instead.
   See [GBMRegressor](gbmregressor.md#objectives).
+
+`huber_delta: float = 1.0`
+: Positive residual scale for Huber and pseudo-Huber objectives. Use a value
+  in the target's units. A value much smaller than typical residuals can
+  slow convergence.
 
 `quantile_alpha: float = 0.5`
 : Quantile for `objective="quantile"`, in `(0, 1)`.
